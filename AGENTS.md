@@ -90,6 +90,14 @@ bazel run --config=release --jobs=1 //:publish
 `//:publish` publishes the versioned hue-lights Linux aarch64 musl release
 archive (`hue-lights-linux-aarch64-musl-vX.Y.Z.tar.gz`) to `~/Downloads`.
 
+Published hue-lights releases:
+
+- `v0.1.2`: annotated tag at commit
+  `4da8d138c5fa9b51b33901c2632716d8a15d942b`; archive
+  `/root/Downloads/hue-lights-linux-aarch64-musl-v0.1.2.tar.gz` (SHA-256
+  `55de4c94b5c970be1064326185462d1cad386fa23e0d754b741e2c78d1876fd3`);
+  local publish only, no GitHub release upload.
+
 ## Pins, provenance, and releases
 
 Per-crate pins live under `third_party/<crate>/`; `third_party/README.md`

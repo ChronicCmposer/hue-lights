@@ -626,3 +626,14 @@ No other defects found. Checked derived timing for single light, grouped, fan-ou
 - Evidence: After Phases U1–U2 landed on `libharness` `v0.3.32` (`aa348a0`, `65b24ba`), the U3.1 gate passed: `bazel build //... --jobs=1` built 252 targets successfully; `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors` passed 124/124; `bazel run //tools:verify --jobs=1` passed 124/124. The U3.2 audit of `831309f..HEAD` lists 11 changed paths (`AGENTS.md`, `core/harness/README.md`, `core/harness/src/host/ffi.rs`, `core/harness/src/host/mod.rs`, `core/harness/tests/e2e_test.rs`, `core/harness/tests/host_test.rs`, `docs/defects/2026-12-26-hue-lights.md`, `docs/plans/2026-12-27-libharness-build-info.md`, `third_party/README.md`, `third_party/libharness/pin.json`, `tools/smoke/libharness_smoke_test.rs`), all owner `999:992` mode `0660`, `git diff --check` clean, comment lints passing, run-local and repository plan copies identical, no unrelated edits, and no open Critical or High defect from the resumed S4/U1/U2 phases.
 - Description: Historical `U3-01` recorded that the U3 gate ran on the unchanged pre-build_info baseline because Phases U1 and U2 were blocked.
 - Resolution or next step: Re-ran the full gate and audit against the actual landed `v0.3.32` pin and hue-harness wiring; `U3-01` resolved. No open Critical or High defect from Phase U3.
+
+
+## Phase U4 — hue-lights v0.1.2 release — 2026-12-27
+
+### U4-03
+- Severity: Info
+- Category: Release / provenance
+- Status: fixed
+- Evidence: U4.1 confirmed a clean tree at `4da8d138c5fa9b51b33901c2632716d8a15d942b`, synced `main` to both `origin` and `github`, and bumped via `bazel run //:bump_version -- patch` (`bumping v0.1.1 -> v0.1.2 (patch)`, annotated tag `v0.1.2` at `4da8d13`, pushed to both remotes). Bootstrapped `bazel build --workspace_status_command=/bin/true //third_party/workspace-tools:workspace_status --jobs=1`, ran `bazel build --config=release --jobs=1 //:hue_lights_linux_aarch64_musl` (success), and ran `bazel run --config=release --jobs=1 //:publish`, producing `/root/Downloads/hue-lights-linux-aarch64-musl-v0.1.2.tar.gz` (11,246,378 bytes, SHA-256 `55de4c94b5c970be1064326185462d1cad386fa23e0d754b741e2c78d1876fd3`). Archive members are `BUILD-INFO.txt`, `README.md`, `bin/hue-harness`; `BUILD-INFO.txt` records `GIT_TAG=v0.1.2` and `GIT_COMMIT=4da8d138c5fa9b51b33901c2632716d8a15d942b`. Recorded the tag, commit, archive path, and SHA-256 in `AGENTS.md`; archived the release locally without uploading it to GitHub.
+- Description: Historical `U4-01` and `U4-02` blocked the release because Phase U3 was blocked and the remotes were not synced at HEAD.
+- Resolution or next step: Ran the approved hue-lights release workflow after Phases U1–U3 passed; `U4-01`/`U4-02` resolved. No open Critical or High defect remains and the plan is complete.

@@ -1,5 +1,5 @@
 ---
-status: blocked
+status: complete
 phase: 9
 updated: 2026-12-27
 ---
@@ -168,10 +168,10 @@ Settled by design grilling on 2026-12-27 (Q1–Q13), then confirmed by the user.
 
 ### Phase U4: hue-lights v0.1.2 release
 
-- [ ] U4.1 Confirm release preconditions and the recorded user approval: clean tree, `main` at HEAD, and both remotes (`github`, `origin`) synced at HEAD before bumping.
-- [ ] U4.2 Run the hue-lights release workflow: `bazel run //:bump_version -- patch` to v0.1.2, `bazel build --config=release --jobs=1 //:hue_lights_linux_aarch64_musl`, and `bazel run --config=release --jobs=1 //:publish`. Do not upload the archive to GitHub (separate approval).
-- [ ] U4.3 Record the new tag, commit, archive path, and SHA-256 in `AGENTS.md`/README/docs and the defect log; commit any documentation changes locally.
-- [ ] U4.4 Review and log defects (`U4-NN`, or `No defects found.`); final report.
+- [x] U4.1 Confirm release preconditions and the recorded user approval: clean tree, `main` at HEAD, and both remotes (`github`, `origin`) synced at HEAD before bumping.
+- [x] U4.2 Run the hue-lights release workflow: `bazel run //:bump_version -- patch` to v0.1.2, `bazel build --config=release --jobs=1 //:hue_lights_linux_aarch64_musl`, and `bazel run --config=release --jobs=1 //:publish`. Do not upload the archive to GitHub (separate approval).
+- [x] U4.3 Record the new tag, commit, archive path, and SHA-256 in `AGENTS.md`/README/docs and the defect log; commit any documentation changes locally.
+- [x] U4.4 Review and log defects (`U4-NN`, or `No defects found.`); final report.
 
 #### Phase U4 blocked outcome (2026-12-27)
 
@@ -209,3 +209,5 @@ Settled by design grilling on 2026-12-27 (Q1–Q13), then confirmed by the user.
 - 2026-12-27: Phase U2 completed and passed its phase gate. Updated `core/harness/src/host/ffi.rs` (`libharness_session_options` now includes trailing `build_info_json` and `config_path`; added `libharness_config_resolve_path` declaration and `resolve_config_path`) and `core/harness/src/host/mod.rs` (resolves the `hue-lights` config path with any `--config` override after config load and before trust validation; passes `build_info_json` from `VERSION`/`COMMIT` and the resolved `config_path`). Added host tests for the shared `build_info` tool definition, explicit `configPath`, nested `libharness`, and secret-free tool definitions/results, plus an e2e test with the real binary and a temporary `XDG_CONFIG_HOME` for the default resolved config path; updated the 11-to-12 tool-count assertions in `host_test` and `e2e_test`, and documented the supplied build info/config path in `core/harness/README.md`. Verified `bazel build //core/harness/... --jobs=1` (success) and `bazel test //core/harness:host_test //core/harness:host_binary_test //core/harness:e2e_test //core/harness:startup_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` (6/6 pass). Logged `U2-03` (Info, fixed; resolves historical `U2-01`/`U2-02`). No open Critical or High defect from Phase U2.
 
 - 2026-12-27: Phase U3 completed and passed its phase gate after Phases U1–U2 landed. Verified `bazel build //... --jobs=1` (252 targets, success), `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors` (124/124 pass), and `bazel run //tools:verify --jobs=1` (124/124 pass). Audited `831309f..HEAD`: 11 changed files, all owner `999:992` mode `0660`, comment-free sources, docs and plan copies synchronized, `git diff --check` clean, no unrelated edits, and no open Critical or High defect from the resumed phases (U1-03/U2-03 fixed). Logged `U3-02` (Info, fixed; resolves historical `U3-01`).
+
+- 2026-12-27: Phase U4 completed and passed its phase gate. Confirmed the clean tree at `4da8d13` and synced `main` to `origin` and `github` before bumping (`git push origin main`, `git push github main`). Ran `bazel run //:bump_version -- patch` (`bumping v0.1.1 -> v0.1.2 (patch)`, annotated tag `v0.1.2` at `4da8d138c5fa9b51b33901c2632716d8a15d942b`, pushed to both remotes), bootstrapped `//third_party/workspace-tools:workspace_status`, ran `bazel build --config=release --jobs=1 //:hue_lights_linux_aarch64_musl` (success), and ran `bazel run --config=release --jobs=1 //:publish` (`/root/Downloads/hue-lights-linux-aarch64-musl-v0.1.2.tar.gz`, 11,246,378 bytes, SHA-256 `55de4c94b5c970be1064326185462d1cad386fa23e0d754b741e2c78d1876fd3`; archive `BUILD-INFO.txt` records `GIT_TAG=v0.1.2` and `GIT_COMMIT=4da8d138c5fa9b51b33901c2632716d8a15d942b`). Recorded the release in `AGENTS.md` and the defect log; did not upload the archive to GitHub. Logged `U4-03` (Info, fixed; resolves historical `U4-01`/`U4-02`). No open Critical or High defect remains; the plan is complete.
