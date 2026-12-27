@@ -158,6 +158,14 @@ confirmations under one shared confirmation deadline. Per-target results are
 best effort: a failed or unconfirmed target does not stop other targets, and
 the top-level outcome succeeds only when every target is verified.
 
+Write confirmation ignores transient `alert`, `dynamics`, and `signaling`
+fields. A relative `dimming_delta` with action `up` or `down` and an explicit
+`brightness_delta` confirms against an absolute `dimming.brightness` derived
+from the pre-write cached brightness and clamped to 0–100; `stop` and omitted
+`brightness_delta` are treated as transient. A write whose only fields are
+transient confirms once the PUT is accepted and the resource exists in the
+cache.
+
 ### Relative brightness with `hue_adjust`
 
 `hue_adjust` accepts one to `MAX_SET_TARGETS` (32) `targets` selector objects
@@ -244,10 +252,10 @@ callback.
 ## Known limitations
 
 - Write confirmation waits up to a fixed 1-second deadline (injectable only in
-  tests) and has no tool argument to extend it. A literal `hue_set_light` or
-  `hue_set_group` request that relies on relative `dimming_delta` or transient
-  `alert` or `signaling` fields can return `unconfirmed` because cached state
-  exposes only persisted fields; `dynamics` is ignored during confirmation.
+  tests) and has no tool argument to extend it. Relative `dimming_delta` is
+  confirmed from an absolute expected brightness only for `up`/`down` actions
+  with `brightness_delta`; `stop`, omitted `brightness_delta`, `alert`,
+  `dynamics`, and `signaling` are transient and do not wait for a state event.
 - Read `as_of` is conservative: for a filtered `hue_list_lights` result it is
   the oldest timestamp among all cached lights before filtering, and for groups
   it spans room, zone, grouped_light, and light snapshots, so it can be older

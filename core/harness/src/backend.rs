@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 pub(crate) const DEFAULT_WRITE_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(1);
 const CONFIRMATION_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const NON_STATE_FIELDS: [&str; 5] = ["id", "type", "id_v1", "owner", "metadata"];
-const CONFIRMATION_IGNORED_FIELDS: [&str; 1] = ["dynamics"];
+const CONFIRMATION_TRANSIENT_FIELDS: [&str; 3] = ["alert", "dynamics", "signaling"];
 
 use crate::actions::StoreAction;
 use crate::effects::StoreEffects;
@@ -153,10 +153,38 @@ fn matches_requested(observed: &Map<String, Value>, requested: &Map<String, Valu
     })
 }
 
-fn confirmation_fields<T: Serialize>(state: &T) -> Result<Map<String, Value>, HueError> {
+fn expected_dimming_brightness(
+    delta: &Value,
+    observed: Option<&Map<String, Value>>,
+) -> Option<f64> {
+    let delta = delta.as_object()?;
+    let action = delta.get("action")?.as_str()?;
+    let amount = delta.get("brightness_delta")?.as_f64()?;
+    let brightness = observed?
+        .get("dimming")?
+        .as_object()?
+        .get("brightness")?
+        .as_f64()?;
+    let expected = match action {
+        "up" => brightness + amount,
+        "down" => brightness - amount,
+        _ => return None,
+    };
+    Some(expected.clamp(BRIGHTNESS_MIN, BRIGHTNESS_MAX))
+}
+
+fn confirmation_fields<T: Serialize>(
+    state: &T,
+    observed: Option<&Map<String, Value>>,
+) -> Result<Map<String, Value>, HueError> {
     let mut fields = state_fields(state)?;
-    for name in CONFIRMATION_IGNORED_FIELDS {
+    for name in CONFIRMATION_TRANSIENT_FIELDS {
         fields.remove(name);
+    }
+    if let Some(delta) = fields.remove("dimming_delta") {
+        if let Some(brightness) = expected_dimming_brightness(&delta, observed) {
+            fields.insert("dimming".to_owned(), json!({"brightness": brightness}));
+        }
     }
     Ok(fields)
 }
@@ -537,16 +565,17 @@ impl HueStoreBackend {
         Ok(HueReadResult::new(value, source, as_of))
     }
 
+    fn current_observed_map(&self, key: &ResourceKey) -> Option<Map<String, Value>> {
+        self.store
+            .select(|state| state.resource(key).map(|snapshot| observed_state(snapshot)))
+    }
+
     fn matching_observed(
         &self,
         key: &ResourceKey,
         requested: &Map<String, Value>,
     ) -> Option<Value> {
-        let observed = self.store.select(|state| {
-            state
-                .resource(key)
-                .map(|snapshot| observed_state(snapshot))
-        })?;
+        let observed = self.current_observed_map(key)?;
         if matches_requested(&observed, requested) {
             Some(Value::Object(observed))
         } else {
@@ -555,13 +584,9 @@ impl HueStoreBackend {
     }
 
     fn current_observed(&self, key: &ResourceKey) -> Value {
-        self.store
-            .select(|state| {
-                state
-                    .resource(key)
-                    .map(|snapshot| Value::Object(observed_state(snapshot)))
-                    .unwrap_or(Value::Null)
-            })
+        self.current_observed_map(key)
+            .map(Value::Object)
+            .unwrap_or(Value::Null)
     }
 
     fn live_confirm(
@@ -893,8 +918,9 @@ impl HueStoreBackend {
                     });
                 }
                 WritePlan::Light { id, state } => {
-                    let requested = confirmation_fields(&state)?;
                     let key = ResourceKey::new(ResourceType::Light.as_str(), id.clone());
+                    let pre_write = self.current_observed_map(&key);
+                    let requested = confirmation_fields(&state, pre_write.as_ref())?;
                     match self.service.set_light(id.clone(), state.clone()) {
                         Ok(result) => {
                             let diagnostics = result.diagnostics().to_vec();
@@ -939,11 +965,12 @@ impl HueStoreBackend {
                     grouped_light_id,
                     state,
                 } => {
-                    let requested = confirmation_fields(&state)?;
                     let key = ResourceKey::new(
                         ResourceType::GroupedLight.as_str(),
                         grouped_light_id.clone(),
                     );
+                    let pre_write = self.current_observed_map(&key);
+                    let requested = confirmation_fields(&state, pre_write.as_ref())?;
                     match self
                         .service
                         .set_group(grouped_light_id.clone(), state.clone())
@@ -1169,12 +1196,13 @@ impl HueBackend for HueStoreBackend {
         id: &ResourceId,
         state: &LightState,
     ) -> HueResult<HueWriteResult<LightState>> {
-        let requested = state_fields(state)?;
+        let key = ResourceKey::new(ResourceType::Light.as_str(), id.clone());
+        let pre_write = self.current_observed_map(&key);
+        let requested = confirmation_fields(state, pre_write.as_ref())?;
         self.call_metrics.set_counts(1, 1);
         let result = self.service.set_light(id.clone(), state.clone());
         self.mark_accept();
         let result = result?;
-        let key = ResourceKey::new(ResourceType::Light.as_str(), id.clone());
         let confirmation = self.confirm_write(&key, &requested);
         self.mark_event();
         let (verified, observed) = confirmation?;
@@ -1197,17 +1225,18 @@ impl HueBackend for HueStoreBackend {
         grouped_light_id: &ResourceId,
         state: &GroupedLightState,
     ) -> HueResult<HueWriteResult<GroupedLightState>> {
-        let requested = state_fields(state)?;
+        let key = ResourceKey::new(
+            ResourceType::GroupedLight.as_str(),
+            grouped_light_id.clone(),
+        );
+        let pre_write = self.current_observed_map(&key);
+        let requested = confirmation_fields(state, pre_write.as_ref())?;
         self.call_metrics.set_counts(1, 1);
         let result = self
             .service
             .set_group(grouped_light_id.clone(), state.clone());
         self.mark_accept();
         let result = result?;
-        let key = ResourceKey::new(
-            ResourceType::GroupedLight.as_str(),
-            grouped_light_id.clone(),
-        );
         let confirmation = self.confirm_write(&key, &requested);
         self.mark_event();
         let (verified, observed) = confirmation?;

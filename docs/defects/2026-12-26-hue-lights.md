@@ -412,3 +412,13 @@ No defects found. Checked append-only `tool-metrics.jsonl` resolution beside the
 - Resolution or next step: Fixed in `core/harness/README.md` Known limitations and a new `core/tools/README.md` Known limitations section; plan copies synchronized.
 
 No other defects found. Checked all changed files for comments in Starlark, Rust, Go, C, and header sources (comment lints pass), absence of `WORKSPACE`, no secret literals, no unrelated edits, synchronized package READMEs and plan copies, ownership/modes (`999:992`, directories `0770`, files `0660`), final `bazel build //... --jobs=1`, `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors` (118/118), and `bazel run //tools:verify`; opt-in live tests are environment-blocked (`.env` absent and all `HUE_LIVE_*` and trust variables unset). No open Critical or High defect. Phase T8 gate: passed.
+
+## T1-01 follow-up — 2026-12-27
+
+### T1-01
+- Severity: Medium
+- Category: Write confirmation / relative and transient state fields
+- Status: fixed
+- Evidence: Added seven hermetic `//core/harness:backend_test` regressions that failed before the fix: derived `dimming_delta` `up` and clamped `down`, `stop` without a brightness event, transient-only `alert`/`dynamics`/`signaling`, `set_group` derived delta, and light and grouped composite `set_targets` derived deltas. All seven pass after the fix, along with the full `backend_test`, `store_test`, `e2e_test`, `read_tools_test`, and `mutation_tools_test` targets.
+- Description: Literal light and group writes and composite writes that requested relative `dimming_delta` or transient `alert`/`signaling` fields timed out as `unconfirmed` even when the bridge accepted the PUT, because confirmation matched only persisted cached state.
+- Resolution or next step: Fixed in `core/harness/src/backend.rs`. Confirmation fields now omit transient `alert`, `dynamics`, and `signaling`; `dimming_delta` with action `up` or `down` and an explicit `brightness_delta` is converted to expected absolute `dimming.brightness` from the pre-write cached brightness, clamped to 0–100; `stop` and omitted `brightness_delta` are treated as transient. A write whose remaining confirmation fields are empty confirms once the PUT is accepted and the resource exists in the cache. README and plan known-limitations notes updated.

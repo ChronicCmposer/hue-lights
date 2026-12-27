@@ -16,12 +16,13 @@ use hue_tools::{
     TargetWrite, WritePath, execute_tool,
 };
 use libhue::state::{
-    ColorState, DimmingState, DynamicsState, Effect, EffectsState, GradientPoint, GradientState,
-    RecallAction, XyColor,
+    AlertAction, AlertState, ColorState, DeltaAction, DimmingDelta, DimmingState, DynamicsState,
+    Effect, EffectsState, GradientPoint, GradientState, RecallAction, Signal, SignalingState,
+    XyColor,
 };
 use libhue::{
-    BridgeEndpoint, BridgeTrustConfig, ErrorCategory, HueClientOptions, HttpTimeouts, LightState,
-    ResourceId, ResourceType, RetryPolicy, SceneRecall,
+    BridgeEndpoint, BridgeTrustConfig, ErrorCategory, GroupedLightState, HueClientOptions,
+    HttpTimeouts, LightState, ResourceId, ResourceType, RetryPolicy, SceneRecall,
 };
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -1137,6 +1138,269 @@ fn cached_matching_state_confirms_without_waiting_for_event() {
             .count_requests("GET", "/clip/v2/resource/light/light-1"),
         0
     );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn set_light_dimming_delta_confirms_derived_brightness_from_cache() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 20.0),
+    ]);
+    let harness = server.harness_with(Duration::from_millis(120), reconnect_policy());
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("delta up put request", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/light/light-1") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-delta-up",
+            vec![json!({
+                "id": "light-1",
+                "type": "light",
+                "dimming": {"brightness": 30.0}
+            })],
+        );
+    });
+    let delta = DimmingDelta::new(DeltaAction::Up)
+        .with_brightness_delta(10.0)
+        .expect("delta");
+    let state = LightState::new().with_dimming_delta(delta);
+    let write = backend
+        .set_light(&resource_id("light-1"), &state)
+        .expect("set light");
+    emitter.join().expect("join emitter");
+    assert!(write.verified());
+    assert_eq!(write.observed()["dimming"]["brightness"], 30.0);
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        1
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn set_light_dimming_delta_down_clamps_to_brightness_minimum() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 5.0),
+    ]);
+    let harness = server.harness_with(Duration::from_millis(120), reconnect_policy());
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("delta down put request", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/light/light-1") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-delta-down",
+            vec![json!({
+                "id": "light-1",
+                "type": "light",
+                "dimming": {"brightness": 0.0}
+            })],
+        );
+    });
+    let delta = DimmingDelta::new(DeltaAction::Down)
+        .with_brightness_delta(20.0)
+        .expect("delta");
+    let state = LightState::new().with_dimming_delta(delta);
+    let write = backend
+        .set_light(&resource_id("light-1"), &state)
+        .expect("set light");
+    emitter.join().expect("join emitter");
+    assert!(write.verified());
+    assert_eq!(write.observed()["dimming"]["brightness"], 0.0);
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn set_light_stop_dimming_delta_confirms_without_brightness_event() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 20.0),
+    ]);
+    let harness = server.harness_with(Duration::from_millis(120), reconnect_policy());
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state = LightState::new().with_dimming_delta(DimmingDelta::new(DeltaAction::Stop));
+    let write = backend
+        .set_light(&resource_id("light-1"), &state)
+        .expect("set light");
+    assert!(write.verified());
+    assert_eq!(write.observed()["dimming"]["brightness"], 20.0);
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        1
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("GET", "/clip/v2/resource/light/light-1"),
+        0
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn set_light_transient_fields_confirm_once_accepted_without_event() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 20.0),
+    ]);
+    let harness = server.harness_with(Duration::from_millis(120), reconnect_policy());
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state = LightState::new()
+        .with_alert(AlertState::new(AlertAction::Breathe))
+        .with_dynamics(DynamicsState::new().with_duration(250))
+        .with_signaling(SignalingState::new(Signal::OnOff));
+    let write = backend
+        .set_light(&resource_id("light-1"), &state)
+        .expect("set light");
+    assert!(write.verified());
+    assert_eq!(write.observed()["on"]["on"], true);
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        1
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn set_group_dimming_delta_confirms_derived_brightness_from_cache() {
+    let server = TestBridge::start(vec![bridge_json(), grouped_light_json()]);
+    let harness = server.harness_with(Duration::from_millis(120), reconnect_policy());
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("grouped delta put request", Duration::from_secs(2), || {
+            state_for_emitter.count_requests(
+                "PUT",
+                "/clip/v2/resource/grouped_light/grouped-1",
+            ) == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-grouped-delta",
+            vec![json!({
+                "id": "grouped-1",
+                "type": "grouped_light",
+                "dimming": {"brightness": 50.0}
+            })],
+        );
+    });
+    let delta = DimmingDelta::new(DeltaAction::Down)
+        .with_brightness_delta(15.0)
+        .expect("delta");
+    let state = GroupedLightState::new().with_dimming_delta(delta);
+    let write = backend
+        .set_group(&resource_id("grouped-1"), &state)
+        .expect("set group");
+    emitter.join().expect("join emitter");
+    assert!(write.verified());
+    assert_eq!(write.observed()["dimming"]["brightness"], 50.0);
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn set_targets_light_dimming_delta_confirms_derived_brightness_from_cache() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 20.0),
+    ]);
+    let harness = server.harness_with(Duration::from_millis(120), reconnect_policy());
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("target delta put request", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/light/light-1") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-target-delta",
+            vec![json!({
+                "id": "light-1",
+                "type": "light",
+                "dimming": {"brightness": 30.0}
+            })],
+        );
+    });
+    let delta = DimmingDelta::new(DeltaAction::Up)
+        .with_brightness_delta(10.0)
+        .expect("delta");
+    let results = backend
+        .set_targets(&[write_id(
+            "light-1",
+            LightState::new().with_dimming_delta(delta),
+        )])
+        .expect("set targets");
+    emitter.join().expect("join emitter");
+    assert_eq!(results.len(), 1);
+    assert!(results[0].verified());
+    assert_eq!(results[0].observed()["dimming"]["brightness"], 30.0);
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn set_targets_group_dimming_delta_confirms_derived_brightness_from_cache() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 20.0),
+        room_with_lights_json("room-1", "Living Room", &["light-1"]),
+        grouped_light_owned_json("grouped-1", "room", "room-1", true, 65.0),
+    ]);
+    let harness = server.harness_with(Duration::from_millis(120), reconnect_policy());
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("target grouped delta put request", Duration::from_secs(2), || {
+            state_for_emitter.count_requests(
+                "PUT",
+                "/clip/v2/resource/grouped_light/grouped-1",
+            ) == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-target-grouped-delta",
+            vec![json!({
+                "id": "grouped-1",
+                "type": "grouped_light",
+                "dimming": {"brightness": 50.0}
+            })],
+        );
+    });
+    let delta = DimmingDelta::new(DeltaAction::Down)
+        .with_brightness_delta(15.0)
+        .expect("delta");
+    let results = backend
+        .set_targets(&[write_name(
+            "Living Room",
+            Some(TargetKind::Room),
+            LightState::new().with_dimming_delta(delta),
+        )])
+        .expect("set targets");
+    emitter.join().expect("join emitter");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].path(), WritePath::GroupedLight);
+    assert!(results[0].verified());
+    assert_eq!(results[0].observed()["dimming"]["brightness"], 50.0);
     harness.shutdown().expect("shutdown");
     server.stop();
 }

@@ -257,7 +257,13 @@ redacted advisory bridge diagnostics; the tools layer converts that result to
 an `unconfirmed` error envelope. HTTP 2xx mutation responses that carry an
 `errors` array remain advisory successes instead of hard failures.
 `recall_scene` uses the same confirmation timeout and live-GET fallback for each
-scene member light under one shared deadline.
+scene member light under one shared deadline. Confirmation ignores transient
+`alert`, `dynamics`, and `signaling` fields. A relative `dimming_delta` with
+action `up` or `down` and an explicit `brightness_delta` is converted to an
+expected absolute `dimming.brightness` from the pre-write cached brightness and
+clamped to 0–100; a `stop` action or omitted `brightness_delta` is treated as
+transient. A write whose only requested fields are transient confirms once the
+PUT is accepted and the resource is present in the cache.
 
 `set_targets` resolves explicit IDs anywhere or exact names case-insensitively
 with an optional light, room, or zone kind filter; unknown names and ambiguity
@@ -459,12 +465,11 @@ symbol. The full repository gate is `bazel run //tools:verify`.
   context.
 - Grouped-light state excludes `gradient` and `effects`, and grouped-light
   `dynamics` accepts `duration` only.
-- Write confirmation matches requested persisted fields against cached state and
-  ignores `dynamics`. A literal `hue_set_light` or `hue_set_group` write that
-  requests relative `dimming_delta` or transient `alert` or `signaling` fields
-  can time out with `unconfirmed` even when the bridge accepted the PUT; absolute
-  writes, `hue_set`, `hue_adjust`, and scene recall are unaffected. The
-  confirmation timeout defaults to 1 second and has no user-facing override.
+- Write confirmation derives `dimming_delta` brightness only for `up` or `down`
+  actions with an explicit `brightness_delta` and a cached pre-write brightness;
+  `stop`, omitted `brightness_delta`, `alert`, `dynamics`, and `signaling` are
+  treated as transient and do not wait for a state event. The confirmation
+  timeout defaults to 1 second and has no user-facing override.
 - `update` events treat an empty object `{}` as absent, matching `null`, so a
   future state field whose legitimate value is `{}` cannot be stored or cleared
   through an update event.
