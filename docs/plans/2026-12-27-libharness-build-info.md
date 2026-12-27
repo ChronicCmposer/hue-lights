@@ -1,6 +1,6 @@
 ---
 status: blocked
-phase: 6
+phase: 7
 updated: 2026-12-27
 ---
 
@@ -140,6 +140,12 @@ Settled by design grilling on 2026-12-27 (Q1–Q13), then confirmed by the user.
 - [ ] U2.4 Verify: `bazel build //core/harness/... --jobs=1` and `bazel test //core/harness:host_test //core/harness:host_binary_test //core/harness:e2e_test //core/harness:startup_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
 - [ ] U2.5 Review and log defects: review FFI struct layout matching the header, string lifetimes, config path resolution, tool output contract, secret handling, comment-free sources, ownership and modes; log `U2-NN`; commit locally.
 
+#### Phase U2 blocked outcome (2026-12-27)
+
+- U2.1 precondition failed: Phase U1 is blocked (`U1-01`, `U1-02`) and the pinned `third_party/libharness/pin.json` remains at `0.3.30`.
+- Verified on 2026-12-27: the pinned header (`header_sha256` `6d2687a9...`) has no `build_info_json` or `config_path` in `libharness_session_options` and declares no `libharness_config_resolve_path`; the pinned `lib/libharness.a` (`binary_sha256` `4bc4448a...`) contains no `config_resolve_path` symbol and no `build_info` tool description. `/root/dev/harness` HEAD is still `6f805f8`, tag `v0.3.31` points to pre-build_info commit `a3464cd` on both remotes, no `v0.3.32` tag exists, and `gh release list` shows `v0.3.30` as latest.
+- Action: stopped at U2.1 as instructed. No change to `core/harness/src/host/ffi.rs`, `core/harness/src/host/mod.rs`, its tests, or `core/harness/README.md`; U2.2 and U2.3 were not run; U2.4 verification was not run. Review logged `U2-01` (High, `ABI / pinned dependency`, blocked) and `U2-02` (High, `Process / phase dependency`, blocked). Phase U2 gate: blocked. Phase U3 must not start until Phase S4 and Phase S5 complete, the build_info release is published and pinned by Phase U1, and Phase U2 is re-run.
+
 ### Phase U3: Hue-lights final verification and defect audit
 
 - [ ] U3.1 Run the hue-lights gate: `bazel build //... --jobs=1`, `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors`, and `bazel run //tools:verify`; record any environment-blocked result with evidence.
@@ -164,3 +170,4 @@ Settled by design grilling on 2026-12-27 (Q1–Q13), then confirmed by the user.
 - 2026-12-27: Phase S5 blocked at S5.1. Annotated tag `v0.3.31` already exists on both remotes at commit `a3464cdfbb3b6db5e3a8a9584a2bc4d72a8e5625` (created 19:14:25Z, before the build_info commits `52754d2`, `656460f`, `29353ea`), and a local `v0.3.31` archive exists from that earlier commit; the approved `v0.3.31` release cannot be created at HEAD without rewriting published history (forbidden), while a normal patch bump would produce `v0.3.32`. Phase S4 is also incomplete (all checkboxes unchecked, no S4 defect entry or commit, background `bazel build //... --jobs=1` still running). Logged `S5-01` and `S5-02` (both High, blocked); no release action, provenance update, or Phase U1 work occurred.
 
 - 2026-12-27: Phase U1 blocked at U1.1. Phase S5 is blocked and recorded no `v0.3.31` release provenance (tag commit, asset URL, archive/binary/header SHA-256). Confirmed tag `v0.3.31` still points to pre-build_info commit `a3464cd` on both remotes and no `v0.3.31` GitHub release or `v0.3.32` tag exists. Logged `U1-01` and `U1-02` (both High, blocked); `third_party/libharness/pin.json` remains at `0.3.30`; no verification run and no pin/docs changes.
+- 2026-12-27: Phase U2 blocked at U2.1. Phase U1 is blocked (`U1-01`, `U1-02`), and the pinned libharness `0.3.30` header and archive lack `libharness_config_resolve_path`, the `libharness_session_options` `build_info_json`/`config_path` fields, and the auto-registered `build_info` tool, so U2.1/U2.2 cannot compile or pass. Logged `U2-01` and `U2-02` (both High, blocked); no source, test, docs, or pin change and no verification run; Phase U3 must not start.

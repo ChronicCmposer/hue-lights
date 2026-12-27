@@ -548,3 +548,21 @@ No other defects found. Checked derived timing for single light, grouped, fan-ou
 - Evidence: Phase U1 declares `Depends on: Phase S5`. In `/root/dev/harness`, commit `6f805f8` is the S5 blocked-defect log commit; Phase S4 checkboxes remain unchecked in both synchronized hue-lights plan copies; `S5-01` and `S5-02` are open/blocked High defects; both remotes lag local `main`. The stage-06 plan gate requires no open Critical or High defect before the next phase.
 - Description: The upstream release phase gate is blocked, so Phase U1 cannot consume a release pin and Phase U2 must not start.
 - Resolution or next step: Keep Phase U1 blocked and do not start Phase U2 until Phase S4 and Phase S5 pass and the pinned release provenance is recorded.
+
+## Phase U2 — hue-harness build_info wiring — 2026-12-27
+
+### U2-01
+- Severity: High
+- Category: ABI / pinned dependency
+- Status: blocked
+- Evidence: `third_party/libharness/pin.json` still pins version `0.3.30` (archive SHA-256 `683982b12f002efb016a117f0108f2879b277f7b610ecdf3ade6a9a3e945756f`, binary SHA-256 `4bc4448a449b372d8da497ef4a3b3ba855aaaa4a96cb14abcee7a7832d8fdab0`, header SHA-256 `6d2687a914e9a648724635d204de9d2bd5458fff4fa311b5581cef15409ece82`). The extracted pinned header at `/cache/bazel/_bazel_root/236dec49cbd7e02297053faf8369eef5/external/+libharness+libharness/include/libharness.h` matches that header SHA-256; its `libharness_session_options` has no `build_info_json` or `config_path` field and it declares no `libharness_config_resolve_path`. The extracted pinned `lib/libharness.a` matches the pinned binary SHA-256; it contains zero occurrences of `config_resolve_path` and zero occurrences of the shared `Return build and configuration information` tool description, so the pinned framework does not auto-register `build_info` either. Re-checked 2026-12-27T19:52Z: `/root/dev/harness` HEAD `6f805f8`, `origin/main` and `github/main` at `a3464cdfbb3b6db5e3a8a9584a2bc4d72a8e5625`, tag `v0.3.31` at `ca5c4e9e728dd773f2463f5b702847729ca8e3a3` pointing to `a3464cd` (before the build_info commits `52754d2`, `656460f`, `29353ea`), no `refs/tags/v0.3.32`, and `gh release list --limit 5` shows `v0.3.30` as the latest release with no `v0.3.31` release.
+- Description: Phase U2.1 requires declaring and calling `libharness_config_resolve_path` and passing `build_info_json` and `config_path` through `libharness_session_options`; Phase U2.2 requires the shared `build_info` tool to appear in session tool definitions and return the documented payload. None of those ABI elements exist in the pinned `v0.3.30` archive, so the phase cannot compile or pass its tests without a new pin.
+- Resolution or next step: Stopped at U2.1 without modifying `core/harness/src/host/ffi.rs`, `core/harness/src/host/mod.rs`, its tests, or `core/harness/README.md`, and without running the U2 verification set. Complete Phase S4, resolve `S5-01`/`S5-02`, publish a stamped `libharness` release (likely `v0.3.32` after user approval) with recorded provenance, complete Phase U1 to pin it, then re-run Phase U2.
+
+### U2-02
+- Severity: High
+- Category: Process / phase dependency
+- Status: blocked
+- Evidence: Phase U2 declares `Depends on: Phase U1`. Phase U1 is blocked with open High defects `U1-01` (missing `v0.3.31` build_info release provenance) and `U1-02` (upstream phase dependency). In both synchronized plan copies (`/root/dev/hue-lights/.ralph/20261227T193017Z-libharness-build-info/implementation-plan.md` and `/root/dev/hue-lights/docs/plans/2026-12-27-libharness-build-info.md`), frontmatter is `status: blocked` and `phase: 6`, all U1 checkboxes are unchecked, all S4 and S5.2-S5.4 checkboxes are unchecked, and `S5-01`, `S5-02`, `U1-01`, and `U1-02` are all open/blocked. `third_party/libharness/pin.json` is unchanged at `0.3.30`; `git show --stat c8def4a` confirms Phase U1 committed only the defect log and plan record.
+- Description: The prerequisite Phase U1 gate is blocked, and the plan's phase protocol states that open Critical or High defects block the next phase.
+- Resolution or next step: Kept Phase U2 blocked and did not start Phase U3. Unblock in order: complete Phase S4, resolve Phase S5 and publish the build_info release, pass Phase U1 to pin it, then run Phase U2.
