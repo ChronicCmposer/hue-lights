@@ -51,17 +51,17 @@ of the default verify gate; mutation live tests also require
 Per-crate pins live under `third_party/<crate>/`; `third_party/README.md`
 documents the layout and each pin group. The pinned `libharness` source is the
 stripped `linux/aarch64` musl release archive
-`libharness-linux-aarch64-musl-v0.3.27.tar.gz` from
+`libharness-linux-aarch64-musl-v0.3.28.tar.gz` from
 `ChronicCmposer/harness`:
 
-- Release: `https://github.com/ChronicCmposer/harness/releases/tag/v0.3.27`
-- Tag commit: `8547bfb9555087e7b882f34927db9891c99e2506`
+- Release: `https://github.com/ChronicCmposer/harness/releases/tag/v0.3.28`
+- Tag commit: `83e920457004fb8cab8c2e99d3c8cd8a69bd3dbd`
 - Asset URL:
-  `https://github.com/ChronicCmposer/harness/releases/download/v0.3.27/libharness-linux-aarch64-musl-v0.3.27.tar.gz`
+  `https://github.com/ChronicCmposer/harness/releases/download/v0.3.28/libharness-linux-aarch64-musl-v0.3.28.tar.gz`
 - Archive SHA-256:
-  `e198522fc3bf3d92555fd0da3b9c10f4f5d313479af08d0a1c54bcafaaa9f4f8`
+  `fe78c6de3be4045f7cce24ee4b40c547af444856d6a2e1f6273a0e93b73a5c20`
 - `lib/libharness.a` SHA-256:
-  `63aac15c7a7dbabf3687086014bd18f7ffe3259b1dba24bb0bd6ba5bead6afcf`
+  `a0507b483e148f9b6d7e154f608352a12fa1d19043d3c6eb4666dee3e846613e`
 - `include/libharness.h` SHA-256:
   `cd487163c967cda519b5f4db7dbad9dc9677e0aa17308e28cf168fb6c176cf54`
 

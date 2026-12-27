@@ -65,7 +65,7 @@ The previous Hue-lights plan is complete and pinned `libharness` `v0.3.27`. This
 | `harness_cli` becomes a thin host and its old UI source files are removed | User chose a physical move into the framework, not a duplicate copy | Design discussion 2026-12-27 |
 | C ABI session options carry optional injected I/O hooks for embedding and hermetic tests; null I/O means process stdio with the full raw-mode TTY editor | Preserves full terminal behavior for real hosts while allowing existing host tests to capture streams deterministically | Implementation requirement for this plan |
 | No new third-party crate pins are needed; the shared session code uses already pinned `libc`, `serde`, `serde_json`, and framework crates | All UI/session dependencies already exist in Harness | Repository inspection 2026-12-27 |
-| New `libharness` pin requires a new published release; expected patch bump is `v0.3.28` after approval | Downstream pin must be immutable and published rather than a local build | Existing release and pin rules |
+| New `libharness` pin requires a new published release; expected patch bump is `v0.3.29` after approval | Downstream pin must be immutable and published rather than a local build | Existing release and pin rules |
 
 ## Harness phases
 
@@ -143,7 +143,7 @@ The previous Hue-lights plan is complete and pinned `libharness` `v0.3.27`. This
 - [ ] S9.1 Run final harness verification for the shared session work: focused framework and harness tests, archive tests, lint tests, and the known non-blocked harness test set. Run `bazel build //core/framework:libharness //tools/libharness_archive/... --jobs=1`; record any environment-blocked libpython static-link evidence.
 - [ ] S9.2 Review the complete harness diff and defect log; confirm no open Critical or High defects, no comments in changed code, ownership and modes (`999:992`, directories `0770`, files `0660`), no unrelated edits, and the release archive remains stripped. Log `S9-NN` with `No defects found.` or the findings.
 - [ ] S9.3 Stop at the release approval gate. Before any version bump, release commit, tag, push, publish, or GitHub upload, obtain explicit user approval as required by the repository release rule. If approval is not granted, record a blocked S9 defect and stop; do not modify the downstream pin or run Hue-lights phases.
-- [ ] S9.4 After approval, run the existing Harness release workflow. Bump the expected patch version to `v0.3.28` using the repository's bump flow, build the release targets with `--config=release --jobs=1`, publish the release archive, push the release commit/tag to the approved remotes, create the GitHub release, upload `libharness-linux-aarch64-musl-v0.3.28.tar.gz`, and verify the archive contains `BUILD-INFO.txt`, README, header, and stripped `lib/libharness.a`.
+- [ ] S9.4 After approval, run the existing Harness release workflow. Bump the expected patch version to `v0.3.29` using the repository's bump flow, build the release targets with `--config=release --jobs=1`, publish the release archive, push the release commit/tag to the approved remotes, create the GitHub release, upload `libharness-linux-aarch64-musl-v0.3.29.tar.gz`, and verify the archive contains `BUILD-INFO.txt`, README, header, and stripped `lib/libharness.a`.
 - [ ] S9.5 Record the release version, tag commit, asset URL, archive SHA-256, binary SHA-256, header SHA-256, and timestamp in the harness release notes, harness README, Hue-lights plan notes and defect logs. Verify the published asset matches the local build. Commit local documentation changes; push only as approved in the release workflow.
 - [ ] S9.6 Confirm the new `libharness` release remains the immutable upstream for Phase U1. Do not rewrite or replace an existing release asset.
 
@@ -186,10 +186,11 @@ The previous Hue-lights plan is complete and pinned `libharness` `v0.3.27`. This
 ## Notes
 
 - Created 2026-12-27 from the completed shared-session design discussion. No implementation has started.
-- Phase S9 is the only release phase. Its approval gate must be satisfied before `v0.3.28` is tagged, pushed, published, or uploaded; until then no Hue-lights pin update is possible.
-- Existing `v0.3.27` remains the current pin until Phase U1 updates it to the approved new release.
+- Phase S9 is the only release phase. Its approval gate must be satisfied before `v0.3.29` is tagged, pushed, published, or uploaded; until then no Hue-lights pin update is possible.
+- Existing `v0.3.28` (published for the H2-04 nested tool-call parameter fix) remains the current pin until Phase U1 updates it to the approved shared-session release.
 - The shared session work must not introduce new third-party crates; use existing pinned Harness dependencies.
 - All session output, observer output, and error text must be secret-free. Keep Hue tool-output redaction at the host tool callback boundary in addition to shared display redaction.
 - Full session parity includes `harness_cli`'s existing TTY editor, commands, colors, stats, and shutdown semantics. Legacy Hue bare line-based tool stderr output and custom observer rendering are removed by default.
 - When a phase changes source files, move the files rather than copying them; keep only one implementation of each shared UI behavior.
 - For Bazel commands that compile or link heavy Rust targets, use `--jobs=1`; record environment-blocked results with command and evidence rather than treating them as code defects.
+- 2026-12-27: The H2-04 MiniCPM nested tool-call parameter fix was published as `libharness` `v0.3.28` (commit `83e920457004fb8cab8c2e99d3c8cd8a69bd3dbd`) and pinned in Hue-lights; the shared-session release in Phase S9/U1 will therefore use the next patch after `v0.3.28` (`v0.3.29`).

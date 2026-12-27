@@ -70,12 +70,12 @@ No overlay or patch files are needed for these crates.
 `third_party/linters` pins the precompiled Starlark and C lint archives, and
 `third_party/workspace-tools` pins the build-provenance and publish binaries.
 `third_party/libharness` pins the stripped `libharness` `linux/aarch64` musl
-release archive `libharness-linux-aarch64-musl-v0.3.27.tar.gz`
-(`e198522fc3bf3d92555fd0da3b9c10f4f5d313479af08d0a1c54bcafaaa9f4f8`) from
-`ChronicCmposer/harness` release tag `v0.3.27` (commit
-`8547bfb9555087e7b882f34927db9891c99e2506`), verifies the extracted
+release archive `libharness-linux-aarch64-musl-v0.3.28.tar.gz`
+(`fe78c6de3be4045f7cce24ee4b40c547af444856d6a2e1f6273a0e93b73a5c20`) from
+`ChronicCmposer/harness` release tag `v0.3.28` (commit
+`83e920457004fb8cab8c2e99d3c8cd8a69bd3dbd`), verifies the extracted
 `lib/libharness.a`
-(`63aac15c7a7dbabf3687086014bd18f7ffe3259b1dba24bb0bd6ba5bead6afcf`) and
+(`a0507b483e148f9b6d7e154f608352a12fa1d19043d3c6eb4666dee3e846613e`) and
 `include/libharness.h`
 (`cd487163c967cda519b5f4db7dbad9dc9677e0aa17308e28cf168fb6c176cf54`), and
 exposes a `cc_import`/`cc_library` `libharness` target. Its extension uses
