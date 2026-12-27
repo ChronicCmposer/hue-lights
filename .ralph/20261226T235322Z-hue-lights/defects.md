@@ -1,0 +1,49 @@
+# Defect Log — hue-lights: Hue CLIP v2 library, Harness tools, and host
+
+Format: `H<phase>-NN` entries for harness phases and `L<phase>-NN` entries for hue-lights phases, with severity (`Critical`/`High`/`Medium`/`Low`/`Info`), category, status (`open`/`fixed`/`deferred`/`blocked`), evidence, description, and resolution or next step. Critical or High defects block the next phase.
+
+The implementing phase owns implementation verification, review, defect classification, and defect logging for its scope. Append entries; never rewrite historical entries. Mirror entries to `/root/dev/harness/docs/defects/2026-12-26-libharness.md` for harness phases and `/root/dev/hue-lights/docs/defects/2026-12-26-hue-lights.md` for hue-lights phases. Write `No defects found.` plus what was checked when a phase finds none.
+
+No phases have completed yet.
+
+## Phase H1 — Shared framework config and bootstrap extraction — 2026-12-27
+
+No defects found. Checked shared `config_file` API compatibility, harness_cli full 16-field schema/defaults/error messages and public test outcomes, no duplicated bootstrap behavior, token redaction in debug/errors, comment-free sources, ownership/modes (`999:992`, files `0660`), dependency-closure queries, Starlark lint, focused framework/harness config tests, and the libpython link guard.
+
+Verification note (not a code defect): the full phase command `bazel test //core/framework/... //core/harness_cli/... --nocache_test_results --test_output=errors` was environment-blocked only for libpython-linked targets (`session_test`, `harness_cli`, `e2e_test`): the static link action exited with `clang++: error: unable to execute command: Killed` even with `--jobs=1` (available host memory about 3.2 GiB, no swap). All 24 non-blocked tests passed, including every `//core/framework/...` target (`config_file_test` etc.) and all harness_cli light tests including `config_test`; details are recorded in the synchronized hue-lights plan.
+
+## Phase H2 — Framework C ABI agent facade and staticlib target — 2026-12-27
+
+### H2-01
+- Severity: Medium
+- Category: Reliability / prompt accounting (pre-existing framework behavior exposed by the C ABI)
+- Status: open
+- Evidence: A loopback mock model response with a tool call whose arguments were `{not json` returned `LIBHARNESS_STATUS_RUNTIME` with `{"error":{"status":3,"code":"runtime","message":"context error: prompt accounting failed: message 1: tool call 0 arguments are not valid JSON: key must be a string at line 1 column 2"}}` on the next model request; valid-JSON argument errors (for example `{"text":5}` and `{}`) returned tool error results and let the turn continue.
+- Description: The C ABI contains the malformed-argument failure as structured error JSON without panic or secret leakage, but the framework's context projection aborts the turn on the following model request instead of feeding the malformed-argument tool error back to the model. This contradicts the README statement that malformed arguments become tool error results rather than aborting the turn.
+- Resolution or next step: Keep the C ABI's structured runtime error boundary and harden the framework prompt accounting for invalid model tool-call arguments in a follow-up change with regression tests for both prompt renderers. Not introduced by Phase H2; valid-JSON argument errors are covered by `//core/framework:c_api_test`.
+
+### H2-02
+- Severity: Low
+- Category: Secret handling
+- Status: fixed
+- Evidence: `//core/framework:c_api_test` `secret_values_are_redacted_from_error_json` passes a tool definition whose unknown field key is the configured `apiToken` and asserts the structured error JSON does not contain the token; `create_agent` redacts tool-definition parse and registration errors with `config.api_token`.
+- Description: During implementation review, tool-definition validation errors were not passed through the configured-token redaction path used for config, agent-build, and runtime errors.
+- Resolution or next step: Fixed in `core/framework/src/c_api.rs` by wrapping `parse_tools` errors with `redact_secret`; regression coverage added in `core/framework/tests/c_api_test.rs`.
+
+## Phase H3 — Config/bootstrap, build-info, and initial-context C exports — 2026-12-27
+
+No defects found. Checked contract/ABI stability, structured error secrecy/token redaction, no file writes on invalid or non-TTY missing-config paths, initial-context message ordering/pruning/accounting and creation-time overflow errors, build-info unstamped defaults and stamp propagation, exported staticlib symbols, comment-free sources, ownership/modes (`999:992`, files `0660`), `git diff --check`, framework tests, lints, and libpython link guard.
+
+## Phase H4 — `libharness` release archive and publish wiring — 2026-12-27
+
+No defects found. Checked archive exact layout/required files/content/modes and hermetic `pkg_tar` action with no host tools, stamped build-info propagation (`v1.2.3`/commit status then unstamped restore), `//:publish` target manifest and release tooling target list, archive/plugin/docs synchronization, comment-free sources, ownership/modes (`999:992`, files `0660`, directories `0770`), `git diff --check`, focused archive/plugin/framework tests, lints, and libpython link guard.
+
+## Phase H5 — Harness release and `libharness` asset publication — 2026-12-27
+
+### H5-01
+- Severity: High
+- Category: Release / approval gate
+- Status: blocked
+- Evidence: `bazel build //...` and `bazel build //... --jobs=1` failed only on libpython-linked static links with `clang++: error: unable to execute command: Killed` (`//core/harness_cli:harness_cli`, `//core/harness_cli:session_test`; about 5.0 GiB available memory, no swap). `bazel test //third_party/... //core/... //tools/... --nocache_test_results --test_output=errors` aborted on the same link kill for `//core/tools/python_eval:python_eval_suite_test`; with `--keep_going`, 116 of 118 tests passed and only `//core/harness_cli:e2e_test` and `//core/harness_cli:session_test` failed to build. `bazel run //tools:verify` passed the libpython link guard (`5 allowed target(s)`) and failed in `bazel build //...` on `//core/harness_cli:harness_cli` with the same OOM kill. Focused framework/archive/release-plugin tests passed 20/20; comment lints passed 2/2. No explicit user approval for release actions was available.
+- Description: Phase H5 release actions (commit of release changes, annotated patch version bump, `--config=release` build, tag, push, canonical `//:publish`, and GitHub release upload) require explicit user approval and could not run; therefore no `libharness-linux-aarch64-musl-vX.Y.Z.tar.gz` URL or SHA-256 exists. The libpython link kills match the known host memory limit recorded in Phase H1 and are not a code defect.
+- Resolution or next step: Obtain explicit user approval, then run the harness release workflow and upload the libharness archive to the matching GitHub release; record its version, URL, and SHA-256 in the plan and hue-lights status. Later phases remain blocked until then.
