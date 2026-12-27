@@ -1,6 +1,6 @@
 use libhue::{
     BridgeResource, GroupView, GroupedLightState, HueError, LightResource, LightState,
-    MutationResult, ResourceId, ResourceType, SceneRecall, SceneResource,
+    ResourceId, ResourceType, SceneRecall, SceneResource,
 };
 use serde::{Serialize, Serializer};
 use serde_json::Value;
@@ -319,6 +319,100 @@ impl TargetWriteResult {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneLightResult {
+    resource_id: ResourceId,
+    verified: bool,
+    observed: Value,
+    error: Option<HueError>,
+}
+
+impl SceneLightResult {
+    pub fn new(
+        resource_id: ResourceId,
+        verified: bool,
+        observed: Value,
+        error: Option<HueError>,
+    ) -> Self {
+        Self {
+            resource_id,
+            verified,
+            observed,
+            error,
+        }
+    }
+
+    pub fn resource_id(&self) -> &ResourceId {
+        &self.resource_id
+    }
+
+    pub fn verified(&self) -> bool {
+        self.verified
+    }
+
+    pub fn observed(&self) -> &Value {
+        &self.observed
+    }
+
+    pub fn error(&self) -> Option<&HueError> {
+        self.error.as_ref()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneRecallResult {
+    resource_id: ResourceId,
+    resource_type: ResourceType,
+    recall: SceneRecall,
+    verified: bool,
+    lights: Vec<SceneLightResult>,
+    diagnostics: Vec<String>,
+}
+
+impl SceneRecallResult {
+    pub fn new(
+        resource_id: ResourceId,
+        resource_type: ResourceType,
+        recall: SceneRecall,
+        verified: bool,
+        lights: Vec<SceneLightResult>,
+        diagnostics: Vec<String>,
+    ) -> Self {
+        Self {
+            resource_id,
+            resource_type,
+            recall,
+            verified,
+            lights,
+            diagnostics,
+        }
+    }
+
+    pub fn resource_id(&self) -> &ResourceId {
+        &self.resource_id
+    }
+
+    pub fn resource_type(&self) -> ResourceType {
+        self.resource_type
+    }
+
+    pub fn recall(&self) -> &SceneRecall {
+        &self.recall
+    }
+
+    pub fn verified(&self) -> bool {
+        self.verified
+    }
+
+    pub fn lights(&self) -> &[SceneLightResult] {
+        &self.lights
+    }
+
+    pub fn diagnostics(&self) -> &[String] {
+        &self.diagnostics
+    }
+}
+
 pub trait HueBackend: Send + Sync {
     fn bridge_info(&self) -> HueResult<HueReadResult<BridgeResource>>;
 
@@ -358,5 +452,5 @@ pub trait HueBackend: Send + Sync {
         &self,
         scene_id: &ResourceId,
         recall: &SceneRecall,
-    ) -> HueResult<MutationResult<SceneRecall>>;
+    ) -> HueResult<SceneRecallResult>;
 }

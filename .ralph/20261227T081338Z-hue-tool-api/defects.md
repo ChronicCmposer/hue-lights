@@ -66,3 +66,15 @@ No other defects found. Checked selector resolution, candidate-listing ambiguity
 ## Phase T5 — `hue_adjust` relative brightness writer — 2026-12-27
 
 No defects found. Checked `factor` multiplication and signed `brightness_delta` addition with round-to-nearest and 0–100 clamping, mutually exclusive adjustment validation, selector and duplicate rejection without value echo, room and zone expansion to member lights, off-light skip reporting and `include_off` behavior without `on`, confirmed-cache brightness reads, duration default 0, reuse of the sequential PUT and shared confirmation deadline pipeline, partial PUT failure and unconfirmed results, skipped result payload fields, bounded target counts, comment-free sources, ownership and modes (`999:992`, files `0660`), focused build, seven-target test/lint run, and synchronized plan copies. No open Critical or High defect. Phase T5 gate: passed.
+
+## Phase T6 — Event-confirmed scene recall — 2026-12-27
+
+### T6-01
+- Severity: Low
+- Category: Expected-state derivation / read-model serialization
+- Status: fixed
+- Evidence: Initial `//core/harness:backend_test` run failed four recall tests because serializing `libhue` read-model scene action states wrote `dimming.min_dim_level: null` (and would write null optional `color_temperature` and `color` fields), so expected state never matched the cached light state. `scene_action_fields` now builds expected fields from accessors (`on`, `brightness`, `mirek`, `xy`) without null optional fields; `//core/harness:backend_test`, `//core/harness:e2e_test`, `//core/tools:mutation_tools_test`, and `//core/tools:read_tools_test` pass.
+- Description: The scene recall expected-state derivation initially used the read models' derived serialization, whose absent optional fields serialize as JSON nulls instead of being omitted, preventing confirmation matching.
+- Resolution or next step: Fixed during implementation in `core/harness/src/backend.rs` by explicitly constructing expected wire-state objects from scene action accessors and recall `dimming` brightness.
+
+No other defects found. Checked expected member-light state from scene `on`, `dimming`, `color_temperature`, and `color` actions plus recall `dimming` override, non-light action skipping, deterministic light ordering, member lookup, immediate confirmation of matching cached members, partial confirmation, shared confirmation deadline and overflow-safe remaining time, disconnected live-GET fallback with per-light errors, scene lookup and not-found behavior, `hue_recall_scene` argument compatibility, success and failure envelope shapes, advisory diagnostics and rejected-value absence, comment-free sources, ownership and modes (`999:992`, files `0660`), focused build, five-target test/lint run, affected read-tools test, and synchronized plan copies. No open Critical or High defect. Phase T6 gate: passed.

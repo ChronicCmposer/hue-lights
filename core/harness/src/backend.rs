@@ -5,15 +5,16 @@ use std::time::{Duration, Instant};
 
 use hue_tools::{
     BrightnessAdjustment, HueBackend, HueReadResult, HueReadSource, HueResult, HueWriteResult,
-    TargetKind, TargetSelector, TargetState, TargetWrite, TargetWriteResult, WritePath,
+    SceneLightResult, SceneRecallResult, TargetKind, TargetSelector, TargetState, TargetWrite,
+    TargetWriteResult, WritePath,
 };
 use libhue::state::{BRIGHTNESS_MAX, BRIGHTNESS_MIN, DimmingState, DynamicsState};
 use libhue::{
     BridgeResource, GroupKind, GroupView, GroupedLightState, HueError, LightResource, LightState,
-    MutationResult, ResourceId, ResourceType, SceneRecall, SceneResource,
+    ResourceId, ResourceType, SceneActionState, SceneRecall, SceneResource,
 };
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 pub(crate) const DEFAULT_WRITE_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(1);
 const CONFIRMATION_POLL_INTERVAL: Duration = Duration::from_millis(5);
@@ -373,6 +374,69 @@ fn adjusted_brightness(current: f64, adjustment: BrightnessAdjustment) -> f64 {
     raw.round().clamp(BRIGHTNESS_MIN, BRIGHTNESS_MAX)
 }
 
+fn scene_action_fields(action: &SceneActionState) -> Map<String, Value> {
+    let mut fields = Map::new();
+    if let Some(on) = action.on() {
+        fields.insert("on".to_owned(), json!({"on": on.on()}));
+    }
+    if let Some(dimming) = action.dimming() {
+        fields.insert(
+            "dimming".to_owned(),
+            json!({"brightness": dimming.brightness()}),
+        );
+    }
+    if let Some(color_temperature) = action.color_temperature() {
+        if let Some(mirek) = color_temperature.mirek() {
+            fields.insert("color_temperature".to_owned(), json!({"mirek": mirek}));
+        }
+    }
+    if let Some(color) = action.color() {
+        fields.insert(
+            "color".to_owned(),
+            json!({"xy": {"x": color.xy().x(), "y": color.xy().y()}}),
+        );
+    }
+    fields
+}
+
+fn expected_scene_lights(
+    scene: &SceneResource,
+    recall: &SceneRecall,
+) -> BTreeMap<ResourceId, Map<String, Value>> {
+    let mut expected: BTreeMap<ResourceId, Map<String, Value>> = BTreeMap::new();
+    for action in scene.actions() {
+        if action.target().rtype() != ResourceType::Light.as_str() {
+            continue;
+        }
+        let fields = expected
+            .entry(action.target().rid().clone())
+            .or_default();
+        for (name, value) in scene_action_fields(action.action()) {
+            fields.insert(name, value);
+        }
+    }
+    if let Some(dimming) = recall.dimming() {
+        let dimming = json!({"brightness": dimming.brightness()});
+        for fields in expected.values_mut() {
+            fields.insert("dimming".to_owned(), dimming.clone());
+        }
+    }
+    expected
+}
+
+struct PendingRecallLight {
+    index: usize,
+    key: ResourceKey,
+    expected: Map<String, Value>,
+}
+
+struct WorkingRecallLight {
+    id: ResourceId,
+    verified: bool,
+    observed: Value,
+    error: Option<HueError>,
+}
+
 pub struct HueStoreBackend {
     store: Store,
     service: Arc<HueService>,
@@ -701,6 +765,89 @@ impl HueStoreBackend {
             }
         }
         Ok(plans)
+    }
+
+    fn confirm_scene_lights(
+        &self,
+        expected: BTreeMap<ResourceId, Map<String, Value>>,
+    ) -> Vec<SceneLightResult> {
+        let mut results: Vec<WorkingRecallLight> = expected
+            .keys()
+            .cloned()
+            .map(|id| WorkingRecallLight {
+                id,
+                verified: false,
+                observed: Value::Null,
+                error: None,
+            })
+            .collect();
+        let mut pending: Vec<PendingRecallLight> = expected
+            .into_iter()
+            .enumerate()
+            .map(|(index, (id, expected))| PendingRecallLight {
+                index,
+                key: ResourceKey::new(ResourceType::Light.as_str(), id),
+                expected,
+            })
+            .collect();
+        if !pending.is_empty() {
+            let started = Instant::now();
+            loop {
+                let mut remaining = Vec::new();
+                for item in pending.drain(..) {
+                    if let Some(observed) = self.matching_observed(&item.key, &item.expected) {
+                        let result = &mut results[item.index];
+                        result.verified = true;
+                        result.observed = observed;
+                    } else {
+                        remaining.push(item);
+                    }
+                }
+                pending = remaining;
+                if pending.is_empty() {
+                    break;
+                }
+                if !self.connected() {
+                    for item in pending.drain(..) {
+                        let result = &mut results[item.index];
+                        match self.live_confirm(&item.key, &item.expected) {
+                            Ok((verified, observed)) => {
+                                result.verified = verified;
+                                result.observed = observed;
+                            }
+                            Err(error) => {
+                                result.verified = false;
+                                result.observed = self.current_observed(&item.key);
+                                result.error = Some(error);
+                            }
+                        }
+                    }
+                    break;
+                }
+                let elapsed = started.elapsed();
+                if elapsed >= self.confirmation_timeout {
+                    for item in pending.drain(..) {
+                        let result = &mut results[item.index];
+                        result.verified = false;
+                        result.observed = self.current_observed(&item.key);
+                    }
+                    break;
+                }
+                let remaining_time = self.confirmation_timeout.saturating_sub(elapsed);
+                thread::sleep(remaining_time.min(CONFIRMATION_POLL_INTERVAL));
+            }
+        }
+        results
+            .into_iter()
+            .map(|result| {
+                SceneLightResult::new(
+                    result.id,
+                    result.verified,
+                    result.observed,
+                    result.error,
+                )
+            })
+            .collect()
     }
 
     fn execute_plans(&self, plans: Vec<WritePlan>) -> HueResult<Vec<TargetWriteResult>> {
@@ -1062,7 +1209,31 @@ impl HueBackend for HueStoreBackend {
         &self,
         scene_id: &ResourceId,
         recall: &SceneRecall,
-    ) -> HueResult<MutationResult<SceneRecall>> {
-        self.service.recall_scene(scene_id.clone(), *recall)
+    ) -> HueResult<SceneRecallResult> {
+        if !self.connected() {
+            self.refresh_all()?;
+        }
+        let scene = self.store.select(|state| {
+            let scenes = state.scenes()?;
+            scenes
+                .into_iter()
+                .find(|scene| scene.id() == scene_id)
+                .ok_or_else(|| HueError::not_found(format!("scene {scene_id} was not found")))
+        })?;
+        let expected = expected_scene_lights(&scene, recall);
+        let result = self.service.recall_scene(scene_id.clone(), *recall)?;
+        let diagnostics = result.diagnostics().to_vec();
+        let resource_id = result.resource_id().clone();
+        let resource_type = result.resource_type();
+        let lights = self.confirm_scene_lights(expected);
+        let verified = lights.iter().all(SceneLightResult::verified);
+        Ok(SceneRecallResult::new(
+            resource_id,
+            resource_type,
+            *recall,
+            verified,
+            lights,
+            diagnostics,
+        ))
     }
 }

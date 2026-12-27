@@ -13,8 +13,8 @@ use crate::arguments::{
     nested_object, object, reject_unknown_fields, required_field,
 };
 use crate::backend::{
-    BrightnessAdjustment, HueBackend, HueWriteResult, TargetKind, TargetSelector, TargetState,
-    TargetWrite, TargetWriteResult, WritePath,
+    BrightnessAdjustment, HueBackend, HueWriteResult, SceneRecallResult, TargetKind,
+    TargetSelector, TargetState, TargetWrite, TargetWriteResult, WritePath,
 };
 use crate::outcome::{ToolFailure, serialize_payload};
 use crate::schema::{
@@ -70,6 +70,8 @@ struct SceneRecallPayload<'a> {
     resource_id: &'a ResourceId,
     resource_type: ResourceType,
     recall: &'a SceneRecall,
+    verified: bool,
+    results: Vec<Value>,
 }
 
 #[derive(Serialize)]
@@ -512,11 +514,81 @@ fn recall_scene(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, To
     let id = id_field(map)?;
     let recall = parse_scene_recall(required_field(map, RECALL_ARGUMENT, "")?)?;
     let result = backend.recall_scene(&id, &recall).map_err(ToolFailure::hue)?;
-    serialize_payload(&SceneRecallPayload {
-        resource_id: result.resource_id(),
-        resource_type: result.resource_type(),
-        recall: result.state(),
-    })
+    recall_payload(&result)
+}
+
+fn recall_payload(result: &SceneRecallResult) -> Result<Value, ToolFailure> {
+    if result.verified() {
+        let results = result
+            .lights()
+            .iter()
+            .map(|light| {
+                json!({
+                    "resource_id": light.resource_id(),
+                    "verified": light.verified(),
+                    "observed": light.observed(),
+                })
+            })
+            .collect();
+        return serialize_payload(&SceneRecallPayload {
+            resource_id: result.resource_id(),
+            resource_type: result.resource_type(),
+            recall: result.recall(),
+            verified: true,
+            results,
+        });
+    }
+    let failed = result
+        .lights()
+        .iter()
+        .filter(|light| !light.verified())
+        .count();
+    let mut failure_results = Vec::with_capacity(result.lights().len());
+    for light in result.lights() {
+        let mut value = json!({
+            "resource_id": light.resource_id(),
+            "verified": light.verified(),
+            "observed": light.observed(),
+        });
+        if let Some(error) = light.error() {
+            if let Some(map) = value.as_object_mut() {
+                map.insert(
+                    "error".to_owned(),
+                    json!({
+                        "category": error.category().as_str(),
+                        "message": error.context(),
+                    }),
+                );
+            }
+        }
+        failure_results.push(value);
+    }
+    let first_error = result.lights().iter().find_map(|light| light.error());
+    let (category, message) = match first_error {
+        Some(error) => (
+            error.category().as_str(),
+            format!(
+                "scene {} recall failed for {failed} of {} lights: {}",
+                result.resource_id(),
+                result.lights().len(),
+                error.context()
+            ),
+        ),
+        None => (
+            "unconfirmed",
+            format!(
+                "scene {} recall was not confirmed for {failed} of {} lights",
+                result.resource_id(),
+                result.lights().len()
+            ),
+        ),
+    };
+    Err(ToolFailure::with_results(
+        category,
+        message,
+        failure_results,
+        result.diagnostics().to_vec(),
+    ))
 }
 
 fn parse_light_state(value: &Value, path: &str) -> Result<LightState, ToolFailure> {

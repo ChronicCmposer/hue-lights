@@ -4,8 +4,9 @@ use hue_tools::{
     BRIDGE_INFO_TOOL, BrightnessAdjustment, GET_GROUP_TOOL, GET_LIGHT_TOOL, HUE_ADJUST_TOOL,
     HUE_SET_TOOL, HueBackend, HueReadResult, HueResult, HueWriteResult, LIST_GROUPS_TOOL,
     LIST_LIGHTS_TOOL, LIST_SCENES_TOOL, MAX_SET_TARGETS, RECALL_SCENE_TOOL, SET_GROUP_TOOL,
-    SET_LIGHT_TOOL, TargetSelector, TargetState, TargetWrite, TargetWriteResult, ToolDefinition,
-    ToolOutcome, WritePath, execute_tool, execute_tool_json, tool_definitions,
+    SET_LIGHT_TOOL, SceneLightResult, SceneRecallResult, TargetSelector, TargetState, TargetWrite,
+    TargetWriteResult, ToolDefinition, ToolOutcome, WritePath, execute_tool, execute_tool_json,
+    tool_definitions,
 };
 use libhue::state::{
     BRIGHTNESS_MAX, BRIGHTNESS_MIN, DimmingState, DynamicsState, GRADIENT_POINTS_MAX,
@@ -14,7 +15,7 @@ use libhue::state::{
 };
 use libhue::{
     BridgeResource, GroupView, GroupedLightState, HueError, LightResource, LightState,
-    MAX_RESOURCE_ID_LEN, MutationResult, ResourceId, ResourceType, SceneRecall, SceneResource,
+    MAX_RESOURCE_ID_LEN, ResourceId, ResourceType, SceneRecall, SceneResource,
 };
 use serde_json::{Map, Value, json};
 
@@ -65,6 +66,9 @@ struct FakeBackend {
     set_group_diagnostics: Vec<String>,
     set_targets_results: Vec<TargetWriteResult>,
     adjust_results: Vec<TargetWriteResult>,
+    recall_scene_verified: bool,
+    recall_scene_lights: Vec<SceneLightResult>,
+    recall_scene_diagnostics: Vec<String>,
     calls: Mutex<Vec<RecordedCall>>,
 }
 
@@ -84,6 +88,9 @@ impl FakeBackend {
             set_group_diagnostics: Vec::new(),
             set_targets_results: Vec::new(),
             adjust_results: Vec::new(),
+            recall_scene_verified: true,
+            recall_scene_lights: Vec::new(),
+            recall_scene_diagnostics: Vec::new(),
             calls: Mutex::new(Vec::new()),
         }
     }
@@ -215,7 +222,7 @@ impl HueBackend for FakeBackend {
         &self,
         scene_id: &ResourceId,
         recall: &SceneRecall,
-    ) -> HueResult<MutationResult<SceneRecall>> {
+    ) -> HueResult<SceneRecallResult> {
         let payload = serde_json::to_value(recall).expect("scene recall json");
         self.record(RecordedCall::RecallScene {
             id: scene_id.as_str().to_owned(),
@@ -224,10 +231,13 @@ impl HueBackend for FakeBackend {
         if let Some(error) = &self.recall_scene_error {
             return Err(error.clone());
         }
-        Ok(MutationResult::new(
+        Ok(SceneRecallResult::new(
             scene_id.clone(),
             ResourceType::Scene,
             *recall,
+            self.recall_scene_verified,
+            self.recall_scene_lights.clone(),
+            self.recall_scene_diagnostics.clone(),
         ))
     }
 }
@@ -1133,6 +1143,8 @@ fn recall_scene_accepts_action_duration_and_dimming() {
                     "resource_id": "scene-1",
                     "resource_type": "scene",
                     "recall": expected,
+                    "verified": true,
+                    "results": [],
                 }
             })
         );
@@ -1144,6 +1156,143 @@ fn recall_scene_accepts_action_duration_and_dimming() {
             }]
         );
     }
+}
+
+fn scene_light_result(id: &str, verified: bool, observed: Value) -> SceneLightResult {
+    SceneLightResult::new(
+        ResourceId::parse(id).expect("resource id"),
+        verified,
+        observed,
+        None,
+    )
+}
+
+#[test]
+fn recall_scene_returns_verified_per_light_observations() {
+    let mut backend = FakeBackend::new();
+    backend.recall_scene_lights = vec![
+        scene_light_result(
+            "light-1",
+            true,
+            json!({"on": {"on": true}, "dimming": {"brightness": 42.0}}),
+        ),
+        scene_light_result(
+            "light-2",
+            true,
+            json!({"on": {"on": true}, "dimming": {"brightness": 42.0}}),
+        ),
+    ];
+    let outcome = execute_tool(
+        &backend,
+        RECALL_SCENE_TOOL,
+        &json!({"id": "scene-1", "recall": {"action": "active"}}),
+    );
+    assert_eq!(
+        assert_success(&outcome),
+        json!({
+            "ok": true,
+            "result": {
+                "resource_id": "scene-1",
+                "resource_type": "scene",
+                "recall": {"action": "active"},
+                "verified": true,
+                "results": [
+                    {
+                        "resource_id": "light-1",
+                        "verified": true,
+                        "observed": {"on": {"on": true}, "dimming": {"brightness": 42.0}},
+                    },
+                    {
+                        "resource_id": "light-2",
+                        "verified": true,
+                        "observed": {"on": {"on": true}, "dimming": {"brightness": 42.0}},
+                    },
+                ],
+            }
+        })
+    );
+}
+
+#[test]
+fn recall_scene_unconfirmed_returns_partial_light_results_and_diagnostics() {
+    let mut backend = FakeBackend::new();
+    backend.recall_scene_verified = false;
+    backend.recall_scene_lights = vec![
+        scene_light_result("light-1", true, json!({"on": {"on": true}})),
+        scene_light_result(
+            "light-2",
+            false,
+            json!({"on": {"on": false}, "dimming": {"brightness": 20.0}}),
+        ),
+    ];
+    backend.recall_scene_diagnostics = vec!["bridge reported communication issues".to_owned()];
+    let outcome = execute_tool(
+        &backend,
+        RECALL_SCENE_TOOL,
+        &json!({"id": "scene-1", "recall": {"action": "active"}}),
+    );
+    assert!(outcome.is_error());
+    assert_eq!(
+        outcome_json(&outcome),
+        json!({
+            "ok": false,
+            "error": {
+                "category": "unconfirmed",
+                "message": "scene scene-1 recall was not confirmed for 1 of 2 lights",
+                "results": [
+                    {
+                        "resource_id": "light-1",
+                        "verified": true,
+                        "observed": {"on": {"on": true}},
+                    },
+                    {
+                        "resource_id": "light-2",
+                        "verified": false,
+                        "observed": {"on": {"on": false}, "dimming": {"brightness": 20.0}},
+                    },
+                ],
+                "diagnostics": ["bridge reported communication issues"],
+            }
+        })
+    );
+}
+
+#[test]
+fn recall_scene_live_confirmation_error_reports_per_light_error_category() {
+    let mut backend = FakeBackend::new();
+    backend.recall_scene_verified = false;
+    backend.recall_scene_lights = vec![SceneLightResult::new(
+        ResourceId::parse("light-1").expect("resource id"),
+        false,
+        json!({"on": {"on": false}}),
+        Some(HueError::http_status(503, "bridge unavailable")),
+    )];
+    let outcome = execute_tool(
+        &backend,
+        RECALL_SCENE_TOOL,
+        &json!({"id": "scene-1", "recall": {"action": "active"}}),
+    );
+    assert!(outcome.is_error());
+    assert_eq!(
+        outcome_json(&outcome),
+        json!({
+            "ok": false,
+            "error": {
+                "category": "http",
+                "message": "scene scene-1 recall failed for 1 of 1 lights: bridge unavailable",
+                "results": [{
+                    "resource_id": "light-1",
+                    "verified": false,
+                    "observed": {"on": {"on": false}},
+                    "error": {
+                        "category": "http",
+                        "message": "bridge unavailable",
+                    },
+                }],
+                "diagnostics": [],
+            }
+        })
+    );
 }
 
 #[test]

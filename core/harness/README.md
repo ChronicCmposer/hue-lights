@@ -198,7 +198,7 @@ single-threaded `HueService` that owns the async Hue client runtime.
 | `set_light`, `set_group` | Sends the Hue mutation without an optimistic cache update, then waits for the cache to match the requested fields from a confirming event, cached no-op match, or disconnected-listener live GET; returns `verified`, `observed`, and advisory diagnostics |
 | `set_targets` | Resolves target selectors by explicit ID or case-insensitive exact name with optional kind; chooses one `grouped_light` PUT or member-light fan-out; sends sequential PUTs and waits for all confirmations under one shared deadline; returns per-target best-effort results with their `path` |
 | `adjust_brightness` | Resolves selectors, expands rooms and zones to member lights, reads each light's confirmed cached brightness, computes `factor` multiplication or signed `brightness_delta` addition, rounds to the nearest integer, clamps to 0–100, skips off lights unless `include_off` is set, and sends member-light PUTs through the sequential PUT and shared confirmation pipeline |
-| `recall_scene` | Sends the Hue mutation and returns the result without changing the cache |
+| `recall_scene` | Derives expected member-light state from the scene's stored actions (with recall `dimming` overriding expected brightness), sends the recall mutation, confirms matching cached lights immediately or waits for confirming light events under the shared deadline, falls back to per-light live GETs when disconnected, and returns per-light verification and observations |
 
 Every read method returns `hue_tools::HueReadResult` with the value, a `source`
 of `cache` when no live refresh happened or `live` when the method fetched or
@@ -221,6 +221,8 @@ backend returns `verified: false` with the current cached observed state and any
 redacted advisory bridge diagnostics; the tools layer converts that result to
 an `unconfirmed` error envelope. HTTP 2xx mutation responses that carry an
 `errors` array remain advisory successes instead of hard failures.
+`recall_scene` uses the same confirmation timeout and live-GET fallback for each
+scene member light under one shared deadline.
 
 `set_targets` resolves explicit IDs anywhere or exact names case-insensitively
 with an optional light, room, or zone kind filter; unknown names and ambiguity
@@ -245,6 +247,17 @@ empty groups, unknown selectors, and duplicate resolved lights are validation
 errors before any PUT. Skipped results have `skipped: true`, and partial PUT
 failures or unconfirmed targets are reported per target under the shared
 confirmation deadline.
+
+`recall_scene` resolves the scene from the cache (refreshing all resources
+first when disconnected) and derives expected state for each scene action that
+targets a light from `on`, `dimming`, `color_temperature`, and `color`; a recall
+`dimming` overrides the expected brightness for every member light. It sends the
+recall PUT, confirms cached already-matching members immediately, waits for
+confirming light events for the rest under the shared confirmation deadline,
+and confirms each remaining light with one live GET when the listener is
+disconnected. The result reports per-light `verified` and `observed` values with
+`verified: true` only when every member is confirmed, per-light fallback errors
+when a live GET fails, and the recall PUT's advisory diagnostics.
 
 The listener reseeds the store after a reconnect so cache contents match the
 bridge again.

@@ -6,16 +6,16 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use hue_harness::{Clock, FixedClock, Harness, HarnessOptions, ListenerStatus, SeedStatus};
 use hue_tools::{
-    BrightnessAdjustment, HueReadSource, SET_LIGHT_TOOL, TargetKind, TargetSelector, TargetState,
-    TargetWrite, WritePath, execute_tool,
+    BrightnessAdjustment, HueReadSource, RECALL_SCENE_TOOL, SET_LIGHT_TOOL, TargetKind,
+    TargetSelector, TargetState, TargetWrite, WritePath, execute_tool,
 };
 use libhue::state::{
     ColorState, DimmingState, DynamicsState, Effect, EffectsState, GradientPoint, GradientState,
-    XyColor,
+    RecallAction, XyColor,
 };
 use libhue::{
     BridgeEndpoint, BridgeTrustConfig, ErrorCategory, HueClientOptions, HttpTimeouts, LightState,
-    ResourceId, ResourceType, RetryPolicy,
+    ResourceId, ResourceType, RetryPolicy, SceneRecall,
 };
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -92,6 +92,7 @@ struct BridgeState {
     advisory_puts: AtomicUsize,
     stream_connects: AtomicUsize,
     active_streams: AtomicUsize,
+    recall_resources: Mutex<Option<Vec<Value>>>,
     events: tokio::sync::broadcast::Sender<StreamMessage>,
 }
 
@@ -106,8 +107,16 @@ impl BridgeState {
             advisory_puts: AtomicUsize::new(0),
             stream_connects: AtomicUsize::new(0),
             active_streams: AtomicUsize::new(0),
+            recall_resources: Mutex::new(None),
             events,
         }
+    }
+
+    fn set_recall_resources(&self, resources: Vec<Value>) {
+        *self
+            .recall_resources
+            .lock()
+            .expect("recall resources lock") = Some(resources);
     }
 
     fn set_resources(&self, resources: Vec<Value>) {
@@ -431,6 +440,16 @@ async fn serve_connection(
                 let mut segments = path.rsplit('/');
                 let id = segments.next().unwrap_or_default();
                 let kind = segments.next().unwrap_or_default();
+                if kind == "scene" {
+                    let next = state
+                        .recall_resources
+                        .lock()
+                        .expect("recall resources lock")
+                        .take();
+                    if let Some(resources) = next {
+                        *state.resources.lock().expect("resources lock") = resources;
+                    }
+                }
                 let identifier = json!({"rid": id, "rtype": kind});
                 (200, BridgeState::envelope(vec![identifier]))
             }
@@ -507,6 +526,24 @@ fn scene_json() -> Value {
         "type": "scene",
         "id_v1": "/scenes/1",
         "actions": [],
+        "group": {"rid": "room-1", "rtype": "room"},
+        "metadata": {"name": "Relax", "archetype": "relax"}
+    })
+}
+
+fn scene_action_json(light_id: &str, action: Value) -> Value {
+    json!({
+        "target": {"rid": light_id, "rtype": "light"},
+        "action": action
+    })
+}
+
+fn scene_with_actions_json(id: &str, actions: Vec<Value>) -> Value {
+    json!({
+        "id": id,
+        "type": "scene",
+        "id_v1": "/scenes/1",
+        "actions": actions,
         "group": {"rid": "room-1", "rtype": "room"},
         "metadata": {"name": "Relax", "archetype": "relax"}
     })
@@ -2162,6 +2199,362 @@ fn adjust_brightness_include_off_adjusts_off_light_without_turning_on() {
         .into_value();
     assert!(!light.on().on());
     assert_eq!(light.dimming().expect("dimming").brightness(), 15.0);
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn recall_scene_confirms_after_member_light_events() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+        light_json("light-2", "Lamp", false, 20.0),
+        scene_with_actions_json(
+            "scene-1",
+            vec![
+                scene_action_json(
+                    "light-1",
+                    json!({"on": {"on": true}, "dimming": {"brightness": 42.0}}),
+                ),
+                scene_action_json(
+                    "light-2",
+                    json!({"on": {"on": true}, "dimming": {"brightness": 42.0}}),
+                ),
+            ],
+        ),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("scene recall put", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/scene/scene-1") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-recall-confirm",
+            vec![
+                json!({
+                    "id": "light-1",
+                    "type": "light",
+                    "on": {"on": true},
+                    "dimming": {"brightness": 42.0}
+                }),
+                json!({
+                    "id": "light-2",
+                    "type": "light",
+                    "on": {"on": true},
+                    "dimming": {"brightness": 42.0}
+                }),
+            ],
+        );
+    });
+    let result = backend
+        .recall_scene(
+            &resource_id("scene-1"),
+            &SceneRecall::new(RecallAction::Active),
+        )
+        .expect("recall scene");
+    emitter.join().expect("join emitter");
+    assert!(result.verified());
+    assert_eq!(result.resource_id(), &resource_id("scene-1"));
+    assert_eq!(result.resource_type(), ResourceType::Scene);
+    assert_eq!(result.recall().action(), RecallAction::Active);
+    assert_eq!(result.lights().len(), 2);
+    assert_eq!(result.lights()[0].resource_id(), &resource_id("light-1"));
+    assert!(result.lights()[0].verified());
+    assert_eq!(result.lights()[0].observed()["on"]["on"], true);
+    assert_eq!(result.lights()[0].observed()["dimming"]["brightness"], 42.0);
+    assert_eq!(result.lights()[1].resource_id(), &resource_id("light-2"));
+    assert!(result.lights()[1].verified());
+    assert_eq!(result.lights()[1].observed()["on"]["on"], true);
+    assert_eq!(result.lights()[1].observed()["dimming"]["brightness"], 42.0);
+    assert!(result.diagnostics().is_empty());
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/scene/scene-1"),
+        1
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        0
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn recall_scene_already_matching_members_confirm_without_events() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 42.0),
+        light_json("light-2", "Lamp", true, 42.0),
+        scene_with_actions_json(
+            "scene-1",
+            vec![
+                scene_action_json(
+                    "light-1",
+                    json!({
+                        "on": {"on": true},
+                        "dimming": {"brightness": 42.0},
+                        "color_temperature": {"mirek": 300},
+                        "color": {"xy": {"x": 0.3, "y": 0.4}},
+                    }),
+                ),
+                scene_action_json(
+                    "light-2",
+                    json!({"on": {"on": true}, "dimming": {"brightness": 42.0}}),
+                ),
+            ],
+        ),
+    ]);
+    let harness = server.harness_with(Duration::from_millis(80), reconnect_policy());
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let result = backend
+        .recall_scene(
+            &resource_id("scene-1"),
+            &SceneRecall::new(RecallAction::Active),
+        )
+        .expect("recall scene");
+    assert!(result.verified(), "{result:?}");
+    assert_eq!(result.lights().len(), 2);
+    assert!(result.lights().iter().all(|light| light.verified()), "{result:?}");
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/scene/scene-1"),
+        1
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("GET", "/clip/v2/resource/light/light-1"),
+        0
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("GET", "/clip/v2/resource/light/light-2"),
+        0
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn recall_scene_partial_confirmation_reports_confirmed_and_unconfirmed_lights() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+        light_json("light-2", "Lamp", false, 20.0),
+        scene_with_actions_json(
+            "scene-1",
+            vec![
+                scene_action_json(
+                    "light-1",
+                    json!({"on": {"on": true}, "dimming": {"brightness": 42.0}}),
+                ),
+                scene_action_json(
+                    "light-2",
+                    json!({"on": {"on": true}, "dimming": {"brightness": 42.0}}),
+                ),
+            ],
+        ),
+    ]);
+    let harness = server.harness_with(Duration::from_millis(300), reconnect_policy());
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("scene recall partial put", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/scene/scene-1") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-recall-partial",
+            vec![json!({
+                "id": "light-1",
+                "type": "light",
+                "on": {"on": true},
+                "dimming": {"brightness": 42.0}
+            })],
+        );
+    });
+    let result = backend
+        .recall_scene(
+            &resource_id("scene-1"),
+            &SceneRecall::new(RecallAction::Active),
+        )
+        .expect("recall scene");
+    emitter.join().expect("join emitter");
+    assert!(!result.verified());
+    assert_eq!(result.lights().len(), 2);
+    assert!(result.lights()[0].verified());
+    assert_eq!(result.lights()[0].observed()["on"]["on"], true);
+    assert_eq!(result.lights()[0].observed()["dimming"]["brightness"], 42.0);
+    assert!(!result.lights()[1].verified());
+    assert_eq!(result.lights()[1].observed()["on"]["on"], false);
+    assert_eq!(result.lights()[1].observed()["dimming"]["brightness"], 20.0);
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn recall_scene_unconfirmed_timeout_reports_observed_light_and_advisory_diagnostics() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+        scene_with_actions_json(
+            "scene-1",
+            vec![scene_action_json(
+                "light-1",
+                json!({"on": {"on": true}, "dimming": {"brightness": 55.0}}),
+            )],
+        ),
+    ]);
+    let harness = server.harness_with(Duration::from_millis(80), reconnect_policy());
+    wait_connected(&harness);
+    let backend = harness.backend();
+    server.state.advisory_next_puts(1);
+    let outcome = execute_tool(
+        backend.as_ref(),
+        RECALL_SCENE_TOOL,
+        &json!({"id": "scene-1", "recall": {"action": "active"}}),
+    );
+    assert!(outcome.is_error());
+    let value: Value = serde_json::from_str(outcome.content()).expect("outcome json");
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["error"]["category"], "unconfirmed");
+    assert_eq!(
+        value["error"]["message"],
+        "scene scene-1 recall was not confirmed for 1 of 1 lights"
+    );
+    assert_eq!(value["error"]["results"][0]["resource_id"], "light-1");
+    assert_eq!(value["error"]["results"][0]["verified"], false);
+    assert_eq!(value["error"]["results"][0]["observed"]["on"]["on"], false);
+    assert_eq!(
+        value["error"]["results"][0]["observed"]["dimming"]["brightness"],
+        20.0
+    );
+    assert_eq!(
+        value["error"]["diagnostics"],
+        json!(["bridge reported communication issues"])
+    );
+    assert!(!outcome.content().contains("55.0"));
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn recall_scene_disconnected_listener_confirms_with_live_gets() {
+    let actions = vec![
+        scene_action_json(
+            "light-1",
+            json!({"on": {"on": true}, "dimming": {"brightness": 42.0}}),
+        ),
+        scene_action_json(
+            "light-2",
+            json!({"on": {"on": true}, "dimming": {"brightness": 42.0}}),
+        ),
+    ];
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+        light_json("light-2", "Lamp", false, 20.0),
+        scene_with_actions_json("scene-1", actions.clone()),
+    ]);
+    let harness = server.harness_with(
+        Duration::from_secs(1),
+        RetryPolicy::new(1, Duration::from_secs(30), Duration::from_secs(30)).expect("reconnect"),
+    );
+    wait_connected(&harness);
+    let backend = harness.backend();
+    server.state.close_streams();
+    wait_disconnected(&harness);
+    server.state.set_recall_resources(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 42.0),
+        light_json("light-2", "Lamp", true, 42.0),
+        scene_with_actions_json("scene-1", actions),
+    ]);
+    let result = backend
+        .recall_scene(
+            &resource_id("scene-1"),
+            &SceneRecall::new(RecallAction::Active),
+        )
+        .expect("recall scene");
+    assert!(result.verified());
+    assert_eq!(result.lights().len(), 2);
+    assert!(result.lights().iter().all(|light| light.verified()));
+    assert_eq!(result.lights()[0].observed()["on"]["on"], true);
+    assert_eq!(result.lights()[0].observed()["dimming"]["brightness"], 42.0);
+    assert_eq!(result.lights()[1].observed()["on"]["on"], true);
+    assert_eq!(result.lights()[1].observed()["dimming"]["brightness"], 42.0);
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/scene/scene-1"),
+        1
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("GET", "/clip/v2/resource/light/light-1"),
+        1
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("GET", "/clip/v2/resource/light/light-2"),
+        1
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn recall_scene_dimming_argument_overrides_expected_member_brightness() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 42.0),
+        scene_with_actions_json(
+            "scene-1",
+            vec![scene_action_json(
+                "light-1",
+                json!({"on": {"on": true}, "dimming": {"brightness": 42.0}}),
+            )],
+        ),
+    ]);
+    let harness = server.harness_with(Duration::from_millis(300), reconnect_policy());
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("scene recall dimming put", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/scene/scene-1") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-recall-dimming",
+            vec![json!({
+                "id": "light-1",
+                "type": "light",
+                "dimming": {"brightness": 30.0}
+            })],
+        );
+    });
+    let recall = SceneRecall::new(RecallAction::Active)
+        .with_dimming(DimmingState::new(30.0).expect("dimming"));
+    let result = backend
+        .recall_scene(&resource_id("scene-1"), &recall)
+        .expect("recall scene");
+    emitter.join().expect("join emitter");
+    assert!(result.verified());
+    assert_eq!(result.lights().len(), 1);
+    assert!(result.lights()[0].verified());
+    assert_eq!(result.lights()[0].observed()["dimming"]["brightness"], 30.0);
     harness.shutdown().expect("shutdown");
     server.stop();
 }

@@ -10,6 +10,7 @@ implements `HueBackend` over its own cache, live client, and error mapping.
 | Item | Role |
 | --- | --- |
 | `HueBackend`, `HueResult`, `HueWriteResult` | Object-safe synchronous backend trait implemented by the host, plus the confirmed-write result type |
+| `SceneRecallResult`, `SceneLightResult` | Event-confirmed scene recall result with per-light verification, observations, errors, and advisory diagnostics |
 | `HueReadResult`, `HueReadSource` | Read value plus freshness metadata: `source` (`cache` or `live`) and `as_of` snapshot timestamp |
 | `TargetKind`, `TargetSelector`, `TargetWrite`, `TargetState`, `TargetWriteResult`, `WritePath` | Composite write inputs and per-target results for `set_targets` and `adjust_brightness`; results expose `skipped()` |
 | `BrightnessAdjustment` | Relative brightness input for `adjust_brightness`: `Factor(f64)` or `Delta(f64)` |
@@ -72,6 +73,14 @@ target does not make the call fail; the top-level outcome fails only when a
 non-skipped target is unverified, with the same `unconfirmed` or first-error
 category and shared diagnostics as `hue_set`.
 
+`hue_recall_scene` returns `resource_id`, `resource_type`, `recall`,
+`verified: true`, and a `results` array with one per-member-light entry:
+`resource_id`, `verified`, and `observed`, ordered by light ID. When any member
+light is not confirmed, the tool returns `ok: false` with category
+`unconfirmed` (or the first per-light confirmation error category), a
+`results` array with every member's `verified`, `observed`, and optional
+`error`, and the redacted advisory diagnostics from the recall request.
+
 Validation rejects non-object arguments, unknown fields, missing required
 fields, wrong JSON types, out-of-range values, unknown enum values, and
 mutually exclusive field pairs before any backend call. Error messages name the
@@ -90,7 +99,7 @@ arguments JSON returns the `validation` message `arguments must be valid JSON`.
 | `hue_get_group` | `{"id": string}` | `{"group": GroupView, "source", "as_of"}` | Gets one full room or zone by its room/zone resource ID |
 | `hue_set_group` | `{"id": string, "state": GroupedLightState}` | `{"resource_id", "resource_type", "state", "verified", "observed"}` | Sets a grouped light by grouped-light resource ID and waits for confirmation |
 | `hue_list_scenes` | `{"detail"?: boolean}` | `{"scenes": [CompactScene \| SceneResource], "source", "as_of"}` | Lists scenes as compact rows by default |
-| `hue_recall_scene` | `{"id": string, "recall": SceneRecall}` | `{"resource_id", "resource_type", "recall"}` | Recalls a scene with optional duration and brightness |
+| `hue_recall_scene` | `{"id": string, "recall": SceneRecall}` | `{"resource_id", "resource_type", "recall", "verified", "results"}` | Recalls a scene with optional duration and brightness and waits for member-light confirmation |
 | `hue_set` | `{"targets": [{"target": TargetSelector, "state": LightState}], "duration"?: integer}` | `{"results": [{"resource_id", "resource_type", "path", "state", "verified", "observed"}]}` | Resolves targets, applies the group policy, and writes one or more targets |
 | `hue_adjust` | `{"targets": [TargetSelector], "factor"?: number, "brightness_delta"?: number, "duration"?: integer, "include_off"?: boolean}` | `{"results": [AdjustResult]}` | Adjusts each resolved light's brightness relative to its confirmed cached brightness |
 
@@ -110,10 +119,10 @@ nothing from the underlying resource shape.
 
 `hue_get_group` addresses a room or zone; `hue_set_group` addresses the
 grouped-light resource reported in `grouped_light` of `hue_list_groups` or
-`hue_get_group`. `hue_recall_scene` returns `recall` instead of `state`.
-Successful light and group state writes report `verified: true` and the fresh
-`observed` state alongside `state`; advisory bridge diagnostics are returned
-only in failure envelopes.
+`hue_get_group`. `hue_recall_scene` returns `recall` and per-light confirmation
+results instead of `state`. Successful light and group state writes report
+`verified: true` and the fresh `observed` state alongside `state`; advisory
+bridge diagnostics are returned only in failure envelopes.
 
 ### Declarative writes with `hue_set`
 
@@ -168,6 +177,18 @@ in place without sending `on`, so they stay off. Duplicate resolved lights,
 unknown selectors, missing brightness, and empty groups are validation errors
 before any PUT. Writes reuse the sequential PUT and shared confirmation
 deadline pipeline of `hue_set`.
+
+### Event-confirmed scene recall
+
+`hue_recall_scene` keeps its `id` and `recall` arguments unchanged. The backend
+derives each scene member light's expected state from the scene's stored
+actions (`on`, `dimming`, `color_temperature`, `color`), replacing expected
+`dimming` with `recall.dimming` when the recall supplies one. A member whose
+cached state already matches counts as confirmed without an event. Remaining
+members wait for confirming events under the shared confirmation deadline;
+when the listener is disconnected, each remaining member is confirmed with a
+live light GET. A scene with no light actions is confirmed immediately with an
+empty `results` list.
 
 ## Schemas and validation
 

@@ -3,12 +3,12 @@ use std::sync::Mutex;
 use hue_tools::{
     BRIDGE_INFO_TOOL, GET_GROUP_TOOL, GET_LIGHT_TOOL, LIST_GROUPS_TOOL, LIST_LIGHTS_TOOL,
     LIST_SCENES_TOOL, BrightnessAdjustment, HueBackend, HueReadResult, HueReadSource, HueResult,
-    HueWriteResult, TargetSelector, TargetWrite, TargetWriteResult, ToolDefinition, ToolOutcome,
-    execute_tool, execute_tool_json, tool_definitions,
+    HueWriteResult, SceneRecallResult, TargetSelector, TargetWrite, TargetWriteResult,
+    ToolDefinition, ToolOutcome, execute_tool, execute_tool_json, tool_definitions,
 };
 use libhue::{
     BridgeResource, GroupView, GroupedLightState, HueError, LightResource, LightState,
-    MAX_RESOURCE_ID_LEN, MutationResult, ResourceId, SceneRecall, SceneResource,
+    MAX_RESOURCE_ID_LEN, ResourceId, SceneRecall, SceneResource,
 };
 use serde_json::{Value, json};
 
@@ -131,7 +131,7 @@ impl HueBackend for FakeBackend {
         &self,
         scene_id: &ResourceId,
         _recall: &SceneRecall,
-    ) -> HueResult<MutationResult<SceneRecall>> {
+    ) -> HueResult<SceneRecallResult> {
         self.record(format!("recall_scene:{}", scene_id.as_str()));
         Err(HueError::validation(
             "mutation tools are not implemented in this phase",

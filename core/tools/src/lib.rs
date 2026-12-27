@@ -8,7 +8,8 @@ pub mod schema;
 
 pub use backend::{
     BrightnessAdjustment, HueBackend, HueReadResult, HueReadSource, HueResult, HueWriteResult,
-    TargetKind, TargetSelector, TargetState, TargetWrite, TargetWriteResult, WritePath,
+    SceneLightResult, SceneRecallResult, TargetKind, TargetSelector, TargetState, TargetWrite,
+    TargetWriteResult, WritePath,
 };
 pub use execute::{execute_tool, execute_tool_json};
 pub use outcome::ToolOutcome;
