@@ -222,7 +222,7 @@ impl HueClient {
     }
 }
 
-fn build_group_views(
+pub fn build_group_views(
     rooms: &[RoomResource],
     zones: &[ZoneResource],
     grouped_lights: &[GroupedLightResource],

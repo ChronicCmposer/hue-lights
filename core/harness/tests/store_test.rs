@@ -1,0 +1,1722 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
+
+use hue_harness::{
+    Clock, Effect, FetchStatus, FileStateLogger, FixedClock, ListenerStatus, MAX_FETCH_STATES,
+    MemoryStateLogger, ResourceKey, ResourceSnapshot, SeedStatus, StateLogError, Store,
+    StoreAction, StoreEffects, StateUpdateLogger, StateUpdateRecord, StoreState, reduce,
+};
+use libhue::{ErrorCategory, EventMessage, HueError, ResourceId};
+use serde_json::{Map, Value, json};
+
+fn apply(store: &Store, action: StoreAction) {
+    store.dispatch(action).expect("dispatch");
+}
+
+fn fixed_clock(millis_since_epoch: u64) -> Arc<dyn Clock> {
+    Arc::new(FixedClock::new(
+        UNIX_EPOCH + Duration::from_millis(millis_since_epoch),
+    ))
+}
+
+fn temp_log_path(name: &str) -> PathBuf {
+    let base = std::env::var_os("TEST_TMPDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join(format!("hue_harness_{name}"));
+    let _ = fs::remove_dir_all(&dir);
+    dir.join("state-updates.jsonl")
+}
+
+fn log_values(logger: &MemoryStateLogger) -> Vec<Value> {
+    logger
+        .lines()
+        .into_iter()
+        .map(|line| serde_json::from_str(&line).expect("state log json line"))
+        .collect()
+}
+
+fn snapshot(value: Value) -> ResourceSnapshot {
+    ResourceSnapshot::from_json_value(value).expect("resource snapshot")
+}
+
+fn resource_id(id: &str) -> ResourceId {
+    ResourceId::parse(id).expect("resource id")
+}
+
+fn resource_key(resource_type: &str, id: &str) -> ResourceKey {
+    ResourceKey::new(resource_type, resource_id(id))
+}
+
+fn fields(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(map) => map,
+        other => panic!("expected object, got {other}"),
+    }
+}
+
+fn bridge_json() -> Value {
+    json!({
+        "id": "bridge-1",
+        "type": "bridge",
+        "id_v1": "/bridge/1",
+        "owner": {"rid": "device-0", "rtype": "device"},
+        "bridge_id": "001788fffe123456",
+        "time_zone": {"time_zone": "UTC"}
+    })
+}
+
+fn light_json(id: &str, owner: &str, name: &str, on: bool, brightness: f64) -> Value {
+    json!({
+        "id": id,
+        "type": "light",
+        "id_v1": "/lights/1",
+        "owner": {"rid": owner, "rtype": "device"},
+        "metadata": {"name": name, "archetype": "desk_lamp"},
+        "on": {"on": on},
+        "dimming": {"brightness": brightness, "min_dim_level": 1.0},
+        "color_temperature": {
+            "mirek": 300,
+            "mirek_valid": true,
+            "mirek_schema": {"mirek_minimum": 153, "mirek_maximum": 500}
+        },
+        "color": {"xy": {"x": 0.3, "y": 0.4}, "gamut_type": "C"}
+    })
+}
+
+fn room_json(id: &str, name: &str, children: Value) -> Value {
+    json!({
+        "id": id,
+        "type": "room",
+        "id_v1": "/groups/1",
+        "children": children,
+        "services": [],
+        "metadata": {"name": name, "archetype": "living_room"}
+    })
+}
+
+fn zone_json(id: &str, name: &str, children: Value) -> Value {
+    json!({
+        "id": id,
+        "type": "zone",
+        "id_v1": "/groups/2",
+        "children": children,
+        "services": [],
+        "metadata": {"name": name, "archetype": "downstairs"}
+    })
+}
+
+fn grouped_light_json(
+    id: &str,
+    owner_id: &str,
+    owner_type: &str,
+    on: bool,
+    brightness: f64,
+) -> Value {
+    json!({
+        "id": id,
+        "type": "grouped_light",
+        "id_v1": "/groups/1/grouped_light",
+        "owner": {"rid": owner_id, "rtype": owner_type},
+        "on": {"on": on},
+        "dimming": {"brightness": brightness}
+    })
+}
+
+fn scene_json(id: &str, group_id: &str) -> Value {
+    json!({
+        "id": id,
+        "type": "scene",
+        "id_v1": "/scenes/1",
+        "actions": [],
+        "group": {"rid": group_id, "rtype": "room"},
+        "metadata": {"name": format!("Scene {id}"), "archetype": "alternate"},
+        "speed": 0.5,
+        "auto_dynamic": false,
+        "status": {"active": "inactive"}
+    })
+}
+
+fn device_json(id: &str, name: &str) -> Value {
+    json!({
+        "id": id,
+        "type": "device",
+        "id_v1": "/lights/1",
+        "metadata": {"name": name, "archetype": "desk_lamp"}
+    })
+}
+
+fn event_message(operation: &str, resources: Vec<Value>) -> EventMessage {
+    serde_json::from_value(json!({
+        "id": "event-1",
+        "creationtime": "2026-12-27T00:00:00Z",
+        "type": operation,
+        "data": resources
+    }))
+    .expect("event message")
+}
+
+fn seed_store(store: &Store, resources: Vec<Value>) {
+    apply(&store, StoreAction::SeedStarted);
+    let generation = store.select(StoreState::seed_generation);
+    apply(&store, StoreAction::SeedSucceeded {
+        generation,
+        resources: resources.into_iter().map(snapshot).collect(),
+    });
+}
+
+fn seeded(resources: Vec<Value>) -> Store {
+    let store = Store::new();
+    seed_store(&store, resources);
+    store
+}
+
+struct RecordingEffects {
+    calls: Mutex<Vec<String>>,
+}
+
+impl RecordingEffects {
+    fn new() -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().expect("calls lock").clone()
+    }
+}
+
+impl StoreEffects for RecordingEffects {
+    fn load_seed(&self, _store: &Store, generation: u64) {
+        self.calls
+            .lock()
+            .expect("calls lock")
+            .push(format!("seed:{generation}"));
+    }
+
+    fn fetch_resource(&self, _store: &Store, key: ResourceKey) {
+        self.calls.lock().expect("calls lock").push(format!(
+            "fetch:{}/{}",
+            key.resource_type(),
+            key.id()
+        ));
+    }
+}
+
+struct SeedingEffects {
+    observed: Mutex<Vec<(u64, u64, SeedStatus)>>,
+    snapshot: ResourceSnapshot,
+}
+
+impl StoreEffects for SeedingEffects {
+    fn load_seed(&self, store: &Store, generation: u64) {
+        let (current_generation, status) =
+            store.select(|state| (state.seed_generation(), state.seed_status().clone()));
+        self.observed.lock().expect("observed lock").push((
+            generation,
+            current_generation,
+            status,
+        ));
+        apply(&store, StoreAction::SeedSucceeded {
+            generation,
+            resources: vec![self.snapshot.clone()],
+        });
+    }
+
+    fn fetch_resource(&self, _store: &Store, _key: ResourceKey) {
+        panic!("unexpected fetch_resource effect");
+    }
+}
+
+struct FetchingEffects {
+    key: ResourceKey,
+    snapshot: ResourceSnapshot,
+    observed_loading: AtomicBool,
+}
+
+impl StoreEffects for FetchingEffects {
+    fn load_seed(&self, _store: &Store, _generation: u64) {
+        panic!("unexpected load_seed effect");
+    }
+
+    fn fetch_resource(&self, store: &Store, key: ResourceKey) {
+        assert_eq!(key, self.key);
+        let loading = store.select(|state| {
+            state.fetch_status(&key) == Some(&FetchStatus::Loading)
+        });
+        self.observed_loading.store(loading, Ordering::SeqCst);
+        apply(&store, StoreAction::LiveFetchSucceeded {
+            snapshot: self.snapshot.clone(),
+        });
+    }
+}
+
+#[test]
+fn initial_state_selectors_report_missing_and_empty_resources() {
+    let state = StoreState::default();
+
+    assert_eq!(state.listener_status(), ListenerStatus::Disconnected);
+    assert_eq!(state.seed_status(), &SeedStatus::Idle);
+    assert_eq!(state.seed_generation(), 0);
+    assert_eq!(state.resource_count(), 0);
+    assert!(state.resources().next().is_none());
+    assert_eq!(
+        state.bridge_info().expect_err("missing bridge").category(),
+        ErrorCategory::NotFound
+    );
+    let id = resource_id("light-1");
+    assert_eq!(
+        state.light(&id).expect_err("missing light").category(),
+        ErrorCategory::NotFound
+    );
+    assert_eq!(
+        state.group(&id).expect_err("missing group").category(),
+        ErrorCategory::NotFound
+    );
+    assert!(state.lights().expect("empty lights").is_empty());
+    assert!(state.groups().expect("empty groups").is_empty());
+    assert!(state.scenes().expect("empty scenes").is_empty());
+}
+
+#[test]
+fn snapshot_validation_rejects_missing_identity_without_echoing_values() {
+    let missing_type =
+        ResourceSnapshot::from_json_value(json!({"id": "light-1"})).expect_err("missing type");
+    assert_eq!(missing_type.category(), ErrorCategory::Protocol);
+
+    let invalid_type = ResourceSnapshot::from_json_value(json!({
+        "id": "light-1",
+        "type": "bad type value"
+    }))
+    .expect_err("invalid type");
+    assert_eq!(invalid_type.category(), ErrorCategory::Protocol);
+    assert!(!invalid_type.context().contains("bad type value"));
+}
+
+#[test]
+fn seed_started_increments_generation_and_requests_seed_effect() {
+    let initial = StoreState::default();
+
+    let first = reduce(&initial, StoreAction::SeedStarted);
+    assert_eq!(first.state.seed_generation(), 1);
+    assert_eq!(first.state.seed_status(), &SeedStatus::Loading);
+    assert_eq!(first.effects, vec![Effect::LoadSeed { generation: 1 }]);
+
+    let second = reduce(&first.state, StoreAction::SeedStarted);
+    assert_eq!(second.state.seed_generation(), 2);
+    assert_eq!(second.state.seed_status(), &SeedStatus::Loading);
+    assert_eq!(second.effects, vec![Effect::LoadSeed { generation: 2 }]);
+    assert_eq!(initial, StoreState::default());
+}
+
+#[test]
+fn seed_succeeded_populates_snapshots_and_selectors() {
+    let store = seeded(vec![
+        bridge_json(),
+        light_json("light-2", "device-2", "Beta", false, 20.0),
+        light_json("light-1", "device-1", "Alpha", true, 70.0),
+        room_json(
+            "room-1",
+            "Living Room",
+            json!([
+                {"rid": "light-1", "rtype": "light"},
+                {"rid": "device-2", "rtype": "device"}
+            ]),
+        ),
+        zone_json("zone-1", "Downstairs", json!([{"rid": "light-2", "rtype": "light"}])),
+        grouped_light_json("grouped-room", "room-1", "room", true, 70.0),
+        grouped_light_json("grouped-zone", "zone-1", "zone", false, 20.0),
+        scene_json("scene-1", "room-1"),
+        device_json("device-2", "Beta Device"),
+    ]);
+
+    let state = store.state();
+    assert_eq!(state.seed_status(), &SeedStatus::Ready);
+    assert_eq!(state.seed_generation(), 1);
+    assert_eq!(state.resource_count(), 9);
+
+    let bridge = state.bridge_info().expect("bridge selector");
+    assert_eq!(bridge.id(), &resource_id("bridge-1"));
+    assert_eq!(bridge.bridge_id(), "001788fffe123456");
+
+    let lights: Vec<String> = state
+        .lights()
+        .expect("lights selector")
+        .into_iter()
+        .map(|light| light.id().as_str().to_owned())
+        .collect();
+    assert_eq!(lights, vec!["light-1", "light-2"]);
+    let single = state.light(&resource_id("light-1")).expect("light selector");
+    assert_eq!(single.metadata().name(), "Alpha");
+    assert!(single.on().on());
+    assert_eq!(single.dimming().expect("dimming").brightness(), 70.0);
+
+    let groups = state.groups().expect("groups selector");
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].id(), &resource_id("room-1"));
+    assert_eq!(groups[0].name(), "Living Room");
+    assert_eq!(groups[0].child_light_ids(), &[
+        resource_id("light-1"),
+        resource_id("light-2")
+    ]);
+    assert_eq!(
+        groups[0].grouped_light().expect("room grouped light").id(),
+        &resource_id("grouped-room")
+    );
+    assert_eq!(groups[1].id(), &resource_id("zone-1"));
+    assert_eq!(groups[1].child_light_ids(), &[resource_id("light-2")]);
+    assert_eq!(
+        state
+            .group(&resource_id("room-1"))
+            .expect("group selector"),
+        groups[0]
+    );
+    assert_eq!(
+        state
+            .group(&resource_id("missing-group"))
+            .expect_err("missing group")
+            .category(),
+        ErrorCategory::NotFound
+    );
+
+    let scenes = state.scenes().expect("scenes selector");
+    assert_eq!(scenes.len(), 1);
+    assert_eq!(scenes[0].id(), &resource_id("scene-1"));
+    assert_eq!(scenes[0].group().rid(), &resource_id("room-1"));
+
+    let device = state
+        .resource(&resource_key("device", "device-2"))
+        .expect("generic resource");
+    assert_eq!(
+        device.field("metadata"),
+        Some(&json!({"name": "Beta Device", "archetype": "desk_lamp"}))
+    );
+}
+
+#[test]
+fn seed_success_replaces_cache_and_clears_fetch_state() {
+    let store = seeded(vec![light_json("light-old", "device-1", "Old", true, 50.0)]);
+    let old_key = resource_key("light", "light-old");
+    apply(&store, StoreAction::LiveFetchStarted {
+        key: old_key.clone(),
+    });
+    apply(&store, StoreAction::LiveFetchFailed {
+        key: old_key.clone(),
+        error: HueError::timeout("fetch timed out"),
+    });
+    apply(&store, StoreAction::SeedStarted);
+    let generation = store.select(StoreState::seed_generation);
+    let state_during_load = store.state();
+    assert_eq!(state_during_load.seed_status(), &SeedStatus::Loading);
+    assert!(state_during_load.light(&resource_id("light-old")).is_ok());
+
+    apply(&store, StoreAction::SeedSucceeded {
+        generation,
+        resources: vec![snapshot(light_json(
+            "light-new",
+            "device-1",
+            "New",
+            false,
+            10.0,
+        ))],
+    });
+
+    let state = store.state();
+    assert_eq!(state.seed_status(), &SeedStatus::Ready);
+    assert_eq!(state.resource_count(), 1);
+    assert_eq!(
+        state
+            .light(&resource_id("light-old"))
+            .expect_err("old light cleared")
+            .category(),
+        ErrorCategory::NotFound
+    );
+    assert!(state.light(&resource_id("light-new")).is_ok());
+    assert_eq!(state.fetch_status(&old_key), None);
+    assert_eq!(store.select(StoreState::resource_count), 1);
+}
+
+#[test]
+fn stale_seed_results_are_ignored() {
+    let store = Store::new();
+    apply(&store, StoreAction::SeedStarted);
+    apply(&store, StoreAction::SeedStarted);
+    let state = store.state();
+    assert_eq!(state.seed_generation(), 2);
+    assert_eq!(state.seed_status(), &SeedStatus::Loading);
+
+    let stale_success = reduce(
+        &state,
+        StoreAction::SeedSucceeded {
+            generation: 1,
+            resources: vec![snapshot(light_json(
+                "light-1", "device-1", "Stale", true, 50.0,
+            ))],
+        },
+    );
+    assert_eq!(stale_success.state, state);
+    assert!(stale_success.effects.is_empty());
+
+    let stale_failure = reduce(
+        &state,
+        StoreAction::SeedFailed {
+            generation: 1,
+            error: HueError::timeout("stale timeout"),
+        },
+    );
+    assert_eq!(stale_failure.state, state);
+    assert!(stale_failure.effects.is_empty());
+
+    apply(&store, StoreAction::SeedFailed {
+        generation: 2,
+        error: HueError::protocol("seed rejected"),
+    });
+    let failed = store.state();
+    assert_eq!(
+        failed.seed_status(),
+        &SeedStatus::Failed(HueError::protocol("seed rejected"))
+    );
+    assert_eq!(failed.resource_count(), 0);
+    assert_eq!(failed.seed_generation(), 2);
+
+    let late_success = reduce(
+        &failed,
+        StoreAction::SeedSucceeded {
+            generation: 2,
+            resources: vec![snapshot(light_json(
+                "light-1", "device-1", "Late", true, 50.0,
+            ))],
+        },
+    );
+    assert_eq!(late_success.state, failed);
+    let late_failure = reduce(
+        &failed,
+        StoreAction::SeedFailed {
+            generation: 2,
+            error: HueError::timeout("late timeout"),
+        },
+    );
+    assert_eq!(late_failure.state, failed);
+}
+
+#[test]
+fn seed_failure_keeps_existing_cache_and_records_error() {
+    let store = seeded(vec![light_json("light-1", "device-1", "Desk", true, 42.5)]);
+    let key = resource_key("light", "light-1");
+    apply(&store, StoreAction::LiveFetchStarted {
+        key: key.clone(),
+    });
+    apply(&store, StoreAction::LiveFetchFailed {
+        key: key.clone(),
+        error: HueError::timeout("live timeout"),
+    });
+    apply(&store, StoreAction::SeedStarted);
+    let generation = store.select(StoreState::seed_generation);
+    assert_eq!(generation, 2);
+
+    apply(&store, StoreAction::SeedFailed {
+        generation,
+        error: HueError::http("reseed failed"),
+    });
+
+    let state = store.state();
+    assert_eq!(
+        state.seed_status(),
+        &SeedStatus::Failed(HueError::http("reseed failed"))
+    );
+    assert_eq!(state.seed_generation(), 2);
+    assert!(state.light(&resource_id("light-1")).is_ok());
+    assert_eq!(
+        state.fetch_status(&key),
+        Some(&FetchStatus::Failed(HueError::timeout("live timeout")))
+    );
+}
+
+#[test]
+fn listener_status_tracks_connect_and_disconnect_without_clearing_cache() {
+    let store = seeded(vec![light_json("light-1", "device-1", "Desk", true, 42.5)]);
+    assert_eq!(store.state().listener_status(), ListenerStatus::Disconnected);
+
+    apply(&store, StoreAction::ListenerConnected);
+    assert_eq!(store.state().listener_status(), ListenerStatus::Connected);
+    apply(&store, StoreAction::ListenerConnected);
+    assert_eq!(store.state().listener_status(), ListenerStatus::Connected);
+
+    apply(&store, StoreAction::ListenerDisconnected);
+    let state = store.state();
+    assert_eq!(state.listener_status(), ListenerStatus::Disconnected);
+    assert!(state.light(&resource_id("light-1")).is_ok());
+}
+
+#[test]
+fn event_add_inserts_and_replaces_snapshots() {
+    let store = seeded(vec![light_json("light-1", "device-1", "Desk", true, 42.5)]);
+
+    apply(&store, StoreAction::EventReceived {
+        messages: vec![
+            event_message(
+                "add",
+                vec![light_json("light-2", "device-2", "Lamp", false, 15.0)],
+            ),
+            event_message("add", vec![device_json("device-9", "Sensor")]),
+        ],
+    });
+
+    let state = store.state();
+    assert_eq!(state.resource_count(), 3);
+    let added = state.light(&resource_id("light-2")).expect("added light");
+    assert_eq!(added.metadata().name(), "Lamp");
+    assert!(!added.on().on());
+    assert!(
+        state
+            .resource(&resource_key("device", "device-9"))
+            .is_some()
+    );
+
+    apply(&store, StoreAction::EventReceived {
+        messages: vec![event_message(
+            "add",
+            vec![json!({
+                "id": "light-1",
+                "type": "light",
+                "id_v1": "/lights/1",
+                "owner": {"rid": "device-1", "rtype": "device"},
+                "metadata": {"name": "Replaced", "archetype": "desk_lamp"},
+                "on": {"on": false}
+            })],
+        )],
+    });
+
+    let replaced = store
+        .state()
+        .light(&resource_id("light-1"))
+        .expect("replaced light");
+    assert_eq!(replaced.metadata().name(), "Replaced");
+    assert!(!replaced.on().on());
+    assert!(replaced.dimming().is_none());
+    assert_eq!(store.state().resource_count(), 3);
+}
+
+#[test]
+fn event_update_merges_changed_fields_and_preserves_others() {
+    let store = seeded(vec![light_json("light-1", "device-1", "Desk", true, 42.5)]);
+    let before = store.state();
+    let before_light = before.light(&resource_id("light-1")).expect("before light");
+
+    apply(&store, StoreAction::EventReceived {
+        messages: vec![event_message(
+            "update",
+            vec![json!({
+                "id": "light-1",
+                "type": "light",
+                "on": {"on": false},
+                "dimming": {"brightness": 80.0}
+            })],
+        )],
+    });
+
+    let after = store.state();
+    let updated = after.light(&resource_id("light-1")).expect("updated light");
+    assert!(!updated.on().on());
+    assert_eq!(updated.dimming().expect("dimming").brightness(), 80.0);
+    assert_eq!(updated.metadata().name(), "Desk");
+    assert_eq!(
+        updated
+            .color_temperature()
+            .expect("color temperature")
+            .mirek(),
+        Some(300)
+    );
+    assert_eq!(updated.color().expect("color").xy().x(), 0.3);
+    assert!(before_light.on().on());
+    assert_eq!(before_light.dimming().expect("dimming").brightness(), 42.5);
+    assert!(
+        before
+            .light(&resource_id("light-1"))
+            .expect("cached")
+            .on()
+            .on()
+    );
+}
+
+#[test]
+fn event_update_for_missing_resource_is_ignored() {
+    let store = seeded(vec![light_json("light-1", "device-1", "Desk", true, 42.5)]);
+    let missing_key = resource_key("light", "light-9");
+    apply(&store, StoreAction::LiveFetchStarted {
+        key: missing_key.clone(),
+    });
+    apply(&store, StoreAction::LiveFetchFailed {
+        key: missing_key.clone(),
+        error: HueError::not_found("light light-9 was not found"),
+    });
+    let before = store.state();
+
+    apply(&store, StoreAction::EventReceived {
+        messages: vec![event_message(
+            "update",
+            vec![json!({
+                "id": "light-9",
+                "type": "light",
+                "on": {"on": true}
+            })],
+        )],
+    });
+
+    let after = store.state();
+    assert_eq!(after.resource(&missing_key), None);
+    assert_eq!(
+        after
+            .light(&resource_id("light-9"))
+            .expect_err("missing light")
+            .category(),
+        ErrorCategory::NotFound
+    );
+    assert_eq!(
+        after.fetch_status(&missing_key),
+        Some(&FetchStatus::Failed(HueError::not_found(
+            "light light-9 was not found"
+        )))
+    );
+    assert_eq!(after.resource_count(), before.resource_count());
+}
+
+#[test]
+fn event_delete_removes_resource_and_fetch_state() {
+    let store = seeded(vec![light_json("light-1", "device-1", "Desk", true, 42.5)]);
+    let key = resource_key("light", "light-1");
+    apply(&store, StoreAction::LiveFetchStarted {
+        key: key.clone(),
+    });
+    assert_eq!(store.state().fetch_status(&key), Some(&FetchStatus::Loading));
+
+    apply(&store, StoreAction::EventReceived {
+        messages: vec![event_message(
+            "delete",
+            vec![json!({"id": "light-1", "type": "light"})],
+        )],
+    });
+
+    let state = store.state();
+    assert_eq!(state.resource_count(), 0);
+    assert_eq!(state.fetch_status(&key), None);
+    assert_eq!(
+        state
+            .light(&resource_id("light-1"))
+            .expect_err("deleted light")
+            .category(),
+        ErrorCategory::NotFound
+    );
+
+    let unchanged = reduce(
+        &state,
+        StoreAction::EventReceived {
+            messages: vec![event_message(
+                "delete",
+                vec![json!({"id": "light-404", "type": "light"})],
+            )],
+        },
+    );
+    assert_eq!(unchanged.state, state);
+}
+
+#[test]
+fn event_messages_apply_in_order() {
+    let store = seeded(Vec::new());
+
+    apply(&store, StoreAction::EventReceived {
+        messages: vec![
+            event_message(
+                "add",
+                vec![light_json("light-2", "device-1", "Lamp", true, 10.0)],
+            ),
+            event_message(
+                "update",
+                vec![json!({
+                    "id": "light-2",
+                    "type": "light",
+                    "dimming": {"brightness": 20.0}
+                })],
+            ),
+        ],
+    });
+    let merged = store
+        .state()
+        .light(&resource_id("light-2"))
+        .expect("added then updated");
+    assert!(merged.on().on());
+    assert_eq!(merged.dimming().expect("dimming").brightness(), 20.0);
+
+    apply(&store, StoreAction::EventReceived {
+        messages: vec![
+            event_message(
+                "delete",
+                vec![json!({"id": "light-2", "type": "light"})],
+            ),
+            event_message(
+                "add",
+                vec![light_json("light-2", "device-1", "Lamp", false, 30.0)],
+            ),
+        ],
+    });
+    let readded = store
+        .state()
+        .light(&resource_id("light-2"))
+        .expect("readded light");
+    assert!(!readded.on().on());
+    assert_eq!(readded.dimming().expect("dimming").brightness(), 30.0);
+}
+
+#[test]
+fn live_fetch_started_records_loading_and_requests_effect() {
+    let initial = StoreState::default();
+    let key = resource_key("light", "light-2");
+    let transition = reduce(
+        &initial,
+        StoreAction::LiveFetchStarted { key: key.clone() },
+    );
+    assert_eq!(
+        transition.state.fetch_status(&key),
+        Some(&FetchStatus::Loading)
+    );
+    assert_eq!(
+        transition.effects,
+        vec![Effect::FetchResource { key: key.clone() }]
+    );
+    assert_eq!(transition.state.resource_count(), 0);
+
+    let with_failure = reduce(
+        &transition.state,
+        StoreAction::LiveFetchFailed {
+            key: key.clone(),
+            error: HueError::timeout("timed out"),
+        },
+    );
+    assert_eq!(
+        with_failure.state.fetch_status(&key),
+        Some(&FetchStatus::Failed(HueError::timeout("timed out")))
+    );
+    let retried = reduce(
+        &with_failure.state,
+        StoreAction::LiveFetchStarted { key: key.clone() },
+    );
+    assert_eq!(
+        retried.state.fetch_status(&key),
+        Some(&FetchStatus::Loading)
+    );
+}
+
+#[test]
+fn live_fetch_success_caches_snapshot_and_clears_status() {
+    let store = Store::new();
+    let key = resource_key("light", "light-2");
+    apply(&store, StoreAction::LiveFetchStarted {
+        key: key.clone(),
+    });
+    apply(&store, StoreAction::LiveFetchSucceeded {
+        snapshot: snapshot(light_json("light-2", "device-1", "Lamp", true, 55.0)),
+    });
+
+    let state = store.state();
+    assert_eq!(state.fetch_status(&key), None);
+    let light = state.light(&resource_id("light-2")).expect("healed light");
+    assert_eq!(light.metadata().name(), "Lamp");
+    assert_eq!(light.dimming().expect("dimming").brightness(), 55.0);
+}
+
+#[test]
+fn live_fetch_failure_records_error_without_touching_cache() {
+    let store = seeded(vec![light_json("light-1", "device-1", "Desk", true, 42.5)]);
+    let missing_key = resource_key("light", "light-9");
+    apply(&store, StoreAction::LiveFetchStarted {
+        key: missing_key.clone(),
+    });
+    apply(&store, StoreAction::LiveFetchFailed {
+        key: missing_key.clone(),
+        error: HueError::timeout("live timeout"),
+    });
+    let state = store.state();
+    assert_eq!(
+        state.fetch_status(&missing_key),
+        Some(&FetchStatus::Failed(HueError::timeout("live timeout")))
+    );
+    assert_eq!(
+        state
+            .light(&resource_id("light-9"))
+            .expect_err("missing light")
+            .category(),
+        ErrorCategory::NotFound
+    );
+
+    let existing_key = resource_key("light", "light-1");
+    apply(&store, StoreAction::LiveFetchStarted {
+        key: existing_key.clone(),
+    });
+    apply(&store, StoreAction::LiveFetchFailed {
+        key: existing_key.clone(),
+        error: HueError::http("server error"),
+    });
+    let after = store.state();
+    assert_eq!(
+        after.fetch_status(&existing_key),
+        Some(&FetchStatus::Failed(HueError::http("server error")))
+    );
+    let cached = after.light(&resource_id("light-1")).expect("cached light");
+    assert!(cached.on().on());
+    assert_eq!(cached.dimming().expect("dimming").brightness(), 42.5);
+}
+
+#[test]
+fn fetch_state_map_is_bounded() {
+    let store = Store::new();
+    for index in 0..MAX_FETCH_STATES {
+        let key = resource_key("light", &format!("light-{index:03}"));
+        apply(&store, StoreAction::LiveFetchStarted { key: key.clone() });
+        apply(&store, StoreAction::LiveFetchFailed {
+            key,
+            error: HueError::timeout("timeout"),
+        });
+    }
+    assert_eq!(store.select(StoreState::fetch_count), MAX_FETCH_STATES);
+
+    let loading_key = resource_key("light", "light-100");
+    apply(&store, StoreAction::LiveFetchStarted {
+        key: loading_key.clone(),
+    });
+    assert_eq!(store.select(StoreState::fetch_count), MAX_FETCH_STATES);
+    assert_eq!(
+        store.state().fetch_status(&loading_key),
+        Some(&FetchStatus::Loading)
+    );
+    assert_eq!(
+        store.state().fetch_status(&resource_key("light", "light-000")),
+        None
+    );
+
+    let overflow_key = resource_key("light", "light-101");
+    apply(&store, StoreAction::LiveFetchStarted {
+        key: overflow_key.clone(),
+    });
+    apply(&store, StoreAction::LiveFetchFailed {
+        key: overflow_key.clone(),
+        error: HueError::timeout("timeout"),
+    });
+    assert_eq!(store.select(StoreState::fetch_count), MAX_FETCH_STATES);
+    assert_eq!(
+        store.state().fetch_status(&overflow_key),
+        Some(&FetchStatus::Failed(HueError::timeout("timeout")))
+    );
+    assert_eq!(
+        store.state().fetch_status(&resource_key("light", "light-001")),
+        None
+    );
+    assert_eq!(
+        store.state().fetch_status(&loading_key),
+        Some(&FetchStatus::Loading)
+    );
+}
+
+#[test]
+fn live_fetch_results_require_a_pending_fetch() {
+    let store = seeded(vec![light_json("light-1", "device-1", "Desk", true, 42.5)]);
+    let key = resource_key("light", "light-1");
+    let before = store.state();
+
+    apply(&store, StoreAction::LiveFetchSucceeded {
+        snapshot: snapshot(light_json("light-2", "device-1", "Lamp", true, 55.0)),
+    });
+    apply(&store, StoreAction::LiveFetchFailed {
+        key: key.clone(),
+        error: HueError::timeout("unexpected timeout"),
+    });
+    assert_eq!(store.state(), before);
+
+    apply(&store, StoreAction::LiveFetchStarted {
+        key: key.clone(),
+    });
+    apply(&store, StoreAction::LiveFetchFailed {
+        key: key.clone(),
+        error: HueError::timeout("live timeout"),
+    });
+    let failed = store.state();
+    assert_eq!(
+        failed.fetch_status(&key),
+        Some(&FetchStatus::Failed(HueError::timeout("live timeout")))
+    );
+    apply(&store, StoreAction::LiveFetchSucceeded {
+        snapshot: snapshot(light_json("light-1", "device-1", "Newer", false, 10.0)),
+    });
+    assert_eq!(store.state(), failed);
+}
+
+#[test]
+fn event_delete_invalidates_pending_live_fetch() {
+    let store = seeded(vec![light_json("light-1", "device-1", "Desk", true, 42.5)]);
+    let key = resource_key("light", "light-1");
+    apply(&store, StoreAction::LiveFetchStarted {
+        key: key.clone(),
+    });
+    apply(&store, StoreAction::EventReceived {
+        messages: vec![event_message(
+            "delete",
+            vec![json!({"id": "light-1", "type": "light"})],
+        )],
+    });
+    assert_eq!(store.state().fetch_status(&key), None);
+
+    apply(&store, StoreAction::LiveFetchSucceeded {
+        snapshot: snapshot(light_json("light-1", "device-1", "Stale", true, 42.5)),
+    });
+    apply(&store, StoreAction::LiveFetchFailed {
+        key: key.clone(),
+        error: HueError::timeout("late timeout"),
+    });
+
+    let state = store.state();
+    assert_eq!(state.resource_count(), 0);
+    assert_eq!(state.fetch_status(&key), None);
+    assert_eq!(
+        state
+            .light(&resource_id("light-1"))
+            .expect_err("deleted light")
+            .category(),
+        ErrorCategory::NotFound
+    );
+}
+
+#[test]
+fn set_applied_merges_requested_fields_only() {
+    let store = seeded(vec![light_json("light-1", "device-1", "Desk", true, 42.5)]);
+    let before = store.state();
+
+    apply(&store, StoreAction::SetApplied {
+        key: resource_key("light", "light-1"),
+        fields: fields(json!({
+            "on": {"on": false},
+            "dimming": {"brightness": 75.0}
+        })),
+    });
+
+    let state = store.state();
+    let updated = state.light(&resource_id("light-1")).expect("updated light");
+    assert!(!updated.on().on());
+    assert_eq!(updated.dimming().expect("dimming").brightness(), 75.0);
+    assert_eq!(updated.metadata().name(), "Desk");
+    assert_eq!(
+        updated
+            .color_temperature()
+            .expect("color temperature")
+            .mirek(),
+        Some(300)
+    );
+    assert!(before.light(&resource_id("light-1")).expect("before").on().on());
+}
+
+#[test]
+fn set_applied_ignores_identity_fields_in_payload() {
+    let store = seeded(vec![light_json("light-1", "device-1", "Desk", true, 42.5)]);
+
+    apply(&store, StoreAction::SetApplied {
+        key: resource_key("light", "light-1"),
+        fields: fields(json!({
+            "id": "light-9",
+            "type": "scene",
+            "on": {"on": false}
+        })),
+    });
+
+    let state = store.state();
+    let updated = state.light(&resource_id("light-1")).expect("updated light");
+    assert_eq!(updated.id(), &resource_id("light-1"));
+    assert!(!updated.on().on());
+    let stored = state
+        .resource(&resource_key("light", "light-1"))
+        .expect("snapshot");
+    assert_eq!(stored.field("id"), None);
+    assert_eq!(stored.field("type"), None);
+    assert_eq!(stored.to_json()["id"], json!("light-1"));
+    assert_eq!(stored.to_json()["type"], json!("light"));
+    assert!(
+        state
+            .resource(&resource_key("scene", "light-9"))
+            .is_none()
+    );
+}
+
+#[test]
+fn set_applied_missing_resource_is_noop() {
+    let store = seeded(vec![light_json("light-1", "device-1", "Desk", true, 42.5)]);
+    let key = resource_key("light", "light-404");
+    let before = store.state();
+
+    apply(&store, StoreAction::SetApplied {
+        key: key.clone(),
+        fields: fields(json!({"on": {"on": false}})),
+    });
+
+    let after = store.state();
+    assert_eq!(after, before);
+    assert_eq!(after.resource(&key), None);
+    assert_eq!(after.resource_count(), 1);
+    assert_eq!(
+        after
+            .light(&resource_id("light-404"))
+            .expect_err("missing light")
+            .category(),
+        ErrorCategory::NotFound
+    );
+}
+
+#[test]
+fn set_applied_updates_grouped_light_used_by_group_selector() {
+    let store = seeded(vec![
+        room_json("room-1", "Living Room", json!([])),
+        grouped_light_json("grouped-room", "room-1", "room", true, 70.0),
+    ]);
+
+    apply(&store, StoreAction::SetApplied {
+        key: resource_key("grouped_light", "grouped-room"),
+        fields: fields(json!({
+            "on": {"on": false},
+            "dimming": {"brightness": 35.0}
+        })),
+    });
+
+    let group = store
+        .state()
+        .group(&resource_id("room-1"))
+        .expect("group selector");
+    let grouped = group.grouped_light().expect("grouped light");
+    assert!(!grouped.on().on());
+    assert_eq!(grouped.dimming().expect("dimming").brightness(), 35.0);
+    assert_eq!(grouped.id(), &resource_id("grouped-room"));
+}
+
+#[test]
+fn set_applied_clears_fetch_failure() {
+    let store = seeded(vec![light_json("light-1", "device-1", "Desk", true, 42.5)]);
+    let key = resource_key("light", "light-1");
+    apply(&store, StoreAction::LiveFetchStarted {
+        key: key.clone(),
+    });
+    apply(&store, StoreAction::LiveFetchFailed {
+        key: key.clone(),
+        error: HueError::timeout("refresh timeout"),
+    });
+
+    apply(&store, StoreAction::SetApplied {
+        key: key.clone(),
+        fields: fields(json!({"on": {"on": false}})),
+    });
+
+    let state = store.state();
+    assert_eq!(state.fetch_status(&key), None);
+    assert!(
+        !state
+            .light(&resource_id("light-1"))
+            .expect("updated light")
+            .on()
+            .on()
+    );
+}
+
+#[test]
+fn resource_keys_include_resource_type_and_id() {
+    let store = seeded(vec![
+        light_json("shared", "device-1", "Desk", true, 42.5),
+        room_json("shared", "Shared Room", json!([])),
+    ]);
+    assert_eq!(store.state().resource_count(), 2);
+
+    apply(&store, StoreAction::EventReceived {
+        messages: vec![
+            event_message(
+                "update",
+                vec![json!({
+                    "id": "shared",
+                    "type": "light",
+                    "on": {"on": false}
+                })],
+            ),
+            event_message(
+                "delete",
+                vec![json!({"id": "shared", "type": "room"})],
+            ),
+        ],
+    });
+
+    let state = store.state();
+    assert_eq!(state.resource_count(), 1);
+    assert!(
+        !state
+            .light(&resource_id("shared"))
+            .expect("light")
+            .on()
+            .on()
+    );
+    assert_eq!(
+        state
+            .group(&resource_id("shared"))
+            .expect_err("deleted room")
+            .category(),
+        ErrorCategory::NotFound
+    );
+}
+
+#[test]
+fn selector_decode_failure_reports_protocol_error_without_value_echo() {
+    let store = seeded(vec![json!({"id": "light-1", "type": "light"})]);
+    let state = store.state();
+    assert_eq!(state.resource_count(), 1);
+
+    let lights_error = state.lights().expect_err("malformed light");
+    assert_eq!(lights_error.category(), ErrorCategory::Protocol);
+    assert!(lights_error.context().contains("could not be decoded"));
+    let light_error = state
+        .light(&resource_id("light-1"))
+        .expect_err("malformed light");
+    assert_eq!(light_error.category(), ErrorCategory::Protocol);
+    assert!(!light_error.context().contains("apiToken"));
+    assert_eq!(
+        state.bridge_info().expect_err("no bridge").category(),
+        ErrorCategory::NotFound
+    );
+}
+
+#[test]
+fn reducer_and_store_do_not_alias_previous_state() {
+    let store = seeded(vec![light_json("light-1", "device-1", "Desk", true, 42.5)]);
+    let before = store.state();
+    let before_light = before.light(&resource_id("light-1")).expect("before light");
+    let message = event_message(
+        "update",
+        vec![json!({
+            "id": "light-1",
+            "type": "light",
+            "on": {"on": false},
+            "dimming": {"brightness": 80.0}
+        })],
+    );
+    let action = StoreAction::EventReceived {
+        messages: vec![message.clone()],
+    };
+
+    let first = reduce(&before, action.clone());
+    let second = reduce(&before, action.clone());
+    assert_eq!(first.state, second.state);
+    apply(&store, action);
+
+    let after = store.state();
+    assert_ne!(before, after);
+    assert_eq!(before.seed_status(), &SeedStatus::Ready);
+    assert!(before_light.on().on());
+    assert_eq!(before_light.dimming().expect("dimming").brightness(), 42.5);
+    let before_again = before.light(&resource_id("light-1")).expect("before again");
+    assert!(before_again.on().on());
+    assert_eq!(before_again.dimming().expect("dimming").brightness(), 42.5);
+    let after_light = after.light(&resource_id("light-1")).expect("after light");
+    assert!(!after_light.on().on());
+    assert_eq!(after_light.dimming().expect("dimming").brightness(), 80.0);
+}
+
+#[test]
+fn store_clone_shares_state_and_returned_snapshots_are_independent() {
+    let store = seeded(vec![light_json("light-1", "device-1", "Desk", true, 42.5)]);
+    let clone = store.clone();
+    let snapshot_state = store.state();
+
+    apply(&clone, StoreAction::ListenerConnected);
+    assert_eq!(store.select(StoreState::listener_status), ListenerStatus::Connected);
+    assert_eq!(
+        snapshot_state.listener_status(),
+        ListenerStatus::Disconnected
+    );
+
+    apply(&clone, StoreAction::EventReceived {
+        messages: vec![event_message(
+            "delete",
+            vec![json!({"id": "light-1", "type": "light"})],
+        )],
+    });
+    assert_eq!(store.select(StoreState::resource_count), 0);
+    assert!(snapshot_state.light(&resource_id("light-1")).is_ok());
+}
+
+#[test]
+fn stale_actions_do_not_emit_effects() {
+    let effects = Arc::new(RecordingEffects::new());
+    let store = Store::with_effects(effects.clone());
+
+    apply(&store, StoreAction::SeedStarted);
+    assert_eq!(effects.calls(), vec!["seed:1"]);
+
+    apply(&store, StoreAction::SeedSucceeded {
+        generation: 99,
+        resources: vec![snapshot(light_json(
+            "light-1", "device-1", "Desk", true, 42.5,
+        ))],
+    });
+    apply(&store, StoreAction::ListenerConnected);
+    apply(&store, StoreAction::LiveFetchFailed {
+        key: resource_key("light", "light-1"),
+        error: HueError::timeout("timeout"),
+    });
+    apply(&store, StoreAction::SetApplied {
+        key: resource_key("light", "light-1"),
+        fields: fields(json!({"on": {"on": false}})),
+    });
+    assert_eq!(effects.calls(), vec!["seed:1"]);
+
+    apply(&store, StoreAction::LiveFetchStarted {
+        key: resource_key("light", "light-1"),
+    });
+    assert_eq!(effects.calls(), vec!["seed:1", "fetch:light/light-1"]);
+}
+
+#[test]
+fn dispatch_runs_seed_effect_after_commit_and_allows_reentrant_dispatch() {
+    let effects = Arc::new(SeedingEffects {
+        observed: Mutex::new(Vec::new()),
+        snapshot: snapshot(light_json("light-1", "device-1", "Desk", true, 42.5)),
+    });
+    let store = Store::with_effects(effects.clone());
+
+    apply(&store, StoreAction::SeedStarted);
+
+    assert_eq!(
+        effects.observed.lock().expect("observed lock").as_slice(),
+        &[(1, 1, SeedStatus::Loading)]
+    );
+    let state = store.state();
+    assert_eq!(state.seed_status(), &SeedStatus::Ready);
+    assert_eq!(state.seed_generation(), 1);
+    assert!(state.light(&resource_id("light-1")).is_ok());
+}
+
+#[test]
+fn dispatch_runs_fetch_effect_after_commit_and_accepts_result_dispatch() {
+    let key = resource_key("light", "light-2");
+    let effects = Arc::new(FetchingEffects {
+        key: key.clone(),
+        snapshot: snapshot(light_json("light-2", "device-1", "Lamp", true, 55.0)),
+        observed_loading: AtomicBool::new(false),
+    });
+    let store = Store::with_effects(effects.clone());
+
+    apply(&store, StoreAction::LiveFetchStarted { key: key.clone() });
+
+    assert!(effects.observed_loading.load(Ordering::SeqCst));
+    let state = store.state();
+    assert_eq!(state.fetch_status(&key), None);
+    let light = state.light(&resource_id("light-2")).expect("fetched light");
+    assert_eq!(light.metadata().name(), "Lamp");
+}
+
+struct FailingLogger {
+    seen: Mutex<Vec<(u64, bool)>>,
+}
+
+impl StateUpdateLogger for FailingLogger {
+    fn log(&self, record: &StateUpdateRecord) -> Result<(), StateLogError> {
+        self.seen
+            .lock()
+            .expect("seen lock")
+            .push((record.sequence(), record.changed()));
+        Err(StateLogError::Write {
+            path: "test-sink".to_owned(),
+            message: "disk full".to_owned(),
+        })
+    }
+}
+
+#[test]
+fn state_log_records_one_ordered_jsonl_line_per_dispatch() {
+    let logger = Arc::new(MemoryStateLogger::new());
+    let store = Store::with_logger_and_clock(logger.clone(), fixed_clock(1_577_882_096_789));
+    let key = resource_key("light", "light-2");
+
+    apply(&store, StoreAction::SeedStarted);
+    apply(&store, StoreAction::SeedSucceeded {
+        generation: 1,
+        resources: vec![snapshot(light_json(
+            "light-1", "device-1", "Desk", true, 42.5,
+        ))],
+    });
+    apply(&store, StoreAction::SeedSucceeded {
+        generation: 99,
+        resources: vec![snapshot(light_json(
+            "light-2", "device-1", "Lamp", false, 10.0,
+        ))],
+    });
+    apply(&store, StoreAction::ListenerConnected);
+    apply(&store, StoreAction::ListenerConnected);
+    apply(&store, StoreAction::LiveFetchFailed {
+        key: key.clone(),
+        error: HueError::timeout("live timeout"),
+    });
+    apply(&store, StoreAction::SetApplied {
+        key: resource_key("light", "light-404"),
+        fields: fields(json!({"on": {"on": false}})),
+    });
+    apply(&store, StoreAction::LiveFetchStarted { key: key.clone() });
+    apply(&store, StoreAction::SeedFailed {
+        generation: 1,
+        error: HueError::protocol("seed rejected"),
+    });
+    apply(&store, StoreAction::EventReceived {
+        messages: vec![event_message(
+            "update",
+            vec![json!({"id": "light-404", "type": "light", "on": {"on": true}})],
+        )],
+    });
+    apply(&store, StoreAction::LiveFetchSucceeded {
+        snapshot: snapshot(light_json("light-3", "device-1", "Third", true, 25.0)),
+    });
+
+    let lines = logger.lines();
+    assert_eq!(lines.len(), 11);
+    let records = log_values(&logger);
+    let action_types: Vec<&str> = records
+        .iter()
+        .map(|record| record["action"]["type"].as_str().expect("action type"))
+        .collect();
+    assert_eq!(
+        action_types,
+        vec![
+            "seed_started",
+            "seed_succeeded",
+            "seed_succeeded",
+            "listener_connected",
+            "listener_connected",
+            "live_fetch_failed",
+            "set_applied",
+            "live_fetch_started",
+            "seed_failed",
+            "event_received",
+            "live_fetch_succeeded",
+        ]
+    );
+    let changed: Vec<bool> = records
+        .iter()
+        .map(|record| record["changed"].as_bool().expect("changed flag"))
+        .collect();
+    assert_eq!(
+        changed,
+        vec![true, true, false, true, false, false, false, true, false, false, false]
+    );
+    for (index, (line, record)) in lines.iter().zip(records.iter()).enumerate() {
+        assert!(!line.contains('\n'));
+        assert_eq!(record["sequence"], json!(index as u64 + 1));
+        assert_eq!(record["timestamp"], json!("2020-01-01T12:34:56.789Z"));
+        assert!(record.get("action").is_some());
+        assert!(record.get("effects").is_some());
+        if changed[index] {
+            assert_ne!(record["before"], record["after"]);
+        } else {
+            assert_eq!(record["before"], record["after"]);
+        }
+    }
+
+    assert_eq!(
+        records[0]["before"],
+        json!({
+            "resources": {},
+            "listener_status": "disconnected",
+            "seed_status": {"state": "idle"},
+            "seed_generation": 0,
+            "fetches": {},
+        })
+    );
+    assert_eq!(records[0]["action"], json!({"type": "seed_started"}));
+    assert_eq!(
+        records[0]["effects"],
+        json!([{"type": "load_seed", "generation": 1}])
+    );
+    assert_eq!(records[0]["after"]["seed_status"], json!({"state": "loading"}));
+    assert_eq!(records[0]["after"]["seed_generation"], json!(1));
+    assert_eq!(records[1]["before"], records[0]["after"]);
+    assert_eq!(
+        records[1]["action"],
+        json!({
+            "type": "seed_succeeded",
+            "generation": 1,
+            "resources": [light_json("light-1", "device-1", "Desk", true, 42.5)],
+        })
+    );
+    assert_eq!(records[1]["effects"], json!([]));
+    assert_eq!(
+        records[1]["after"],
+        json!({
+            "resources": {
+                "light/light-1": light_json("light-1", "device-1", "Desk", true, 42.5),
+            },
+            "listener_status": "disconnected",
+            "seed_status": {"state": "ready"},
+            "seed_generation": 1,
+            "fetches": {},
+        })
+    );
+    assert_eq!(records[3]["after"]["listener_status"], json!("connected"));
+    assert_eq!(records[3]["before"]["listener_status"], json!("disconnected"));
+    assert_eq!(records[6]["action"]["key"], json!("light/light-404"));
+    assert_eq!(records[6]["action"]["fields"], json!({"on": {"on": false}}));
+    assert_eq!(
+        records[8]["action"]["error"],
+        json!({"category": "protocol", "context": "seed rejected", "status_code": null})
+    );
+    assert_eq!(records[9]["action"]["messages"][0]["type"], json!("update"));
+    assert_eq!(records[9]["action"]["messages"][0]["id"], json!("event-1"));
+    assert_eq!(
+        records[10]["action"]["snapshot"],
+        json!(light_json("light-3", "device-1", "Third", true, 25.0))
+    );
+    assert_eq!(records[7]["action"]["key"], json!("light/light-2"));
+    assert_eq!(
+        records[7]["effects"],
+        json!([{"type": "fetch_resource", "key": "light/light-2"}])
+    );
+    assert_eq!(
+        records[7]["after"]["fetches"],
+        json!({"light/light-2": {"state": "loading"}})
+    );
+    assert_eq!(
+        records[7]["after"]["resources"]["light/light-1"],
+        light_json("light-1", "device-1", "Desk", true, 42.5)
+    );
+}
+
+#[test]
+fn state_log_records_capture_seed_failure_and_state_transitions() {
+    let logger = Arc::new(MemoryStateLogger::new());
+    let store = Store::with_logger_and_clock(logger.clone(), fixed_clock(0));
+    let bridge_key = resource_key("bridge", "bridge-1");
+
+    apply(&store, StoreAction::SeedStarted);
+    apply(&store, StoreAction::SeedFailed {
+        generation: 1,
+        error: HueError::http_status(503, "bridge unavailable"),
+    });
+    apply(&store, StoreAction::SeedStarted);
+    apply(&store, StoreAction::SeedSucceeded {
+        generation: 2,
+        resources: vec![snapshot(bridge_json())],
+    });
+    apply(&store, StoreAction::SetApplied {
+        key: bridge_key.clone(),
+        fields: fields(json!({"metadata": {"name": "Renamed", "archetype": "bridge"}})),
+    });
+
+    let records = log_values(&logger);
+    assert_eq!(records.len(), 5);
+    assert_eq!(records[0]["timestamp"], json!("1970-01-01T00:00:00.000Z"));
+    let expected_error = json!({
+        "category": "http",
+        "context": "bridge unavailable",
+        "status_code": 503,
+    });
+    assert_eq!(records[1]["changed"], json!(true));
+    assert_eq!(records[1]["action"]["error"], expected_error);
+    assert_eq!(
+        records[1]["after"]["seed_status"],
+        json!({"state": "failed", "error": expected_error})
+    );
+    assert_eq!(records[2]["after"]["seed_generation"], json!(2));
+    assert_eq!(
+        records[3]["after"]["resources"]["bridge/bridge-1"],
+        bridge_json()
+    );
+    assert_eq!(records[4]["changed"], json!(true));
+    assert_eq!(
+        records[4]["after"]["resources"]["bridge/bridge-1"]["metadata"],
+        json!({"name": "Renamed", "archetype": "bridge"})
+    );
+    assert_eq!(
+        records[4]["before"]["resources"]["bridge/bridge-1"]["metadata"],
+        Value::Null
+    );
+}
+
+#[test]
+fn state_log_records_contain_no_secrets() {
+    let logger = Arc::new(MemoryStateLogger::new());
+    let store = Store::with_logger_and_clock(logger.clone(), fixed_clock(1_577_882_096_789));
+
+    apply(&store, StoreAction::SeedStarted);
+    apply(&store, StoreAction::SeedSucceeded {
+        generation: 1,
+        resources: vec![
+            snapshot(bridge_json()),
+            snapshot(light_json("light-1", "device-1", "Desk", true, 42.5)),
+        ],
+    });
+    apply(&store, StoreAction::LiveFetchFailed {
+        key: resource_key("light", "light-1"),
+        error: HueError::http_status(401, "bridge rejected request"),
+    });
+    apply(&store, StoreAction::EventReceived {
+        messages: vec![event_message(
+            "update",
+            vec![json!({"id": "light-1", "type": "light", "on": {"on": false}})],
+        )],
+    });
+
+    let lines = logger.lines();
+    assert_eq!(lines.len(), 4);
+    for line in &lines {
+        for forbidden in [
+            "apiToken",
+            "api_token",
+            "application_key",
+            "applicationKey",
+            "HUE_APPLICATION_KEY",
+            "HUE_BRIDGE_CERT_SHA256",
+            "secret-app-key-0123456789",
+            "bridge-certificate-fingerprint",
+        ] {
+            assert!(!line.contains(forbidden), "secret-like value in record: {line}");
+        }
+    }
+}
+
+#[test]
+fn file_state_logger_appends_flushed_jsonl_records() {
+    let path = temp_log_path("file_logger");
+    fs::create_dir_all(path.parent().expect("log parent")).expect("create root");
+    fs::write(&path, "{\"existing\":true}\n").expect("existing log line");
+    let logger = FileStateLogger::open(&path).expect("open file state log");
+    assert_eq!(logger.path(), path.as_path());
+    let store = Store::with_logger_and_clock(Arc::new(logger), fixed_clock(1_577_882_096_789));
+
+    apply(&store, StoreAction::SeedStarted);
+    apply(&store, StoreAction::SeedSucceeded {
+        generation: 1,
+        resources: vec![snapshot(light_json(
+            "light-1", "device-1", "Desk", true, 42.5,
+        ))],
+    });
+
+    let first = fs::read_to_string(&path).expect("first read");
+    assert!(first.starts_with("{\"existing\":true}\n"));
+    assert!(first.ends_with('\n'));
+    assert_eq!(first.lines().count(), 3);
+    let first_line: Value = serde_json::from_str(first.lines().nth(1).expect("first line"))
+        .expect("first json line");
+    let second_line: Value = serde_json::from_str(first.lines().nth(2).expect("second line"))
+        .expect("second json line");
+    assert_eq!(first_line["sequence"], json!(1));
+    assert_eq!(second_line["sequence"], json!(2));
+    assert_eq!(second_line["timestamp"], json!("2020-01-01T12:34:56.789Z"));
+    assert_eq!(
+        second_line["after"]["resources"]["light/light-1"],
+        light_json("light-1", "device-1", "Desk", true, 42.5)
+    );
+
+    apply(&store, StoreAction::ListenerConnected);
+    let second = fs::read_to_string(&path).expect("second read");
+    assert!(second.starts_with(&first));
+    assert_eq!(second.lines().count(), 4);
+    let third_line: Value = serde_json::from_str(second.lines().nth(3).expect("third line"))
+        .expect("third json line");
+    assert_eq!(third_line["sequence"], json!(3));
+    assert_eq!(third_line["action"]["type"], json!("listener_connected"));
+
+    fs::remove_dir_all(path.parent().expect("log parent")).expect("cleanup file log");
+}
+
+#[test]
+fn file_state_logger_open_failure_is_a_clear_error() {
+    let path = temp_log_path("open_failure");
+    let root = path.parent().expect("log parent").to_path_buf();
+    fs::create_dir_all(&root).expect("create root");
+    let blocker = root.join("blocker");
+    fs::write(&blocker, b"not a directory").expect("write blocker");
+    let blocked = blocker.join("state-updates.jsonl");
+
+    let error = match FileStateLogger::open(&blocked) {
+        Ok(_) => panic!("expected open failure"),
+        Err(error) => error,
+    };
+    match &error {
+        StateLogError::Open { path, message } => {
+            assert_eq!(path, &blocked.display().to_string());
+            assert!(!message.is_empty());
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    let rendered = error.to_string();
+    assert!(rendered.contains("failed to open state update log"));
+    assert!(rendered.contains(&blocked.display().to_string()));
+
+    fs::remove_dir_all(&root).expect("cleanup open failure");
+}
+
+#[test]
+fn state_log_records_reentrant_effect_dispatches_in_order() {
+    let logger = Arc::new(MemoryStateLogger::new());
+    let effects = Arc::new(SeedingEffects {
+        observed: Mutex::new(Vec::new()),
+        snapshot: snapshot(light_json("light-1", "device-1", "Desk", true, 42.5)),
+    });
+    let store = Store::with_effects_and_logger(effects.clone(), logger.clone());
+
+    apply(&store, StoreAction::SeedStarted);
+
+    let records = log_values(&logger);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["sequence"], json!(1));
+    assert_eq!(records[0]["action"]["type"], json!("seed_started"));
+    assert_eq!(
+        records[0]["effects"],
+        json!([{"type": "load_seed", "generation": 1}])
+    );
+    assert_eq!(records[1]["sequence"], json!(2));
+    assert_eq!(records[1]["action"]["type"], json!("seed_succeeded"));
+    assert_eq!(records[1]["effects"], json!([]));
+    assert_eq!(records[0]["after"], records[1]["before"]);
+    assert_eq!(records[1]["after"]["seed_status"], json!({"state": "ready"}));
+}
+
+#[test]
+fn dispatch_surfaces_logger_write_failures_without_swallowing_them() {
+    let logger = Arc::new(FailingLogger {
+        seen: Mutex::new(Vec::new()),
+    });
+    let effects = Arc::new(RecordingEffects::new());
+    let store = Store::with_effects_and_logger(effects.clone(), logger.clone());
+
+    let error = store
+        .dispatch(StoreAction::SeedStarted)
+        .expect_err("write failure surfaced");
+    match &error {
+        StateLogError::Write { path, message } => {
+            assert_eq!(path, "test-sink");
+            assert_eq!(message, "disk full");
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    assert!(error.to_string().contains(
+        "failed to write state update log test-sink: disk full"
+    ));
+    let state = store.state();
+    assert_eq!(state.seed_generation(), 1);
+    assert_eq!(state.seed_status(), &SeedStatus::Loading);
+    assert_eq!(effects.calls(), vec!["seed:1"]);
+    assert_eq!(
+        *logger.seen.lock().expect("seen lock"),
+        vec![(1, true)]
+    );
+
+    let second = store
+        .dispatch(StoreAction::ListenerConnected)
+        .expect_err("second write failure surfaced");
+    assert!(matches!(second, StateLogError::Write { .. }));
+    assert_eq!(store.state().listener_status(), ListenerStatus::Connected);
+    assert_eq!(
+        *logger.seen.lock().expect("seen lock"),
+        vec![(1, true), (2, true)]
+    );
+}

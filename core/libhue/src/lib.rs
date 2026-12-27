@@ -25,7 +25,7 @@ pub use models::{
     XyColor, ZoneResource,
 };
 pub use mutations::MutationResult;
-pub use resources::{GroupKind, GroupView};
+pub use resources::{GroupKind, GroupView, build_group_views};
 pub use state::{GroupedLightState, LightState, SceneRecall};
 pub use ssdp::{
     BridgeAdvertisement, DEFAULT_SSDP_TIMEOUT, MAX_SSDP_DATAGRAM_BYTES, SSDP_M_SEARCH_REQUEST,

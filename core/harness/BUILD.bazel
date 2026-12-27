@@ -1,0 +1,38 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+rust_library(
+    name = "harness_lib",
+    srcs = [
+        "src/actions.rs",
+        "src/effects.rs",
+        "src/lib.rs",
+        "src/reducer.rs",
+        "src/state.rs",
+        "src/state_log.rs",
+        "src/store.rs",
+    ],
+    crate_name = "hue_harness",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    deps = [
+        "//core/libhue:libhue",
+        "//third_party/serde:serde",
+        "//third_party/serde_json:serde_json",
+    ],
+)
+
+rust_test(
+    name = "store_test",
+    srcs = ["tests/store_test.rs"],
+    crate_name = "store_test",
+    crate_root = "tests/store_test.rs",
+    edition = "2024",
+    deps = [
+        ":harness_lib",
+        "//core/libhue:libhue",
+        "//third_party/serde_json:serde_json",
+    ],
+)
