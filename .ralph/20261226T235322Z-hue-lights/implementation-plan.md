@@ -346,6 +346,7 @@ Git and release rules:
 
 ## Notes
 
+- 2026-12-27: Fixed `H2-01` in harness commit `38b0255` (`core/framework: normalize malformed tool-call arguments in history`); `//core/framework/...` passed 17/17 tests, including both prompt renderers and the C ABI regression, with `//core/harness_cli:session_test` compile-verified but link environment-blocked by host memory.
 - 2026-12-27: Released `libharness` pin source: version `v0.3.26`, tag commit `c1cfc616b2eeff917bc684946716fd0b74f6cdf3`, asset URL https://github.com/ChronicCmposer/harness/releases/download/v0.3.26/libharness-linux-aarch64-musl-v0.3.26.tar.gz, SHA-256 `875582746c2a6dd022fbd309db016dd6ce83d901587d7f6c3f231dec0329e814`.
 - For Bazel commands that compile or link heavy Rust targets (especially libpython-linked `harness_cli`, `session_test`, `e2e_test`, or full `//...` test suites), use `--jobs=1` so linking does not overwhelm the remote executor; record any environment-blocked result with evidence.
 - 2026-12-26: Plan created from the completed design grilling. No implementation changes have been made.
