@@ -1,6 +1,6 @@
 use libhue::{EventMessage, HueError};
 use serde::ser::{Serialize, Serializer};
-use serde_json::{Map, Value, json};
+use serde_json::json;
 
 use crate::state::{
     ResourceKey, ResourceSnapshot, hue_error_json, resource_key_label,
@@ -31,10 +31,6 @@ pub enum StoreAction {
     LiveFetchFailed {
         key: ResourceKey,
         error: HueError,
-    },
-    SetApplied {
-        key: ResourceKey,
-        fields: Map<String, Value>,
     },
     ResourcesStored {
         replace: bool,
@@ -77,11 +73,6 @@ impl Serialize for StoreAction {
                 "type": "live_fetch_failed",
                 "key": resource_key_label(key),
                 "error": hue_error_json(error),
-            }),
-            Self::SetApplied { key, fields } => json!({
-                "type": "set_applied",
-                "key": resource_key_label(key),
-                "fields": fields,
             }),
             Self::ResourcesStored { replace, snapshots } => json!({
                 "type": "resources_stored",

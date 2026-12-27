@@ -773,6 +773,9 @@ async fn serve_connection(
                 let kind = segments.next().unwrap_or_default();
                 let patch: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                 if state.apply_state(kind, id, &patch) {
+                    if let Some(resource) = state.resource_by_type_and_id(kind, id) {
+                        state.emit_update(&format!("evt-put-{id}"), vec![resource]);
+                    }
                     let identifier = json!({"rid": id, "rtype": kind});
                     (200, BridgeState::envelope(vec![identifier]))
                 } else {
@@ -980,6 +983,12 @@ fn one_shot_tool_roundtrip_mutates_light_and_consumes_results() {
         set_results[0]["result"]["state"]["dimming"]["brightness"],
         65.0
     );
+    assert_eq!(set_results[0]["result"]["verified"], true);
+    assert_eq!(set_results[0]["result"]["observed"]["on"]["on"], true);
+    assert_eq!(
+        set_results[0]["result"]["observed"]["dimming"]["brightness"],
+        65.0
+    );
 
     let get_results = tool_envelopes(&requests[2]);
     assert_eq!(get_results.len(), 2);
@@ -998,7 +1007,11 @@ fn one_shot_tool_roundtrip_mutates_light_and_consumes_results() {
         json!({"on": {"on": true}, "dimming": {"brightness": 65.0}})
     );
     let log_contents = std::fs::read_to_string(&log_path).expect("state log");
-    assert!(log_contents.contains("\"set_applied\""));
+    assert!(!log_contents.contains("\"set_applied\""));
+    assert!(
+        log_contents.contains("\"event_received\"")
+            || log_contents.contains("\"resources_stored\"")
+    );
     assert_no_secrets(&output, &log_contents);
 }
 
@@ -1081,6 +1094,12 @@ fn repl_group_and_scene_operations_consume_tool_results() {
         group_results[0]["result"]["state"]["dimming"]["brightness"],
         40.0
     );
+    assert_eq!(group_results[0]["result"]["verified"], true);
+    assert_eq!(group_results[0]["result"]["observed"]["on"]["on"], true);
+    assert_eq!(
+        group_results[0]["result"]["observed"]["dimming"]["brightness"],
+        40.0
+    );
 
     let second_turn_messages = requests[2].messages();
     assert!(second_turn_messages
@@ -1126,7 +1145,11 @@ fn repl_group_and_scene_operations_consume_tool_results() {
         )]
     );
     let log_contents = std::fs::read_to_string(&log_path).expect("state log");
-    assert!(log_contents.contains("\"set_applied\""));
+    assert!(!log_contents.contains("\"set_applied\""));
+    assert!(
+        log_contents.contains("\"event_received\"")
+            || log_contents.contains("\"resources_stored\"")
+    );
     assert_no_secrets(&output, &log_contents);
 }
 

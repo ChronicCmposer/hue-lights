@@ -1,12 +1,18 @@
 use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use hue_tools::{HueBackend, HueResult};
+use hue_tools::{HueBackend, HueResult, HueWriteResult};
 use libhue::{
     BridgeResource, GroupView, GroupedLightState, HueError, LightResource, LightState,
     MutationResult, ResourceId, ResourceType, SceneRecall, SceneResource,
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
+
+pub(crate) const DEFAULT_WRITE_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(1);
+const CONFIRMATION_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const NON_STATE_FIELDS: [&str; 5] = ["id", "type", "id_v1", "owner", "metadata"];
 
 use crate::actions::StoreAction;
 use crate::effects::StoreEffects;
@@ -103,14 +109,55 @@ fn state_fields<T: Serialize>(state: &T) -> Result<Map<String, Value>, HueError>
     }
 }
 
+fn observed_state(snapshot: &ResourceSnapshot) -> Map<String, Value> {
+    let mut fields = snapshot.fields().clone();
+    for name in NON_STATE_FIELDS {
+        fields.remove(name);
+    }
+    fields
+}
+
+fn values_match(actual: &Value, expected: &Value) -> bool {
+    match (actual, expected) {
+        (Value::Object(actual), Value::Object(expected)) => expected
+            .iter()
+            .all(|(name, value)| actual.get(name).is_some_and(|inner| values_match(inner, value))),
+        (Value::Array(actual), Value::Array(expected)) => {
+            actual.len() == expected.len()
+                && actual
+                    .iter()
+                    .zip(expected.iter())
+                    .all(|(left, right)| values_match(left, right))
+        }
+        (Value::Number(actual), Value::Number(expected)) => match (actual.as_f64(), expected.as_f64()) {
+            (Some(left), Some(right)) => (left - right).abs() <= 1e-6,
+            _ => actual == expected,
+        },
+        _ => actual == expected,
+    }
+}
+
+fn matches_requested(observed: &Map<String, Value>, requested: &Map<String, Value>) -> bool {
+    requested.iter().all(|(name, expected)| {
+        observed
+            .get(name)
+            .is_some_and(|actual| values_match(actual, expected))
+    })
+}
+
 pub struct HueStoreBackend {
     store: Store,
     service: Arc<HueService>,
+    confirmation_timeout: Duration,
 }
 
 impl HueStoreBackend {
-    pub fn new(store: Store, service: Arc<HueService>) -> Self {
-        Self { store, service }
+    pub fn new(store: Store, service: Arc<HueService>, confirmation_timeout: Duration) -> Self {
+        Self {
+            store,
+            service,
+            confirmation_timeout,
+        }
     }
 
     fn connected(&self) -> bool {
@@ -150,6 +197,73 @@ impl HueStoreBackend {
             self.refresh_all()?;
         }
         self.store.select(selector)
+    }
+
+    fn matching_observed(
+        &self,
+        key: &ResourceKey,
+        requested: &Map<String, Value>,
+    ) -> Option<Value> {
+        let observed = self.store.select(|state| {
+            state
+                .resource(key)
+                .map(|snapshot| observed_state(snapshot))
+        })?;
+        if matches_requested(&observed, requested) {
+            Some(Value::Object(observed))
+        } else {
+            None
+        }
+    }
+
+    fn current_observed(&self, key: &ResourceKey) -> Value {
+        self.store
+            .select(|state| {
+                state
+                    .resource(key)
+                    .map(|snapshot| Value::Object(observed_state(snapshot)))
+                    .unwrap_or(Value::Null)
+            })
+    }
+
+    fn live_confirm(
+        &self,
+        key: &ResourceKey,
+        requested: &Map<String, Value>,
+    ) -> HueResult<(bool, Value)> {
+        let snapshot = fetch_snapshot(&self.service, key)?;
+        let observed = observed_state(&snapshot);
+        let verified = matches_requested(&observed, requested);
+        self.store_resources(false, vec![snapshot])?;
+        Ok((verified, Value::Object(observed)))
+    }
+
+    fn confirm_write(
+        &self,
+        key: &ResourceKey,
+        requested: &Map<String, Value>,
+    ) -> HueResult<(bool, Value)> {
+        if let Some(observed) = self.matching_observed(key, requested) {
+            return Ok((true, observed));
+        }
+        if !self.connected() {
+            return self.live_confirm(key, requested);
+        }
+        let started = Instant::now();
+        loop {
+            if let Some(observed) = self.matching_observed(key, requested) {
+                return Ok((true, observed));
+            }
+            if !self.connected() {
+                return self.live_confirm(key, requested);
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= self.confirmation_timeout {
+                return Ok((false, self.current_observed(key)));
+            }
+            let remaining = self.confirmation_timeout.saturating_sub(elapsed);
+            thread::sleep(remaining.min(CONFIRMATION_POLL_INTERVAL));
+        }
     }
 }
 
@@ -209,20 +323,31 @@ impl HueBackend for HueStoreBackend {
         &self,
         id: &ResourceId,
         state: &LightState,
-    ) -> HueResult<MutationResult<LightState>> {
-        let fields = state_fields(state)?;
+    ) -> HueResult<HueWriteResult<LightState>> {
+        let requested = state_fields(state)?;
         let result = self.service.set_light(id.clone(), state.clone())?;
         let key = ResourceKey::new(ResourceType::Light.as_str(), id.clone());
-        self.dispatch(StoreAction::SetApplied { key, fields })?;
-        Ok(result)
+        let (verified, observed) = self.confirm_write(&key, &requested)?;
+        let diagnostics = result.diagnostics().to_vec();
+        let resource_id = result.resource_id().clone();
+        let resource_type = result.resource_type();
+        let applied = result.into_state();
+        Ok(HueWriteResult::new(
+            resource_id,
+            resource_type,
+            applied,
+            verified,
+            observed,
+            diagnostics,
+        ))
     }
 
     fn set_group(
         &self,
         grouped_light_id: &ResourceId,
         state: &GroupedLightState,
-    ) -> HueResult<MutationResult<GroupedLightState>> {
-        let fields = state_fields(state)?;
+    ) -> HueResult<HueWriteResult<GroupedLightState>> {
+        let requested = state_fields(state)?;
         let result = self
             .service
             .set_group(grouped_light_id.clone(), state.clone())?;
@@ -230,8 +355,19 @@ impl HueBackend for HueStoreBackend {
             ResourceType::GroupedLight.as_str(),
             grouped_light_id.clone(),
         );
-        self.dispatch(StoreAction::SetApplied { key, fields })?;
-        Ok(result)
+        let (verified, observed) = self.confirm_write(&key, &requested)?;
+        let diagnostics = result.diagnostics().to_vec();
+        let resource_id = result.resource_id().clone();
+        let resource_type = result.resource_type();
+        let applied = result.into_state();
+        Ok(HueWriteResult::new(
+            resource_id,
+            resource_type,
+            applied,
+            verified,
+            observed,
+            diagnostics,
+        ))
     }
 
     fn recall_scene(

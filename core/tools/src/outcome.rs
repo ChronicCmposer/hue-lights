@@ -24,35 +24,47 @@ impl ToolOutcome {
 pub(crate) struct ToolFailure {
     category: &'static str,
     message: String,
+    results: Option<Vec<Value>>,
+    diagnostics: Option<Vec<String>>,
 }
 
 impl ToolFailure {
-    pub(crate) fn validation(message: impl Into<String>) -> Self {
+    fn plain(category: &'static str, message: String) -> Self {
         Self {
-            category: "validation",
-            message: message.into(),
+            category,
+            message,
+            results: None,
+            diagnostics: None,
         }
+    }
+
+    pub(crate) fn validation(message: impl Into<String>) -> Self {
+        Self::plain("validation", message.into())
     }
 
     pub(crate) fn unknown_tool(name: &str) -> Self {
-        Self {
-            category: "unknown_tool",
-            message: format!("unknown tool: {name}"),
-        }
+        Self::plain("unknown_tool", format!("unknown tool: {name}"))
     }
 
     pub(crate) fn hue(error: HueError) -> Self {
+        Self::plain(error.category().as_str(), error.context().to_owned())
+    }
+
+    pub(crate) fn unconfirmed(
+        message: impl Into<String>,
+        results: Vec<Value>,
+        diagnostics: Vec<String>,
+    ) -> Self {
         Self {
-            category: error.category().as_str(),
-            message: error.context().to_owned(),
+            category: "unconfirmed",
+            message: message.into(),
+            results: Some(results),
+            diagnostics: Some(diagnostics),
         }
     }
 
     pub(crate) fn internal(message: impl Into<String>) -> Self {
-        Self {
-            category: "internal",
-            message: message.into(),
-        }
+        Self::plain("internal", message.into())
     }
 }
 
@@ -73,12 +85,21 @@ pub(crate) fn success_outcome(result: Value) -> ToolOutcome {
 }
 
 pub(crate) fn failure_outcome(failure: ToolFailure) -> ToolOutcome {
-    let envelope = json!({
-        "ok": false,
-        "error": {
+    let error = match (failure.results, failure.diagnostics) {
+        (Some(results), Some(diagnostics)) => json!({
             "category": failure.category,
             "message": failure.message,
-        },
+            "results": results,
+            "diagnostics": diagnostics,
+        }),
+        _ => json!({
+            "category": failure.category,
+            "message": failure.message,
+        }),
+    };
+    let envelope = json!({
+        "ok": false,
+        "error": error,
     });
     ToolOutcome {
         content: encode_envelope(&envelope),

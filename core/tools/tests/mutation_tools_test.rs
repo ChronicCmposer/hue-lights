@@ -1,9 +1,9 @@
 use std::sync::Mutex;
 
 use hue_tools::{
-    BRIDGE_INFO_TOOL, GET_GROUP_TOOL, GET_LIGHT_TOOL, HueBackend, HueResult, LIST_GROUPS_TOOL,
-    LIST_LIGHTS_TOOL, LIST_SCENES_TOOL, RECALL_SCENE_TOOL, SET_GROUP_TOOL, SET_LIGHT_TOOL,
-    ToolDefinition, ToolOutcome, execute_tool, execute_tool_json, tool_definitions,
+    BRIDGE_INFO_TOOL, GET_GROUP_TOOL, GET_LIGHT_TOOL, HueBackend, HueResult, HueWriteResult,
+    LIST_GROUPS_TOOL, LIST_LIGHTS_TOOL, LIST_SCENES_TOOL, RECALL_SCENE_TOOL, SET_GROUP_TOOL,
+    SET_LIGHT_TOOL, ToolDefinition, ToolOutcome, execute_tool, execute_tool_json, tool_definitions,
 };
 use libhue::state::{
     BRIGHTNESS_MAX, BRIGHTNESS_MIN, GRADIENT_POINTS_MAX, GRADIENT_POINTS_MIN, MIREK_MAX, MIREK_MIN,
@@ -27,6 +27,12 @@ struct FakeBackend {
     set_light_error: Option<HueError>,
     set_group_error: Option<HueError>,
     recall_scene_error: Option<HueError>,
+    set_light_verified: bool,
+    set_light_observed: Option<Value>,
+    set_light_diagnostics: Vec<String>,
+    set_group_verified: bool,
+    set_group_observed: Option<Value>,
+    set_group_diagnostics: Vec<String>,
     calls: Mutex<Vec<RecordedCall>>,
 }
 
@@ -36,6 +42,12 @@ impl FakeBackend {
             set_light_error: None,
             set_group_error: None,
             recall_scene_error: None,
+            set_light_verified: true,
+            set_light_observed: None,
+            set_light_diagnostics: Vec::new(),
+            set_group_verified: true,
+            set_group_observed: None,
+            set_group_diagnostics: Vec::new(),
             calls: Mutex::new(Vec::new()),
         }
     }
@@ -78,19 +90,26 @@ impl HueBackend for FakeBackend {
         &self,
         id: &ResourceId,
         state: &LightState,
-    ) -> HueResult<MutationResult<LightState>> {
+    ) -> HueResult<HueWriteResult<LightState>> {
         let payload = serde_json::to_value(state).expect("light state json");
         self.record(RecordedCall::SetLight {
             id: id.as_str().to_owned(),
-            state: payload,
+            state: payload.clone(),
         });
         if let Some(error) = &self.set_light_error {
             return Err(error.clone());
         }
-        Ok(MutationResult::new(
+        let observed = self
+            .set_light_observed
+            .clone()
+            .unwrap_or_else(|| payload.clone());
+        Ok(HueWriteResult::new(
             id.clone(),
             ResourceType::Light,
             state.clone(),
+            self.set_light_verified,
+            observed,
+            self.set_light_diagnostics.clone(),
         ))
     }
 
@@ -98,19 +117,26 @@ impl HueBackend for FakeBackend {
         &self,
         grouped_light_id: &ResourceId,
         state: &GroupedLightState,
-    ) -> HueResult<MutationResult<GroupedLightState>> {
+    ) -> HueResult<HueWriteResult<GroupedLightState>> {
         let payload = serde_json::to_value(state).expect("grouped light state json");
         self.record(RecordedCall::SetGroup {
             id: grouped_light_id.as_str().to_owned(),
-            state: payload,
+            state: payload.clone(),
         });
         if let Some(error) = &self.set_group_error {
             return Err(error.clone());
         }
-        Ok(MutationResult::new(
+        let observed = self
+            .set_group_observed
+            .clone()
+            .unwrap_or_else(|| payload.clone());
+        Ok(HueWriteResult::new(
             grouped_light_id.clone(),
             ResourceType::GroupedLight,
             state.clone(),
+            self.set_group_verified,
+            observed,
+            self.set_group_diagnostics.clone(),
         ))
     }
 
@@ -593,6 +619,8 @@ fn set_light_accepts_each_writable_field_and_serializes_only_requested_state() {
                     "resource_id": "light-1",
                     "resource_type": "light",
                     "state": expected,
+                    "verified": true,
+                    "observed": expected,
                 }
             })
         );
@@ -939,6 +967,8 @@ fn set_group_accepts_grouped_light_state_and_serializes_requested_fields() {
                     "resource_id": "grouped-1",
                     "resource_type": "grouped_light",
                     "state": expected,
+                    "verified": true,
+                    "observed": expected,
                 }
             })
         );
@@ -1183,6 +1213,7 @@ fn set_light_maps_every_bridge_error_category_to_stable_envelopes() {
         HueError::protocol("unexpected response"),
         HueError::not_found("light was not found"),
         HueError::validation("light state must set at least one field"),
+        HueError::unconfirmed("light write was unconfirmed"),
     ];
     for error in errors {
         let mut backend = FakeBackend::new();
@@ -1253,6 +1284,8 @@ fn execute_tool_json_parses_mutation_arguments_and_rejects_malformed_json() {
                 "resource_id": "light-1",
                 "resource_type": "light",
                 "state": {"dimming": {"brightness": 12.5}},
+                "verified": true,
+                "observed": {"dimming": {"brightness": 12.5}},
             }
         })
     );
@@ -1435,4 +1468,85 @@ fn malformed_mutation_values_produce_error_envelopes_without_panicking() {
         assert!(outcome_json(&outcome).is_object());
         assert!(backend.calls().is_empty());
     }
+}
+
+#[test]
+fn unconfirmed_writes_return_target_results_and_diagnostics_without_echoing_requested_values() {
+    let mut backend = FakeBackend::new();
+    backend.set_light_verified = false;
+    backend.set_light_observed = Some(json!({"on": {"on": false}}));
+    backend.set_light_diagnostics = vec!["bridge reported communication issues".to_owned()];
+    let outcome = execute_tool(
+        &backend,
+        SET_LIGHT_TOOL,
+        &json!({
+            "id": "light-1",
+            "state": {"on": {"on": true}, "dimming": {"brightness": 55.0}}
+        }),
+    );
+    assert!(outcome.is_error());
+    assert_eq!(
+        outcome_json(&outcome),
+        json!({
+            "ok": false,
+            "error": {
+                "category": "unconfirmed",
+                "message": "light light-1 write was not confirmed",
+                "results": [{
+                    "resource_id": "light-1",
+                    "resource_type": "light",
+                    "verified": false,
+                    "observed": {"on": {"on": false}}
+                }],
+                "diagnostics": ["bridge reported communication issues"]
+            }
+        })
+    );
+    assert!(!outcome.content().contains("55.0"));
+
+    let mut backend = FakeBackend::new();
+    backend.set_group_verified = false;
+    backend.set_group_observed = Some(json!({"on": {"on": false}}));
+    let outcome = execute_tool(
+        &backend,
+        SET_GROUP_TOOL,
+        &json!({
+            "id": "grouped-1",
+            "state": {"on": {"on": true}, "dimming": {"brightness": 70.0}}
+        }),
+    );
+    assert!(outcome.is_error());
+    assert_eq!(
+        outcome_json(&outcome),
+        json!({
+            "ok": false,
+            "error": {
+                "category": "unconfirmed",
+                "message": "grouped_light grouped-1 write was not confirmed",
+                "results": [{
+                    "resource_id": "grouped-1",
+                    "resource_type": "grouped_light",
+                    "verified": false,
+                    "observed": {"on": {"on": false}}
+                }],
+                "diagnostics": []
+            }
+        })
+    );
+    assert!(!outcome.content().contains("70.0"));
+}
+
+#[test]
+fn confirmed_writes_do_not_expose_advisory_diagnostics_in_success_result() {
+    let mut backend = FakeBackend::new();
+    backend.set_light_diagnostics = vec!["bridge reported communication issues".to_owned()];
+    let outcome = execute_tool(
+        &backend,
+        SET_LIGHT_TOOL,
+        &json!({"id": "light-1", "state": {"on": {"on": true}}}),
+    );
+    let value = assert_success(&outcome);
+    assert_eq!(value["result"]["verified"], true);
+    assert_eq!(value["result"]["observed"], json!({"on": {"on": true}}));
+    assert!(value["result"].get("diagnostics").is_none());
 }

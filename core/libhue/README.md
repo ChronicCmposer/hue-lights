@@ -101,9 +101,19 @@ non-empty malformed state objects remain errors.
 | `set_group(grouped_light_id, state)` | `PUT /clip/v2/resource/grouped_light/<id>` | `GroupedLightState::validate` |
 | `recall_scene(scene_id, recall)` | `PUT /clip/v2/resource/scene/<id>` | `SceneRecall::validate` |
 
-Each returns `MutationResult` with `resource_id()`, `resource_type()`, and the
-applied state (or recall). A state payload must set at least one field, and it
-serializes only the fields that were set. Omitted fields stay unchanged.
+Each returns `MutationResult` with `resource_id()`, `resource_type()`, the
+applied state (or recall), and `diagnostics()`. A state payload must set at
+least one field, and it serializes only the fields that were set. Omitted fields
+stay unchanged.
+
+HTTP 2xx mutation responses that contain bridge `errors` are advisory successes:
+the envelope and target identifier are still parsed, error descriptions are
+captured as redacted diagnostics on `MutationResult`, and callers use event or
+live-GET state to judge whether the write actually applied. Non-2xx responses,
+transport and TLS failures, empty or malformed envelopes, missing target
+confirmations without bridge errors, and protocol violations remain `HueError`
+failures. `unconfirmed` is available as an error category for callers that
+enforce state confirmation.
 
 Writable state fields and bounds:
 

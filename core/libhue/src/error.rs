@@ -28,6 +28,7 @@ pub enum ErrorCategory {
     Config,
     Tls,
     Timeout,
+    Unconfirmed,
     Http,
     Discovery,
     Protocol,
@@ -41,6 +42,7 @@ impl ErrorCategory {
             Self::Config => "config",
             Self::Tls => "tls",
             Self::Timeout => "timeout",
+            Self::Unconfirmed => "unconfirmed",
             Self::Http => "http",
             Self::Discovery => "discovery",
             Self::Protocol => "protocol",
@@ -82,6 +84,10 @@ impl HueError {
 
     pub fn timeout(context: impl Into<String>) -> Self {
         Self::new(ErrorCategory::Timeout, context)
+    }
+
+    pub fn unconfirmed(context: impl Into<String>) -> Self {
+        Self::new(ErrorCategory::Unconfirmed, context)
     }
 
     pub fn http(context: impl Into<String>) -> Self {

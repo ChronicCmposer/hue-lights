@@ -5,6 +5,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use hue_harness::{Harness, HarnessOptions, ListenerStatus, SeedStatus};
+use hue_tools::{SET_LIGHT_TOOL, execute_tool};
 use libhue::state::DimmingState;
 use libhue::{
     BridgeEndpoint, BridgeTrustConfig, ErrorCategory, HueClientOptions, HttpTimeouts, LightState,
@@ -82,6 +83,7 @@ struct BridgeState {
     requests: Mutex<Vec<RecordedRequest>>,
     fail_seeds: AtomicUsize,
     fail_puts: AtomicUsize,
+    advisory_puts: AtomicUsize,
     stream_connects: AtomicUsize,
     active_streams: AtomicUsize,
     events: tokio::sync::broadcast::Sender<StreamMessage>,
@@ -95,6 +97,7 @@ impl BridgeState {
             requests: Mutex::new(Vec::new()),
             fail_seeds: AtomicUsize::new(0),
             fail_puts: AtomicUsize::new(0),
+            advisory_puts: AtomicUsize::new(0),
             stream_connects: AtomicUsize::new(0),
             active_streams: AtomicUsize::new(0),
             events,
@@ -125,6 +128,10 @@ impl BridgeState {
 
     fn fail_next_puts(&self, count: usize) {
         self.fail_puts.store(count, Ordering::SeqCst);
+    }
+
+    fn advisory_next_puts(&self, count: usize) {
+        self.advisory_puts.store(count, Ordering::SeqCst);
     }
 
     fn requests(&self) -> Vec<RecordedRequest> {
@@ -239,10 +246,15 @@ impl TestBridge {
     }
 
     fn harness(&self) -> Harness {
+        self.harness_with(Duration::from_millis(1000), reconnect_policy())
+    }
+
+    fn harness_with(&self, timeout: Duration, reconnect: RetryPolicy) -> Harness {
         Harness::start(
             HarnessOptions::new(self.endpoint.clone(), trust_config())
                 .with_client_options(client_options())
-                .with_reconnect(reconnect_policy()),
+                .with_reconnect(reconnect)
+                .with_write_confirmation_timeout(timeout),
         )
         .expect("harness start")
     }
@@ -387,6 +399,18 @@ async fn serve_connection(
                 .is_ok()
             {
                 (400, "{\"errors\":[{\"description\":\"rejected\"}],\"data\":[]}".to_owned())
+            } else if state
+                .advisory_puts
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok()
+            {
+                (
+                    200,
+                    "{\"errors\":[{\"description\":\"bridge reported communication issues\"}],\"data\":[]}"
+                        .to_owned(),
+                )
             } else {
                 let mut segments = path.rsplit('/');
                 let id = segments.next().unwrap_or_default();
@@ -645,9 +669,29 @@ fn set_success_patches_cache_and_set_failure_leaves_cache_untouched() {
     let state = LightState::new()
         .with_on(true)
         .with_dimming(DimmingState::new(42.0).expect("dimming"));
-    backend
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("set put request", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/light/light-1") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-set-confirm",
+            vec![json!({
+                "id": "light-1",
+                "type": "light",
+                "on": {"on": true},
+                "dimming": {"brightness": 42.0}
+            })],
+        );
+    });
+    let write = backend
         .set_light(&resource_id("light-1"), &state)
         .expect("set light");
+    emitter.join().expect("join emitter");
+    assert!(write.verified());
+    assert_eq!(write.observed()["on"]["on"], true);
+    assert_eq!(write.observed()["dimming"]["brightness"], 42.0);
+    assert!(write.diagnostics().is_empty());
     let light = backend.get_light(&resource_id("light-1")).expect("light");
     assert!(light.on().on());
     assert_eq!(light.dimming().expect("dimming").brightness(), 42.0);
@@ -673,6 +717,277 @@ fn set_success_patches_cache_and_set_failure_leaves_cache_untouched() {
             .state
             .count_requests("PUT", "/clip/v2/resource/light/light-1"),
         2
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn set_light_waits_for_confirming_event_before_returning_and_reading() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let backend_for_call = backend.clone();
+    let (sender, receiver) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let outcome = execute_tool(
+            backend_for_call.as_ref(),
+            SET_LIGHT_TOOL,
+            &json!({
+                "id": "light-1",
+                "state": {"on": {"on": true}, "dimming": {"brightness": 42.0}}
+            }),
+        );
+        let _ = sender.send(outcome);
+    });
+    wait_until("set light request", Duration::from_secs(2), || {
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1")
+            == 1
+    });
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(
+        receiver.try_recv().is_err(),
+        "hue_set_light returned before a confirming event"
+    );
+    let cached = backend
+        .get_light(&resource_id("light-1"))
+        .expect("cached light");
+    assert!(
+        !cached.on().on(),
+        "optimistic echo changed the cache before the confirming event"
+    );
+    assert_eq!(cached.dimming().expect("dimming").brightness(), 20.0);
+    server.state.emit_update(
+        "evt-confirm",
+        vec![json!({
+            "id": "light-1",
+            "type": "light",
+            "on": {"on": true},
+            "dimming": {"brightness": 42.0}
+        })],
+    );
+    let outcome = receiver
+        .recv_timeout(Duration::from_secs(2))
+        .expect("tool outcome after confirming event");
+    handle.join().expect("join set thread");
+    assert!(
+        !outcome.is_error(),
+        "unexpected error outcome: {}",
+        outcome.content()
+    );
+    let value: Value = serde_json::from_str(outcome.content()).expect("outcome json");
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["result"]["verified"], true);
+    assert_eq!(value["result"]["observed"]["on"]["on"], true);
+    assert_eq!(value["result"]["observed"]["dimming"]["brightness"], 42.0);
+    let confirmed = backend
+        .get_light(&resource_id("light-1"))
+        .expect("confirmed light");
+    assert!(confirmed.on().on());
+    assert_eq!(confirmed.dimming().expect("dimming").brightness(), 42.0);
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn advisory_error_array_with_confirming_event_succeeds() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    server.state.advisory_next_puts(1);
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("advisory put request", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/light/light-1") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-advisory-confirm",
+            vec![json!({
+                "id": "light-1",
+                "type": "light",
+                "on": {"on": true},
+                "dimming": {"brightness": 30.0}
+            })],
+        );
+    });
+    let outcome = execute_tool(
+        backend.as_ref(),
+        SET_LIGHT_TOOL,
+        &json!({
+            "id": "light-1",
+            "state": {"on": {"on": true}, "dimming": {"brightness": 30.0}}
+        }),
+    );
+    emitter.join().expect("join emitter");
+    let value: Value = serde_json::from_str(outcome.content()).expect("outcome json");
+    assert_eq!(value["ok"], true, "unexpected outcome: {}", outcome.content());
+    assert_eq!(value["result"]["verified"], true);
+    assert_eq!(value["result"]["observed"]["dimming"]["brightness"], 30.0);
+    assert!(value["result"].get("diagnostics").is_none());
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn cached_matching_state_confirms_without_waiting_for_event() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 42.0),
+    ]);
+    let harness = server.harness_with(Duration::from_millis(80), reconnect_policy());
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state = LightState::new()
+        .with_on(true)
+        .with_dimming(DimmingState::new(42.0).expect("dimming"));
+    let write = backend
+        .set_light(&resource_id("light-1"), &state)
+        .expect("set light");
+    assert!(write.verified());
+    assert_eq!(write.observed()["on"]["on"], true);
+    assert_eq!(write.observed()["dimming"]["brightness"], 42.0);
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        1
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("GET", "/clip/v2/resource/light/light-1"),
+        0
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn huge_confirmation_timeout_waits_for_event_without_overflow() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+    ]);
+    let harness = server.harness_with(Duration::MAX, reconnect_policy());
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("set put request", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/light/light-1") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-huge-timeout",
+            vec![json!({
+                "id": "light-1",
+                "type": "light",
+                "on": {"on": true}
+            })],
+        );
+    });
+    let state = LightState::new().with_on(true);
+    let write = backend
+        .set_light(&resource_id("light-1"), &state)
+        .expect("set light");
+    emitter.join().expect("join emitter");
+    assert!(write.verified());
+    assert_eq!(write.observed()["on"]["on"], true);
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn unconfirmed_timeout_reports_observed_cache_and_advisory_diagnostics() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+    ]);
+    let harness = server.harness_with(Duration::from_millis(80), reconnect_policy());
+    wait_connected(&harness);
+    let backend = harness.backend();
+    server.state.advisory_next_puts(1);
+    let outcome = execute_tool(
+        backend.as_ref(),
+        SET_LIGHT_TOOL,
+        &json!({
+            "id": "light-1",
+            "state": {"on": {"on": true}, "dimming": {"brightness": 55.0}}
+        }),
+    );
+    assert!(outcome.is_error());
+    let value: Value = serde_json::from_str(outcome.content()).expect("outcome json");
+    assert_eq!(
+        value,
+        json!({
+            "ok": false,
+            "error": {
+                "category": "unconfirmed",
+                "message": "light light-1 write was not confirmed",
+                "results": [{
+                    "resource_id": "light-1",
+                    "resource_type": "light",
+                    "verified": false,
+                    "observed": {
+                        "on": {"on": false},
+                        "dimming": {"brightness": 20.0, "min_dim_level": 1.0},
+                        "color_temperature": {
+                            "mirek": 300,
+                            "mirek_valid": true,
+                            "mirek_schema": {"mirek_minimum": 153, "mirek_maximum": 500}
+                        },
+                        "color": {"xy": {"x": 0.3, "y": 0.4}, "gamut_type": "C"}
+                    }
+                }],
+                "diagnostics": ["bridge reported communication issues"]
+            }
+        })
+    );
+    assert!(!outcome.content().contains("55.0"));
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn disconnected_listener_confirms_with_live_get_and_reports_fresh_observed() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+    ]);
+    let harness = server.harness_with(
+        Duration::from_secs(1),
+        RetryPolicy::new(1, Duration::from_secs(30), Duration::from_secs(30)).expect("reconnect"),
+    );
+    wait_connected(&harness);
+    let backend = harness.backend();
+    server.state.close_streams();
+    wait_disconnected(&harness);
+    server
+        .state
+        .add_resource(light_json("light-1", "Desk", true, 55.0));
+    let state = LightState::new()
+        .with_on(true)
+        .with_dimming(DimmingState::new(55.0).expect("dimming"));
+    let write = backend
+        .set_light(&resource_id("light-1"), &state)
+        .expect("set light");
+    assert!(write.verified());
+    assert_eq!(write.observed()["on"]["on"], true);
+    assert_eq!(write.observed()["dimming"]["brightness"], 55.0);
+    assert_eq!(
+        server
+            .state
+            .count_requests("GET", "/clip/v2/resource/light/light-1"),
+        1
     );
     harness.shutdown().expect("shutdown");
     server.stop();

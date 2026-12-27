@@ -1,10 +1,13 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use hue_tools::HueBackend;
 use libhue::{BridgeEndpoint, BridgeTrustConfig, HueClient, HueClientOptions, HueError, RetryPolicy};
 
 use crate::actions::StoreAction;
-use crate::backend::{HueEffects, HueStoreBackend, map_state_log_error};
+use crate::backend::{
+    DEFAULT_WRITE_CONFIRMATION_TIMEOUT, HueEffects, HueStoreBackend, map_state_log_error,
+};
 use crate::listener::SseListenerHandle;
 use crate::service::HueService;
 use crate::state::SeedStatus;
@@ -18,6 +21,7 @@ pub struct HarnessOptions {
     reconnect: RetryPolicy,
     logger: Option<Arc<dyn StateUpdateLogger>>,
     clock: Arc<dyn Clock>,
+    write_confirmation_timeout: Duration,
 }
 
 impl HarnessOptions {
@@ -29,6 +33,7 @@ impl HarnessOptions {
             reconnect: RetryPolicy::default(),
             logger: None,
             clock: Arc::new(SystemClock),
+            write_confirmation_timeout: DEFAULT_WRITE_CONFIRMATION_TIMEOUT,
         }
     }
 
@@ -49,6 +54,11 @@ impl HarnessOptions {
 
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    pub fn with_write_confirmation_timeout(mut self, timeout: Duration) -> Self {
+        self.write_confirmation_timeout = timeout;
         self
     }
 }
@@ -109,7 +119,11 @@ impl Harness {
                 return Err(error);
             }
         };
-        let backend = Arc::new(HueStoreBackend::new(store.clone(), service.clone()));
+        let backend = Arc::new(HueStoreBackend::new(
+            store.clone(),
+            service.clone(),
+            options.write_confirmation_timeout,
+        ));
         Ok(Self {
             store,
             service,

@@ -6,7 +6,7 @@ mod outcome;
 pub mod read_tools;
 pub mod schema;
 
-pub use backend::{HueBackend, HueResult};
+pub use backend::{HueBackend, HueResult, HueWriteResult};
 pub use execute::{execute_tool, execute_tool_json};
 pub use outcome::ToolOutcome;
 pub use schema::{

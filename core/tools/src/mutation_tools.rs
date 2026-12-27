@@ -4,13 +4,13 @@ use libhue::state::{
 };
 use libhue::{GroupedLightState, LightState, ResourceId, ResourceType, SceneRecall};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::arguments::{
     as_array, as_bool, as_f64, as_u16, as_u32, as_variant, id_field, join_path, nested_object,
     object, reject_unknown_fields, required_field,
 };
-use crate::backend::HueBackend;
+use crate::backend::{HueBackend, HueWriteResult};
 use crate::outcome::{ToolFailure, serialize_payload};
 use crate::schema::{
     ALERT_ACTION_VARIANTS, DELTA_ACTION_VARIANTS, EFFECT_VARIANTS, GRADIENT_MODE_VARIANTS,
@@ -49,6 +49,8 @@ struct StateMutationPayload<'a, S: Serialize> {
     resource_id: &'a ResourceId,
     resource_type: ResourceType,
     state: &'a S,
+    verified: bool,
+    observed: &'a Value,
 }
 
 #[derive(Serialize)]
@@ -77,11 +79,7 @@ fn set_light(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolF
     let id = id_field(map)?;
     let state = parse_light_state(required_field(map, STATE_ARGUMENT, "")?)?;
     let result = backend.set_light(&id, &state).map_err(ToolFailure::hue)?;
-    serialize_payload(&StateMutationPayload {
-        resource_id: result.resource_id(),
-        resource_type: result.resource_type(),
-        state: result.state(),
-    })
+    write_payload(&result)
 }
 
 fn set_group(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
@@ -90,10 +88,33 @@ fn set_group(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolF
     let id = id_field(map)?;
     let state = parse_grouped_light_state(required_field(map, STATE_ARGUMENT, "")?)?;
     let result = backend.set_group(&id, &state).map_err(ToolFailure::hue)?;
+    write_payload(&result)
+}
+
+fn write_payload<S: Serialize>(result: &HueWriteResult<S>) -> Result<Value, ToolFailure> {
+    if !result.verified() {
+        let target = json!({
+            "resource_id": result.resource_id(),
+            "resource_type": result.resource_type(),
+            "verified": false,
+            "observed": result.observed(),
+        });
+        return Err(ToolFailure::unconfirmed(
+            format!(
+                "{} {} write was not confirmed",
+                result.resource_type(),
+                result.resource_id()
+            ),
+            vec![target],
+            result.diagnostics().to_vec(),
+        ));
+    }
     serialize_payload(&StateMutationPayload {
         resource_id: result.resource_id(),
         resource_type: result.resource_type(),
         state: result.state(),
+        verified: true,
+        observed: result.observed(),
     })
 }
 

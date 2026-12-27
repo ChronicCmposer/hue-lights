@@ -10,7 +10,7 @@ use hue_harness::{
     StoreAction, StoreEffects, StateUpdateLogger, StateUpdateRecord, StoreState, reduce,
 };
 use libhue::{ErrorCategory, EventMessage, HueError, ResourceId};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 fn apply(store: &Store, action: StoreAction) {
     store.dispatch(action).expect("dispatch");
@@ -49,13 +49,6 @@ fn resource_id(id: &str) -> ResourceId {
 
 fn resource_key(resource_type: &str, id: &str) -> ResourceKey {
     ResourceKey::new(resource_type, resource_id(id))
-}
-
-fn fields(value: Value) -> Map<String, Value> {
-    match value {
-        Value::Object(map) => map,
-        other => panic!("expected object, got {other}"),
-    }
 }
 
 fn bridge_json() -> Value {
@@ -1023,142 +1016,6 @@ fn event_delete_invalidates_pending_live_fetch() {
 }
 
 #[test]
-fn set_applied_merges_requested_fields_only() {
-    let store = seeded(vec![light_json("light-1", "device-1", "Desk", true, 42.5)]);
-    let before = store.state();
-
-    apply(&store, StoreAction::SetApplied {
-        key: resource_key("light", "light-1"),
-        fields: fields(json!({
-            "on": {"on": false},
-            "dimming": {"brightness": 75.0}
-        })),
-    });
-
-    let state = store.state();
-    let updated = state.light(&resource_id("light-1")).expect("updated light");
-    assert!(!updated.on().on());
-    assert_eq!(updated.dimming().expect("dimming").brightness(), 75.0);
-    assert_eq!(updated.metadata().name(), "Desk");
-    assert_eq!(
-        updated
-            .color_temperature()
-            .expect("color temperature")
-            .mirek(),
-        Some(300)
-    );
-    assert!(before.light(&resource_id("light-1")).expect("before").on().on());
-}
-
-#[test]
-fn set_applied_ignores_identity_fields_in_payload() {
-    let store = seeded(vec![light_json("light-1", "device-1", "Desk", true, 42.5)]);
-
-    apply(&store, StoreAction::SetApplied {
-        key: resource_key("light", "light-1"),
-        fields: fields(json!({
-            "id": "light-9",
-            "type": "scene",
-            "on": {"on": false}
-        })),
-    });
-
-    let state = store.state();
-    let updated = state.light(&resource_id("light-1")).expect("updated light");
-    assert_eq!(updated.id(), &resource_id("light-1"));
-    assert!(!updated.on().on());
-    let stored = state
-        .resource(&resource_key("light", "light-1"))
-        .expect("snapshot");
-    assert_eq!(stored.field("id"), None);
-    assert_eq!(stored.field("type"), None);
-    assert_eq!(stored.to_json()["id"], json!("light-1"));
-    assert_eq!(stored.to_json()["type"], json!("light"));
-    assert!(
-        state
-            .resource(&resource_key("scene", "light-9"))
-            .is_none()
-    );
-}
-
-#[test]
-fn set_applied_missing_resource_is_noop() {
-    let store = seeded(vec![light_json("light-1", "device-1", "Desk", true, 42.5)]);
-    let key = resource_key("light", "light-404");
-    let before = store.state();
-
-    apply(&store, StoreAction::SetApplied {
-        key: key.clone(),
-        fields: fields(json!({"on": {"on": false}})),
-    });
-
-    let after = store.state();
-    assert_eq!(after, before);
-    assert_eq!(after.resource(&key), None);
-    assert_eq!(after.resource_count(), 1);
-    assert_eq!(
-        after
-            .light(&resource_id("light-404"))
-            .expect_err("missing light")
-            .category(),
-        ErrorCategory::NotFound
-    );
-}
-
-#[test]
-fn set_applied_updates_grouped_light_used_by_group_selector() {
-    let store = seeded(vec![
-        room_json("room-1", "Living Room", json!([])),
-        grouped_light_json("grouped-room", "room-1", "room", true, 70.0),
-    ]);
-
-    apply(&store, StoreAction::SetApplied {
-        key: resource_key("grouped_light", "grouped-room"),
-        fields: fields(json!({
-            "on": {"on": false},
-            "dimming": {"brightness": 35.0}
-        })),
-    });
-
-    let group = store
-        .state()
-        .group(&resource_id("room-1"))
-        .expect("group selector");
-    let grouped = group.grouped_light().expect("grouped light");
-    assert!(!grouped.on().on());
-    assert_eq!(grouped.dimming().expect("dimming").brightness(), 35.0);
-    assert_eq!(grouped.id(), &resource_id("grouped-room"));
-}
-
-#[test]
-fn set_applied_clears_fetch_failure() {
-    let store = seeded(vec![light_json("light-1", "device-1", "Desk", true, 42.5)]);
-    let key = resource_key("light", "light-1");
-    apply(&store, StoreAction::LiveFetchStarted {
-        key: key.clone(),
-    });
-    apply(&store, StoreAction::LiveFetchFailed {
-        key: key.clone(),
-        error: HueError::timeout("refresh timeout"),
-    });
-
-    apply(&store, StoreAction::SetApplied {
-        key: key.clone(),
-        fields: fields(json!({"on": {"on": false}})),
-    });
-
-    let state = store.state();
-    assert_eq!(state.fetch_status(&key), None);
-    assert!(
-        !state
-            .light(&resource_id("light-1"))
-            .expect("updated light")
-            .on()
-            .on()
-    );
-}
-
-#[test]
 fn resource_keys_include_resource_type_and_id() {
     let store = seeded(vec![
         light_json("shared", "device-1", "Desk", true, 42.5),
@@ -1299,9 +1156,9 @@ fn stale_actions_do_not_emit_effects() {
         key: resource_key("light", "light-1"),
         error: HueError::timeout("timeout"),
     });
-    apply(&store, StoreAction::SetApplied {
-        key: resource_key("light", "light-1"),
-        fields: fields(json!({"on": {"on": false}})),
+    apply(&store, StoreAction::ResourcesStored {
+        replace: false,
+        snapshots: Vec::new(),
     });
     assert_eq!(effects.calls(), vec!["seed:1"]);
 
@@ -1392,9 +1249,9 @@ fn state_log_records_one_ordered_jsonl_line_per_dispatch() {
         key: key.clone(),
         error: HueError::timeout("live timeout"),
     });
-    apply(&store, StoreAction::SetApplied {
-        key: resource_key("light", "light-404"),
-        fields: fields(json!({"on": {"on": false}})),
+    apply(&store, StoreAction::ResourcesStored {
+        replace: false,
+        snapshots: Vec::new(),
     });
     apply(&store, StoreAction::LiveFetchStarted { key: key.clone() });
     apply(&store, StoreAction::SeedFailed {
@@ -1427,7 +1284,7 @@ fn state_log_records_one_ordered_jsonl_line_per_dispatch() {
             "listener_connected",
             "listener_connected",
             "live_fetch_failed",
-            "set_applied",
+            "resources_stored",
             "live_fetch_started",
             "seed_failed",
             "event_received",
@@ -1496,8 +1353,8 @@ fn state_log_records_one_ordered_jsonl_line_per_dispatch() {
     );
     assert_eq!(records[3]["after"]["listener_status"], json!("connected"));
     assert_eq!(records[3]["before"]["listener_status"], json!("disconnected"));
-    assert_eq!(records[6]["action"]["key"], json!("light/light-404"));
-    assert_eq!(records[6]["action"]["fields"], json!({"on": {"on": false}}));
+    assert_eq!(records[6]["action"]["replace"], json!(false));
+    assert_eq!(records[6]["action"]["snapshots"], json!([]));
     assert_eq!(
         records[8]["action"]["error"],
         json!({"category": "protocol", "context": "seed rejected", "status_code": null})
@@ -1527,8 +1384,6 @@ fn state_log_records_one_ordered_jsonl_line_per_dispatch() {
 fn state_log_records_capture_seed_failure_and_state_transitions() {
     let logger = Arc::new(MemoryStateLogger::new());
     let store = Store::with_logger_and_clock(logger.clone(), fixed_clock(0));
-    let bridge_key = resource_key("bridge", "bridge-1");
-
     apply(&store, StoreAction::SeedStarted);
     apply(&store, StoreAction::SeedFailed {
         generation: 1,
@@ -1539,9 +1394,15 @@ fn state_log_records_capture_seed_failure_and_state_transitions() {
         generation: 2,
         resources: vec![snapshot(bridge_json())],
     });
-    apply(&store, StoreAction::SetApplied {
-        key: bridge_key.clone(),
-        fields: fields(json!({"metadata": {"name": "Renamed", "archetype": "bridge"}})),
+    apply(&store, StoreAction::EventReceived {
+        messages: vec![event_message(
+            "update",
+            vec![json!({
+                "id": "bridge-1",
+                "type": "bridge",
+                "metadata": {"name": "Renamed", "archetype": "bridge"}
+            })],
+        )],
     });
 
     let records = log_values(&logger);

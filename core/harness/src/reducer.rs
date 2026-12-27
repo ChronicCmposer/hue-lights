@@ -130,22 +130,6 @@ pub fn reduce(state: &StoreState, action: StoreAction) -> Transition {
                 effects: Vec::new(),
             }
         }
-        StoreAction::SetApplied { key, fields } => {
-            let merged = state
-                .resources
-                .get(&key)
-                .map(|existing| existing.merged(&fields));
-            let Some(merged) = merged else {
-                return unchanged(state);
-            };
-            let mut next = state.clone();
-            next.resources.insert(key.clone(), merged);
-            next.fetches.remove(&key);
-            Transition {
-                state: next,
-                effects: Vec::new(),
-            }
-        }
         StoreAction::ResourcesStored { replace, snapshots } => {
             let mut next = state.clone();
             if replace {

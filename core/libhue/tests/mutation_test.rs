@@ -595,6 +595,25 @@ fn bridge_errors_are_mapped_for_mutations() {
             ),
             (
                 "PUT",
+                "/clip/v2/resource/light/light-empty-body",
+                MockResponse::ok(""),
+            ),
+            (
+                "PUT",
+                "/clip/v2/resource/grouped_light/gl-advisory",
+                MockResponse::ok(
+                    r#"{"errors":[{"description":"group unreachable"}],"data":[]}"#,
+                ),
+            ),
+            (
+                "PUT",
+                "/clip/v2/resource/scene/scene-advisory",
+                MockResponse::ok(
+                    r#"{"errors":[{"description":"scene unreachable"}],"data":[]}"#,
+                ),
+            ),
+            (
+                "PUT",
                 "/clip/v2/resource/light/light-unconfirmed",
                 ok_command(vec![target_identifier("other-light", "light")]),
             ),
@@ -606,12 +625,12 @@ fn bridge_errors_are_mapped_for_mutations() {
             (
                 "PUT",
                 "/clip/v2/resource/grouped_light/gl-missing",
-                error_envelope(404, "missing group"),
+                MockResponse::status(404, error_body(404, "missing group")),
             ),
             (
                 "PUT",
                 "/clip/v2/resource/scene/scene-403",
-                error_envelope(403, "forbidden"),
+                MockResponse::status(403, error_body(403, "forbidden")),
             ),
             (
                 "PUT",
@@ -625,30 +644,32 @@ fn bridge_errors_are_mapped_for_mutations() {
         let group_state = GroupedLightState::new().with_on(true);
         let recall = SceneRecall::new(RecallAction::Active);
 
-        for id in ["light-http-404", "light-envelope-404"] {
-            let error = client
-                .set_light(&ResourceId::parse(id).expect("id"), &on_state)
-                .await
-                .expect_err("missing light");
-            assert_eq!(error.category(), ErrorCategory::NotFound, "id {id}");
-            assert!(error.context().contains("not found"));
-            assert!(!format!("{error} {error:?}").contains(APP_KEY));
-        }
         let error = client
             .set_light(
-                &ResourceId::parse("light-envelope-400").expect("id"),
+                &ResourceId::parse("light-http-404").expect("id"),
                 &on_state,
             )
             .await
-            .expect_err("bridge error");
-        assert_eq!(error.category(), ErrorCategory::Http);
-        assert_eq!(error.status_code(), Some(400));
-        assert!(
-            error
-                .context()
-                .contains("bridge reported error 400 for light light-envelope-400")
-        );
+            .expect_err("missing light");
+        assert_eq!(error.category(), ErrorCategory::NotFound);
+        assert!(error.context().contains("not found"));
         assert!(!format!("{error} {error:?}").contains(APP_KEY));
+
+        for id in ["light-envelope-404", "light-envelope-400"] {
+            let advisory = client
+                .set_light(&ResourceId::parse(id).expect("id"), &on_state)
+                .await
+                .expect("HTTP 2xx bridge error is advisory");
+            assert_eq!(
+                advisory.diagnostics(),
+                &[if id == "light-envelope-404" {
+                    "resource missing".to_owned()
+                } else {
+                    "invalid state".to_owned()
+                }]
+            );
+            assert!(!format!("{advisory:?}").contains(APP_KEY));
+        }
 
         let error = client
             .set_light(
@@ -682,19 +703,32 @@ fn bridge_errors_are_mapped_for_mutations() {
         );
         assert!(!format!("{error} {error:?}").contains(APP_KEY));
 
-        let error = client
+        let advisory = client
             .set_light(
                 &ResourceId::parse("light-description-error").expect("id"),
                 &on_state,
             )
             .await
-            .expect_err("description-only bridge error");
-        assert_eq!(error.category(), ErrorCategory::Http);
-        assert_eq!(error.status_code(), None);
-        assert!(error.context().contains(
-            "bridge reported an error for light light-description-error: device (light) is unreachable"
-        ));
-        assert!(!format!("{error} {error:?}").contains(APP_KEY));
+            .expect("description-only bridge error is advisory");
+        assert_eq!(
+            advisory.diagnostics(),
+            &["device (light) is unreachable".to_owned()]
+        );
+        assert!(!format!("{advisory:?}").contains(APP_KEY));
+
+        let error = client
+            .set_light(
+                &ResourceId::parse("light-empty-body").expect("id"),
+                &on_state,
+            )
+            .await
+            .expect_err("empty response body");
+        assert_eq!(error.category(), ErrorCategory::Protocol);
+        assert!(
+            error
+                .context()
+                .contains("failed to decode light light-empty-body response")
+        );
 
         for id in ["light-unconfirmed", "light-empty-confirmation"] {
             let error = client
@@ -717,17 +751,28 @@ fn bridge_errors_are_mapped_for_mutations() {
         assert!(error.context().contains("grouped light gl-missing"));
         assert!(!format!("{error} {error:?}").contains(APP_KEY));
 
+        let advisory = client
+            .set_group(&ResourceId::parse("gl-advisory").expect("id"), &group_state)
+            .await
+            .expect("advisory group error");
+        assert_eq!(advisory.diagnostics(), &["group unreachable".to_owned()]);
+
         let error = client
             .recall_scene(&ResourceId::parse("scene-403").expect("id"), &recall)
             .await
             .expect_err("forbidden scene");
         assert_eq!(error.category(), ErrorCategory::Http);
         assert_eq!(error.status_code(), Some(403));
-        assert!(
-            error
-                .context()
-                .contains("bridge reported error 403 for scene scene-403")
-        );
+        assert!(error.context().contains("returned HTTP 403"));
+
+        let advisory = client
+            .recall_scene(
+                &ResourceId::parse("scene-advisory").expect("id"),
+                &recall,
+            )
+            .await
+            .expect("advisory scene error");
+        assert_eq!(advisory.diagnostics(), &["scene unreachable".to_owned()]);
 
         let error = client
             .recall_scene(
@@ -810,18 +855,16 @@ fn mutation_errors_redact_application_key() {
         assert!(!rendered.contains(APP_KEY));
         assert!(error.context().contains("[REDACTED]"));
 
-        let error = client
+        let advisory = client
             .set_light(
                 &ResourceId::parse("light-desc").expect("id"),
                 &on_state,
             )
             .await
-            .expect_err("description-only secret error");
-        assert_eq!(error.category(), ErrorCategory::Http);
-        assert_eq!(error.status_code(), None);
-        let rendered = format!("{error} {error:?}");
+            .expect("description-only secret error is advisory");
+        let rendered = format!("{advisory:?}");
         assert!(!rendered.contains(APP_KEY));
-        assert!(error.context().contains("[REDACTED]"));
+        assert_eq!(advisory.diagnostics(), &["[REDACTED]".to_owned()]);
         server.stop().await;
     });
 }

@@ -121,7 +121,6 @@ Actions and reducer behavior:
 | `LiveFetchStarted` | Marks the resource key `loading` | `FetchResource { key }` |
 | `LiveFetchSucceeded` | Accepted only for a pending `loading` fetch; inserts the snapshot and clears its fetch status | none |
 | `LiveFetchFailed` | Accepted only for a pending `loading` fetch; records the failure | none |
-| `SetApplied` | Merges the applied fields into an existing snapshot and clears its fetch status; no-op if the resource is not cached | none |
 | `ResourcesStored` | Optionally replaces all resources and inserts the given snapshots | none |
 
 Stale seed results, duplicate seed results, and live-fetch results without a
@@ -173,8 +172,18 @@ single-threaded `HueService` that owns the async Hue client runtime.
 | `list_lights`, `list_groups`, `list_scenes` | Refreshes all resources when disconnected; then reads from the cache |
 | `get_light` | Uses the cache when connected and present; otherwise starts a live fetch and returns the fetched light or the fetch error |
 | `get_group` | Uses the cache when connected and present; otherwise refreshes all resources and reads the group |
-| `set_light`, `set_group` | Sends the Hue mutation, then dispatches `SetApplied` with the requested fields on success; failures leave the cache unchanged |
+| `set_light`, `set_group` | Sends the Hue mutation without an optimistic cache update, then waits for the cache to match the requested fields from a confirming event, cached no-op match, or disconnected-listener live GET; returns `verified`, `observed`, and advisory diagnostics |
 | `recall_scene` | Sends the Hue mutation and returns the result without changing the cache |
+
+The write-confirmation timeout defaults to 1 second and can be injected through
+`HarnessOptions::with_write_confirmation_timeout` for tests. A write whose
+requested fields are already present in the cache confirms immediately. If the
+listener is disconnected after the PUT, the backend performs one live GET and
+reports the fresh observed state. When the timeout expires without a match, the
+backend returns `verified: false` with the current cached observed state and any
+redacted advisory bridge diagnostics; the tools layer converts that result to
+an `unconfirmed` error envelope. HTTP 2xx mutation responses that carry an
+`errors` array remain advisory successes instead of hard failures.
 
 The listener reseeds the store after a reconnect so cache contents match the
 bridge again.
