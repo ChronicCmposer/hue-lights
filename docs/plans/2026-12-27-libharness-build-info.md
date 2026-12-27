@@ -1,0 +1,144 @@
+---
+status: in-progress
+phase: 1
+updated: 2026-12-27
+---
+
+# Implementation Plan — libharness build_info tool
+
+## Goal
+
+Move the `build_info` tool from `harness_cli` into the shared `libharness` framework so every harness host exposes the same built-in tool, with downstream-stamped provenance and flexible extra key-value fields.
+
+The finished work has these results:
+
+- `libharness_session_run` automatically registers a reserved `build_info` tool in every session. A downstream `tools_json` entry named `build_info` is a startup error.
+- `libharness_session_options` gains two optional fields appended at the end: `build_info_json` (JSON object; `version` and `commit` required non-empty strings when provided; `configPath` and `libharness` reserved; other keys emitted verbatim with any JSON value) and `config_path` (optional; emitted as `configPath` when non-empty). The agent API is unchanged.
+- Tool output is `{"version","commit","configPath"?,"libharness":{"version","commit"},...extras}`. The nested `libharness` object comes from libharness's own compile-time stamp. Description: `Return build and configuration information for this harness.` Empty object parameters, read-only (`parallel_safe = true`), non-object arguments return a tool error.
+- A new C function `libharness_config_resolve_path(app_dir, config_path, out_path, out_error_json)` reuses libharness's XDG/HOME resolution (no existence check, no canonicalization).
+- `harness_cli` drops its own `BuildInfoTool` and supplies its stamped `VERSION`/`COMMIT` and config path through the shared session request; its `build_info` output keeps the same JSON shape.
+- A new approved `libharness` release `v0.3.31` is published, and `hue-lights` pins it and wires `hue-harness` to pass `{"version": VERSION, "commit": COMMIT}` plus the resolved config path. No extra keys are added in hue-harness.
+- `hue-lights` cuts release `v0.1.2` (local publish archive to `~/Downloads`; GitHub upload remains separate).
+
+## Phase protocol
+
+Every phase completes in one context window, runs in sequence, and ends only after all four responsibilities are complete:
+
+1. **Implement** the phase tasks and focused tests.
+2. **Verify** using the phase's exact Bazel commands and any stated manual or query checks. Fix failures before proceeding, or record an environment-blocked result with evidence.
+3. **Review** the phase diff against the loaded philosophy skills and repository rules, including contract compatibility, error and secret handling, bounded waits and buffers, comment-free sources, ownership and modes (`999:992`, directories `0770`, files `0660`), and no host tools in Bazel actions.
+4. **Classify and log defects** in the phase's defect log. Use IDs `S<phase>-NN` for harness phases and `U<phase>-NN` for hue-lights phases. Record an entry for every defect and write `No defects found.` when none are found. Each entry states severity (`Critical`, `High`, `Medium`, `Low`, or `Info`), category, status (`open`, `fixed`, `deferred`, or `blocked`), evidence, description, and resolution or next step. Open `Critical` or `High` defects block the next phase. Fixed defects with testable behavior get a regression test.
+
+Defect logs, appended to and never rewritten:
+
+- Harness phases: `/root/dev/harness/docs/defects/2026-12-26-libharness.md`
+- Hue-lights phases: `/root/dev/hue-lights/docs/defects/2026-12-26-hue-lights.md`
+- Run-local mirror: `/root/dev/hue-lights/.ralph/20261227T193017Z-libharness-build-info/defects.md`
+
+Git and release rules:
+
+- Commit locally in each changed repository at the end of each phase after review and defect logging.
+- Only Phase S5 (`libharness` v0.3.31) and Phase U4 (hue-lights v0.1.2) may tag, push, or publish. The user explicitly approved both releases on 2026-12-27 as part of this plan. Uploading the libharness archive to GitHub is approved for Phase S5 only; uploading the hue-lights archive to GitHub remains a separate unapproved step.
+- Never force-push and never rewrite existing history. Never fake a tag or bypass release preflight.
+- Do not add a `WORKSPACE` file. Run no host `tar`, `unzip`, `patch`, `curl`, compiler, or package manager from Bazel actions.
+- Keep all Starlark, Rust, Go, C, and header source files comment-free.
+- Use `--jobs=1` for heavy Rust compilation or linking.
+- Keep the run-local and repository plan copies synchronized where this plan edits them.
+
+## Context and Decisions
+
+Settled by design grilling on 2026-12-27 (Q1–Q13), then confirmed by the user.
+
+| Decision | Rationale | Source |
+|----------|-----------|--------|
+| libharness auto-registers `build_info` in every session; downstream `tools_json` defining `build_info` is a startup error | Same tool in every harness; a reserved name prevents divergence | Design grilling Q1 |
+| Downstream data travels in one optional `build_info_json` string on `libharness_session_options` | One additive field, same pattern as `redaction_secrets_json` | Design grilling Q2 |
+| `version` and `commit` are required non-empty strings when `build_info_json` is provided; extras may be any JSON value; `configPath` and `libharness` are reserved keys | Stable mandatory core plus flexible extra pairs | Design grilling Q3, Q6 |
+| `build_info_json` is optional; without it the tool returns `libharness` only (plus `configPath` if given); invalid provided JSON fails session startup with INVALID_ARGUMENT | Keeps ABI compatible for embedders; validation is fail-closed when used | Design grilling Q9 |
+| `config_path` is a new optional session option; output emits `configPath` only; never config contents | Config holds `apiToken`; path identifies the file without leaking secrets | Design grilling Q4 |
+| New C helper `libharness_config_resolve_path` reuses XDG/HOME resolution without existence check or canonicalization | One resolution implementation; hue-harness can report the real default path | Design grilling Q5 |
+| Output includes nested `libharness: {version, commit}` from libharness's own build stamp | Shows framework provenance next to harness provenance | Design grilling Q6 |
+| Session runner only; agent API unchanged | All harness hosts use `libharness_session_run`; no current agent-API consumer | Design grilling Q7 |
+| `harness_cli` shares the tool with generic description; output JSON shape is the compatibility contract | Removes the duplicate host tool | Design grilling Q8 |
+| Tool description: `Return build and configuration information for this harness.`; read-only, empty object parameters, `parallel_safe = true` | Generic wording; tool has no side effects | Design grilling Q8 |
+| `hue-harness` passes only `{"version", "commit"}` plus resolved `config_path` now | No extra keys needed yet; mechanism remains available | Design grilling Q10 |
+| Release `libharness` `v0.3.31` (patch) and `hue-lights` `v0.1.2` | Additive ABI change in the v0.3.x line; downstream release after pin | Design grilling Q11, Q12 |
+| Struct layout change requires downstream rebuild against the new header | libharness is statically linked and pinned per release | Design grilling Q13 |
+
+## Harness phases
+
+### Phase S1: Framework `BuildInfoTool` and session build-info plumbing
+
+- [x] S1.1 Add a shared framework build-info module and `BuildInfoTool` implementing `Tool`: name `build_info`, description `Return build and configuration information for this harness.`, empty object parameters, `parallel_safe() = true`, non-object arguments return a tool error, and execute returns the output object keyed `version`, `commit`, optional `configPath`, nested `libharness: {version, commit}` from libharness's generated build constants, then extra pairs verbatim.
+- [x] S1.2 Add a validated build-info input type (version, commit, optional config path, extras map) parsed from JSON: when provided, require a JSON object with non-empty string `version` and `commit`, reject reserved keys `configPath`, `libharness`, `version`, `commit` in extras, and accept any JSON value for other keys. Errors are stable, non-secret, and do not echo rejected values.
+- [x] S1.3 Extend `SessionRequest` with an optional build-info value and a builder method; when set, session setup registers the built-in tool and fails cleanly if the request registry already has a tool named `build_info`. Keep existing `SessionRequest::new` callers compiling.
+- [x] S1.4 Add framework unit tests: tool name/description/parameters/parallel-safety; full output with config path and extras of several JSON types; output without config path; output with no build-info input (libharness only); invalid JSON, non-object JSON, missing/empty `version` or `commit`, reserved extra keys; duplicate `build_info` tool registration error; non-object arguments.
+- [x] S1.5 Document the shared tool and its inputs in `core/framework/README.md` (and `core/framework/libharness/README.md` where relevant).
+- [x] S1.6 Verify: `bazel build //core/framework:framework_core //core/framework:framework_session --jobs=1` and `bazel test //core/framework:<new build-info test target> //core/framework:session_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
+- [x] S1.7 Review and log defects: review validation and error messages, reserved-key handling, JSON value passthrough, secret handling (config path is not secret; no config contents), comment-free sources, ownership and modes; log `S1-NN`; commit locally.
+
+### Phase S2: C ABI session options, reserved tool registration, and config-path resolver
+
+- [ ] S2.1 Extend `core/framework/include/libharness.h`: append `const char *build_info_json;` and `const char *config_path;` to `libharness_session_options`; declare `libharness_status libharness_config_resolve_path(const char *app_dir, const char *config_path, char **out_path, char **out_error_json);` and document the optional fields, reserved keys, `configPath`-only rule, and resolver semantics (no existence check, no canonicalization). Keep the agent API declarations and struct unchanged.
+- [ ] S2.2 Implement the fields in `core/framework/src/c_api.rs`: map them from the C struct, parse and validate `build_info_json` (INVALID_ARGUMENT on invalid JSON, non-object, missing/empty `version`/`commit`, reserved keys; errors redacted), parse `config_path`, pass both to the session request, and return a CONFIG error when `tools_json` defines `build_info` (matching duplicate-tool-name behavior). Leave `libharness_agent_*` unchanged.
+- [ ] S2.3 Implement `libharness_config_resolve_path` with panic containment, structured error JSON, `out_path` owned by `libharness_string_free`, reusing `config_file::config_path_with_override` and the XDG/HOME rules.
+- [ ] S2.4 Add C ABI tests in `core/framework/tests/c_api_test.rs`: session without `build_info_json` returns nested `libharness` only; valid input returns `version`, `commit`, optional `configPath`, nested `libharness`, and extras with string/number/boolean/array/object values; invalid JSON, missing/empty version/commit, and reserved keys fail session startup; `tools_json` with `build_info` fails startup; `config_path` present/absent; resolver with an explicit override and with `XDG_CONFIG_HOME`/`HOME`; string ownership; existing tests still pass.
+- [ ] S2.5 Update `core/framework/README.md` and `core/framework/libharness/README.md` with the new options, tool contract, reserved name, and resolver declaration.
+- [ ] S2.6 Verify: `bazel build //core/framework:libharness --jobs=1`, `bazel test //core/framework:c_api_test //tools/libharness_archive:archive_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`, and inspect that the static archive exports `libharness_config_resolve_path` while remaining stripped.
+- [ ] S2.7 Review and log defects: review ABI layout/additive compatibility, null and error paths, string ownership, panic containment, redaction of errors, collision status, comment-free sources, ownership and modes; log `S2-NN`; commit locally.
+
+### Phase S3: `harness_cli` migration to the shared tool
+
+- [ ] S3.1 Remove the host-local `BuildInfoTool` from `core/harness_cli/src/host.rs`; build the session with the framework build-info input from `harness_cli_core::{VERSION, COMMIT}` and the resolved config path when available. Keep the `python_eval` registration, the `build_info` tool name, and the `{version, commit, configPath?}` output shape.
+- [ ] S3.2 Update `core/harness_cli` tests (`session_test.rs`, `e2e_test.rs`, `cli_test.rs` and any tool-list assertions) for the shared tool definition, the generic description, the added nested `libharness` object, and the with/without config-path cases; keep existing shutdown, stats, and tool-list behavior.
+- [ ] S3.3 Update `core/harness_cli/README.md` and any framework README references that describe the host-owned `build_info` tool.
+- [ ] S3.4 Verify: `bazel build //core/harness_cli:harness_cli_core --jobs=1`, the focused `core/harness_cli` tests feasible on this host, and the Starlark/C comment lints; record any environment-blocked libpython static-link result with evidence.
+- [ ] S3.5 Review and log defects: review parity of output, error paths, removed duplicates, docs accuracy, comment-free sources, ownership and modes; log `S3-NN`; commit locally.
+
+### Phase S4: Harness final verification and defect audit
+
+- [ ] S4.1 Run the harness verification set: `bazel build //... --jobs=1`, the focused framework/harness tests, and `bazel run //tools:verify`; record any environment-blocked result (known libpython static-link limits) with evidence rather than masking it.
+- [ ] S4.2 Audit the complete harness diff: comment-free sources, ownership/modes (`999:992`, directories `0770`, files `0660`), no unrelated edits, READMEs current, no open Critical or High defect.
+- [ ] S4.3 Update the phase status in the run-local `implementation-plan.md` and the synchronized `docs/plans/2026-12-27-libharness-build-info.md` copy.
+- [ ] S4.4 Review and log defects (`S4-NN`, or `No defects found.` with what was checked); commit locally.
+
+### Phase S5: libharness v0.3.31 release and provenance
+
+- [ ] S5.1 Confirm release preconditions: clean tree on `main`, remotes synced at HEAD, and the user's release approval recorded in this plan. If a precondition fails, stop with a blocked defect.
+- [ ] S5.2 Follow the `harness-release-workflow` skill: commit, `bazel run //:bump_version -- patch` (or the `harness_bump_patch` tool) to v0.3.31, `bazel build --config=release --jobs=1 //:libharness_linux_aarch64_musl` (and the full release build required by the workflow), and `bazel run --config=release --jobs=1 //:publish`. Do not bypass preflight.
+- [ ] S5.3 Upload `libharness-linux-aarch64-musl-v0.3.31.tar.gz` to the GitHub `v0.3.31` release (approved for this phase) and verify the uploaded asset matches the local archive; record archive SHA-256, `lib/libharness.a` SHA-256, `include/libharness.h` SHA-256, tag commit, asset URL, and publication time.
+- [ ] S5.4 Update harness provenance docs (`README.md`, `AGENTS.md`) from `v0.3.30` to `v0.3.31` and commit locally; record provenance for Phase U1 in the handoff.
+- [ ] S5.5 Review and log defects (`S5-NN`, or `No defects found.`); commit locally.
+
+## Hue-lights phases
+
+### Phase U1: Pin libharness v0.3.31 in hue-lights
+
+- [ ] U1.1 Update `third_party/libharness/pin.json` with version `0.3.31`, asset name/URL, archive SHA-256, binary SHA-256, and header SHA-256 from Phase S5. Update `third_party/README.md`, `AGENTS.md`, and `tools/smoke/libharness_smoke_test.rs` for the new pinned version, tag commit, and provenance; add a smoke link check for `libharness_config_resolve_path`.
+- [ ] U1.2 Verify: `bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test //tools/smoke:libharness_smoke_test --jobs=1 --nocache_test_results --test_output=errors`, `bazel build //core/harness:harness --jobs=1`, and lint tests; bootstrap workspace-status once before builds if needed.
+- [ ] U1.3 Review and log defects: review pin hashes against the published release, Bazel-native download rules, docs consistency, comment-free sources, ownership and modes; log `U1-NN`; commit locally.
+
+### Phase U2: hue-harness build_info wiring
+
+- [ ] U2.1 Extend `core/harness/src/host/ffi.rs` and `core/harness/src/host/mod.rs`: declare and call `libharness_config_resolve_path` for the `hue-lights` app dir with any `--config` override, pass the resolved path as `config_path`, and pass `build_info_json` `{"version": VERSION, "commit": COMMIT}` using the existing host build-info constants. Keep startup bootstrap and error ordering behavior; report resolve failures as non-secret startup errors.
+- [ ] U2.2 Add tests: session tool definitions include the `build_info` tool with the shared description and empty parameters; a tool-call round trip returns `version`, `commit`, `configPath`, and nested `libharness`; `configPath` matches an explicit `--config` override and a resolved default path using a temp `XDG_CONFIG_HOME`; no secret appears in tool definitions or results.
+- [ ] U2.3 Update `core/harness/README.md` to describe the harness-supplied build info and config path.
+- [ ] U2.4 Verify: `bazel build //core/harness/... --jobs=1` and `bazel test //core/harness:host_test //core/harness:host_binary_test //core/harness:e2e_test //core/harness:startup_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
+- [ ] U2.5 Review and log defects: review FFI struct layout matching the header, string lifetimes, config path resolution, tool output contract, secret handling, comment-free sources, ownership and modes; log `U2-NN`; commit locally.
+
+### Phase U3: Hue-lights final verification and defect audit
+
+- [ ] U3.1 Run the hue-lights gate: `bazel build //... --jobs=1`, `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors`, and `bazel run //tools:verify`; record any environment-blocked result with evidence.
+- [ ] U3.2 Audit the complete diff: comment-free sources, ownership/modes, no unrelated edits, docs and plan copies synchronized, no open Critical or High defect.
+- [ ] U3.3 Update plan status in the run-local `implementation-plan.md` and `docs/plans/2026-12-27-libharness-build-info.md`; log `U3-NN` (`No defects found.` if none); commit locally.
+
+### Phase U4: hue-lights v0.1.2 release
+
+- [ ] U4.1 Confirm release preconditions and the recorded user approval: clean tree, `main` at HEAD, and both remotes (`github`, `origin`) synced at HEAD before bumping.
+- [ ] U4.2 Run the hue-lights release workflow: `bazel run //:bump_version -- patch` to v0.1.2, `bazel build --config=release --jobs=1 //:hue_lights_linux_aarch64_musl`, and `bazel run --config=release --jobs=1 //:publish`. Do not upload the archive to GitHub (separate approval).
+- [ ] U4.3 Record the new tag, commit, archive path, and SHA-256 in `AGENTS.md`/README/docs and the defect log; commit any documentation changes locally.
+- [ ] U4.4 Review and log defects (`U4-NN`, or `No defects found.`); final report.
+
+## Notes
+
+- 2026-12-27: Phase S1 completed and passed its phase gate. Added `core/framework/src/build_info.rs` (`BuildInfo`, `BuildInfoTool`, libharness stamp), `SessionRequest::with_build_info` duplicate-safe registration, `//core/framework:build_info_test`, and framework README documentation. Verified `bazel build //core/framework:framework_core //core/framework:framework_session --jobs=1` and `bazel test //core/framework:build_info_test //core/framework:session_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` (4/4 pass). Review fixed `S1-01`; no open defects.
