@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::SystemTime;
 
 use crate::actions::StoreAction;
 use crate::effects::{Effect, StoreEffects};
@@ -164,8 +165,12 @@ impl Store {
         selector(&guard)
     }
 
+    pub(crate) fn now(&self) -> SystemTime {
+        self.inner.clock.now()
+    }
+
     pub(crate) fn now_timestamp(&self) -> String {
-        format_timestamp(self.inner.clock.now())
+        format_timestamp(self.now())
     }
 }
 

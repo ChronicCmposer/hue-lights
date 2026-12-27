@@ -1,8 +1,16 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const APP_DIR: &str = "hue-lights";
 pub const STATE_LOG_ENV: &str = "HUE_STATE_LOG";
 pub const STATE_LOG_FILE: &str = "state-updates.jsonl";
+pub const METRICS_LOG_FILE: &str = "tool-metrics.jsonl";
+
+pub fn resolve_metrics_log_path(state_log_path: &Path) -> PathBuf {
+    match state_log_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(METRICS_LOG_FILE),
+        _ => PathBuf::from(METRICS_LOG_FILE),
+    }
+}
 
 pub fn resolve_state_log_path<F>(env: &F) -> Result<PathBuf, String>
 where

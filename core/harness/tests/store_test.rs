@@ -5,9 +5,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hue_harness::{
-    Clock, Effect, FetchStatus, FileStateLogger, FixedClock, ListenerStatus, MAX_FETCH_STATES,
-    MemoryStateLogger, ResourceKey, ResourceSnapshot, SeedStatus, StateLogError, Store,
-    StoreAction, StoreEffects, StateUpdateLogger, StateUpdateRecord, StoreState, reduce,
+    Clock, Effect, FetchStatus, FileStateLogger, FileToolMetricsLogger, FixedClock, ListenerStatus,
+    MAX_FETCH_STATES, MemoryStateLogger, ResourceKey, ResourceSnapshot, SeedStatus,
+    StateLogError, Store, StoreAction, StoreEffects, StateUpdateLogger, StateUpdateRecord,
+    StoreState, ToolMetricsError, reduce,
 };
 use libhue::{ErrorCategory, EventMessage, HueError, ResourceId};
 use serde_json::{Value, json};
@@ -2008,4 +2009,31 @@ fn dispatch_surfaces_logger_write_failures_without_swallowing_them() {
         *logger.seen.lock().expect("seen lock"),
         vec![(1, true), (2, true)]
     );
+}
+
+#[test]
+fn file_tool_metrics_logger_open_failure_is_a_clear_error() {
+    let path = temp_log_path("metrics_open_failure");
+    let root = path.parent().expect("log parent").to_path_buf();
+    fs::create_dir_all(&root).expect("create root");
+    let blocker = root.join("blocker");
+    fs::write(&blocker, b"not a directory").expect("write blocker");
+    let blocked = blocker.join("tool-metrics.jsonl");
+
+    let error = match FileToolMetricsLogger::open(&blocked) {
+        Ok(_) => panic!("expected open failure"),
+        Err(error) => error,
+    };
+    match &error {
+        ToolMetricsError::Open { path, message } => {
+            assert_eq!(path, &blocked.display().to_string());
+            assert!(!message.is_empty());
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    let rendered = error.to_string();
+    assert!(rendered.contains("failed to open tool metrics log"));
+    assert!(rendered.contains(&blocked.display().to_string()));
+
+    fs::remove_dir_all(&root).expect("cleanup open failure");
 }

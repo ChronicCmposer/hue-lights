@@ -9,6 +9,7 @@ mod state;
 mod state_log;
 mod startup;
 mod store;
+mod tool_metrics;
 
 pub use actions::StoreAction;
 pub use effects::{Effect, StoreEffects};
@@ -27,3 +28,7 @@ pub use startup::{
     StartupResolution, resolve_startup, resolve_startup_with_discovery,
 };
 pub use store::Store;
+pub use tool_metrics::{
+    FileToolMetricsLogger, MemoryToolMetricsLogger, ToolExecutor, ToolMetricsError,
+    ToolMetricsLogger, ToolMetricsRecord, ToolMetricsWarning,
+};

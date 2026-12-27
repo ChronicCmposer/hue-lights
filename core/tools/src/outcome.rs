@@ -9,6 +9,7 @@ const INTERNAL_ENVELOPE: &str =
 pub struct ToolOutcome {
     content: String,
     is_error: bool,
+    error_category: Option<&'static str>,
 }
 
 impl ToolOutcome {
@@ -18,6 +19,10 @@ impl ToolOutcome {
 
     pub fn is_error(&self) -> bool {
         self.is_error
+    }
+
+    pub fn error_category(&self) -> Option<&'static str> {
+        self.error_category
     }
 }
 
@@ -90,19 +95,21 @@ pub(crate) fn success_outcome(result: Value) -> ToolOutcome {
     ToolOutcome {
         content: encode_envelope(&envelope),
         is_error: false,
+        error_category: None,
     }
 }
 
 pub(crate) fn failure_outcome(failure: ToolFailure) -> ToolOutcome {
+    let category = failure.category;
     let error = match (failure.results, failure.diagnostics) {
         (Some(results), Some(diagnostics)) => json!({
-            "category": failure.category,
+            "category": category,
             "message": failure.message,
             "results": results,
             "diagnostics": diagnostics,
         }),
         _ => json!({
-            "category": failure.category,
+            "category": category,
             "message": failure.message,
         }),
     };
@@ -113,6 +120,7 @@ pub(crate) fn failure_outcome(failure: ToolFailure) -> ToolOutcome {
     ToolOutcome {
         content: encode_envelope(&envelope),
         is_error: true,
+        error_category: Some(category),
     }
 }
 

@@ -58,7 +58,8 @@ The host runs startup in this order:
 3. Hue trust validation from `HUE_BRIDGE_CERT_SHA256` and
    `HUE_APPLICATION_KEY`.
 4. Bridge resolution: `--bridge`, then `HUE_BRIDGE_HOST`, then SSDP discovery.
-5. State-log path resolution and `FileStateLogger::open`.
+5. State-log path resolution and `FileStateLogger::open`, then metrics path
+   resolution beside the state log and best-effort `FileToolMetricsLogger::open`.
 6. Authenticated seed and background listener start (`Harness::start`).
 7. Startup snapshot build and handoff to the shared session runner with the
    snapshot as `initial_context`.
@@ -183,6 +184,40 @@ resource fields.
 `HueStoreBackend` returns a `config` `HueError` if a dispatch during a tool call
 fails to log. `MemoryStateLogger` is the deterministic test sink, `FixedClock`
 injects time, and `SystemClock` is the default.
+
+## Tool-call metrics JSONL
+
+The host resolves the metrics path with `resolve_metrics_log_path`: the file
+`tool-metrics.jsonl` in the same directory as the resolved state-update log. It
+opens the file in create-and-append mode after the state log opens. An open
+failure prints a redacted `hue-harness: tool metrics log unavailable: ...`
+warning to stderr and disables metrics without failing startup.
+
+`ToolExecutor` (used by the host tool callback and available through
+`Harness::tool_executor`) writes exactly one JSON object per tool call after the
+tool outcome is computed, in call order. Records are flushed, append-only, never
+reach the model, and contain no arguments, messages, configuration credentials,
+application keys, or certificate fingerprints. Unrecognized tool names are
+recorded as `unknown`. If a write fails, the executor prints a non-secret
+stderr warning and returns the unchanged tool outcome.
+
+Record fields:
+
+| Field | Meaning |
+| --- | --- |
+| `tool` | Known tool name, or `unknown` for an unrecognized name |
+| `target_count` | Resolved write targets in the call; `0` for reads and pre-backend validation failures |
+| `put_count` | PUT requests issued; skipped targets and reads count `0` |
+| `accept_ms` | Milliseconds from tool call start to the end of the PUT phase, from the injected `Clock`; `0` when no PUT was attempted |
+| `event_ms` | Milliseconds from the end of the PUT phase to confirmation completion; `0` when confirmation was not attempted |
+| `total_ms` | Milliseconds from tool call start to the tool outcome, including validation, live fetches, and confirmation |
+| `outcome` | `ok` for success, otherwise the stable tool error category |
+
+Timing fields use the harness `Clock` so tests with an injected clock are
+deterministic. `FileToolMetricsLogger` and `MemoryToolMetricsLogger` implement
+`ToolMetricsLogger`; tests pass a logger and warning sink through
+`HarnessOptions::with_tool_metrics(logger, warning)`. Reads that hit the cache
+still write one record with `put_count` and phase timings at `0`.
 
 ## Backend cache behavior
 
@@ -374,8 +409,9 @@ overflow therefore fails startup with exit code `1` before any model request.
 `//third_party/libharness:libharness` static archive and calls
 `libharness_config_load` and `libharness_session_run`. It passes config JSON,
 Hue tool definitions JSON from `hue_tools::tool_definitions()`, a redacting
-tool executor backed by `HueStoreBackend` and
-`hue_tools::execute_tool_json`, a null policy, a null observer tee, the startup
+tool executor backed by `HueStoreBackend` through the harness `ToolExecutor`
+(which calls `hue_tools::execute_tool_json` and appends one metrics record per
+call), a null policy, a null observer tee, the startup
 snapshot as `initial_context`, program label `hue-harness`, the optional
 one-shot prompt, and a redaction secret derived from the same injected
 credential lookup as `BridgeTrustConfig` through the redaction secret option.

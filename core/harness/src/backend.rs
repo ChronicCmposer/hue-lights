@@ -27,6 +27,7 @@ use crate::service::HueService;
 use crate::state::{FetchStatus, ListenerStatus, ResourceKey, ResourceSnapshot};
 use crate::state_log::StateLogError;
 use crate::store::Store;
+use crate::tool_metrics::CallMetricsState;
 
 pub(crate) fn map_state_log_error(error: StateLogError) -> HueError {
     HueError::config(format!("state update log failed: {error}"))
@@ -441,15 +442,30 @@ pub struct HueStoreBackend {
     store: Store,
     service: Arc<HueService>,
     confirmation_timeout: Duration,
+    call_metrics: Arc<CallMetricsState>,
 }
 
 impl HueStoreBackend {
-    pub fn new(store: Store, service: Arc<HueService>, confirmation_timeout: Duration) -> Self {
+    pub fn new(
+        store: Store,
+        service: Arc<HueService>,
+        confirmation_timeout: Duration,
+        call_metrics: Arc<CallMetricsState>,
+    ) -> Self {
         Self {
             store,
             service,
             confirmation_timeout,
+            call_metrics,
         }
+    }
+
+    fn mark_accept(&self) {
+        self.call_metrics.mark_accept(self.store.now());
+    }
+
+    fn mark_event(&self) {
+        self.call_metrics.mark_event(self.store.now());
     }
 
     fn connected(&self) -> bool {
@@ -851,6 +867,12 @@ impl HueStoreBackend {
     }
 
     fn execute_plans(&self, plans: Vec<WritePlan>) -> HueResult<Vec<TargetWriteResult>> {
+        let target_count = plans.len();
+        let put_count = plans
+            .iter()
+            .filter(|plan| !matches!(plan, WritePlan::Skipped { .. }))
+            .count();
+        self.call_metrics.set_counts(target_count, put_count);
         let mut results = Vec::with_capacity(plans.len());
         let mut pending = Vec::new();
         for plan in plans {
@@ -967,6 +989,9 @@ impl HueStoreBackend {
                 }
             }
         }
+        if put_count > 0 {
+            self.mark_accept();
+        }
         if !pending.is_empty() {
             let started = Instant::now();
             loop {
@@ -1013,6 +1038,7 @@ impl HueStoreBackend {
                 let remaining_time = self.confirmation_timeout.saturating_sub(elapsed);
                 thread::sleep(remaining_time.min(CONFIRMATION_POLL_INTERVAL));
             }
+            self.mark_event();
         }
         Ok(results
             .into_iter()
@@ -1144,9 +1170,14 @@ impl HueBackend for HueStoreBackend {
         state: &LightState,
     ) -> HueResult<HueWriteResult<LightState>> {
         let requested = state_fields(state)?;
-        let result = self.service.set_light(id.clone(), state.clone())?;
+        self.call_metrics.set_counts(1, 1);
+        let result = self.service.set_light(id.clone(), state.clone());
+        self.mark_accept();
+        let result = result?;
         let key = ResourceKey::new(ResourceType::Light.as_str(), id.clone());
-        let (verified, observed) = self.confirm_write(&key, &requested)?;
+        let confirmation = self.confirm_write(&key, &requested);
+        self.mark_event();
+        let (verified, observed) = confirmation?;
         let diagnostics = result.diagnostics().to_vec();
         let resource_id = result.resource_id().clone();
         let resource_type = result.resource_type();
@@ -1167,14 +1198,19 @@ impl HueBackend for HueStoreBackend {
         state: &GroupedLightState,
     ) -> HueResult<HueWriteResult<GroupedLightState>> {
         let requested = state_fields(state)?;
+        self.call_metrics.set_counts(1, 1);
         let result = self
             .service
-            .set_group(grouped_light_id.clone(), state.clone())?;
+            .set_group(grouped_light_id.clone(), state.clone());
+        self.mark_accept();
+        let result = result?;
         let key = ResourceKey::new(
             ResourceType::GroupedLight.as_str(),
             grouped_light_id.clone(),
         );
-        let (verified, observed) = self.confirm_write(&key, &requested)?;
+        let confirmation = self.confirm_write(&key, &requested);
+        self.mark_event();
+        let (verified, observed) = confirmation?;
         let diagnostics = result.diagnostics().to_vec();
         let resource_id = result.resource_id().clone();
         let resource_type = result.resource_type();
@@ -1221,11 +1257,15 @@ impl HueBackend for HueStoreBackend {
                 .ok_or_else(|| HueError::not_found(format!("scene {scene_id} was not found")))
         })?;
         let expected = expected_scene_lights(&scene, recall);
-        let result = self.service.recall_scene(scene_id.clone(), *recall)?;
+        self.call_metrics.set_counts(expected.len(), 1);
+        let result = self.service.recall_scene(scene_id.clone(), *recall);
+        self.mark_accept();
+        let result = result?;
         let diagnostics = result.diagnostics().to_vec();
         let resource_id = result.resource_id().clone();
         let resource_type = result.resource_type();
         let lights = self.confirm_scene_lights(expected);
+        self.mark_event();
         let verified = lights.iter().all(SceneLightResult::verified);
         Ok(SceneRecallResult::new(
             resource_id,

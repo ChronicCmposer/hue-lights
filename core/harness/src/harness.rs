@@ -13,6 +13,10 @@ use crate::service::HueService;
 use crate::state::SeedStatus;
 use crate::state_log::{Clock, StateUpdateLogger, SystemClock};
 use crate::store::Store;
+use crate::tool_metrics::{
+    CallMetricsState, ToolExecutor, ToolMetricsLogger, ToolMetricsWarning,
+    default_tool_metrics_warning,
+};
 
 pub struct HarnessOptions {
     endpoint: BridgeEndpoint,
@@ -22,6 +26,8 @@ pub struct HarnessOptions {
     logger: Option<Arc<dyn StateUpdateLogger>>,
     clock: Arc<dyn Clock>,
     write_confirmation_timeout: Duration,
+    metrics_logger: Option<Arc<dyn ToolMetricsLogger>>,
+    metrics_warning: ToolMetricsWarning,
 }
 
 impl HarnessOptions {
@@ -34,7 +40,19 @@ impl HarnessOptions {
             logger: None,
             clock: Arc::new(SystemClock),
             write_confirmation_timeout: DEFAULT_WRITE_CONFIRMATION_TIMEOUT,
+            metrics_logger: None,
+            metrics_warning: default_tool_metrics_warning(),
         }
+    }
+
+    pub fn with_tool_metrics(
+        mut self,
+        logger: Arc<dyn ToolMetricsLogger>,
+        warning: ToolMetricsWarning,
+    ) -> Self {
+        self.metrics_logger = Some(logger);
+        self.metrics_warning = warning;
+        self
     }
 
     pub fn with_client_options(mut self, client_options: HueClientOptions) -> Self {
@@ -68,6 +86,7 @@ pub struct Harness {
     service: Arc<HueService>,
     backend: Arc<HueStoreBackend>,
     listener: Option<SseListenerHandle>,
+    executor: ToolExecutor,
 }
 
 impl Harness {
@@ -78,10 +97,11 @@ impl Harness {
             options.client_options.clone(),
         )?);
         let effects = Arc::new(HueEffects::new(service.clone()));
+        let call_metrics = Arc::new(CallMetricsState::default());
         let store = Store::with_effects_and_optional_logger(
             effects,
             options.logger,
-            options.clock,
+            options.clock.clone(),
         );
         let seed_result = (|| -> Result<(), HueError> {
             store
@@ -123,12 +143,21 @@ impl Harness {
             store.clone(),
             service.clone(),
             options.write_confirmation_timeout,
+            call_metrics.clone(),
         ));
+        let executor = ToolExecutor::new(
+            backend.clone(),
+            call_metrics,
+            options.clock,
+            options.metrics_logger,
+            options.metrics_warning,
+        );
         Ok(Self {
             store,
             service,
             backend,
             listener: Some(listener),
+            executor,
         })
     }
 
@@ -138,6 +167,10 @@ impl Harness {
 
     pub fn backend(&self) -> Arc<dyn HueBackend> {
         self.backend.clone()
+    }
+
+    pub fn tool_executor(&self) -> ToolExecutor {
+        self.executor.clone()
     }
 
     pub fn shutdown(mut self) -> Result<(), HueError> {

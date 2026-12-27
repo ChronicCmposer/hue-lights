@@ -26,6 +26,7 @@ rust_library(
         "src/state_log.rs",
         "src/startup.rs",
         "src/store.rs",
+        "src/tool_metrics.rs",
     ],
     crate_name = "hue_harness",
     crate_root = "src/lib.rs",

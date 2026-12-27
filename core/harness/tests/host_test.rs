@@ -9,8 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use hue_host::{
-    Command, HostStreams, RunOptions, SharedWriter, STATE_LOG_ENV, build_snapshot, parse_args,
-    resolve_state_log_path, run_host,
+    Command, HostStreams, METRICS_LOG_FILE, RunOptions, SharedWriter, STATE_LOG_ENV,
+    build_snapshot, parse_args, resolve_metrics_log_path, resolve_state_log_path, run_host,
 };
 use libhue::{
     BridgeEndpoint, GroupedLightResource, HueError, LightResource, RoomResource, ZoneResource,
@@ -1080,6 +1080,26 @@ fn state_log_path_resolution_prefers_override_then_xdg_then_home() {
 }
 
 #[test]
+fn metrics_log_path_is_beside_resolved_state_log() {
+    assert_eq!(
+        resolve_metrics_log_path(Path::new("/var/log/custom.jsonl")),
+        PathBuf::from("/var/log/tool-metrics.jsonl")
+    );
+    assert_eq!(
+        resolve_metrics_log_path(Path::new("/xdg/state/hue-lights/state-updates.jsonl")),
+        PathBuf::from("/xdg/state/hue-lights/tool-metrics.jsonl")
+    );
+    assert_eq!(
+        resolve_metrics_log_path(Path::new("state.jsonl")),
+        PathBuf::from("tool-metrics.jsonl")
+    );
+    assert_eq!(
+        resolve_metrics_log_path(Path::new("/state.jsonl")),
+        PathBuf::from("/tool-metrics.jsonl")
+    );
+}
+
+#[test]
 fn args_parse_help_version_options_and_errors() {
     assert_eq!(
         parse_args(&[]).expect("empty"),
@@ -1533,6 +1553,20 @@ fn one_shot_tool_roundtrip_uses_real_hue_tools() {
     assert!(tool_content.contains("Zed Desk"));
     assert!(tool_content.contains("light-a"));
     assert_eq!(bridge.state.count_requests("GET", "/clip/v2/resource"), 1);
+    let metrics_path = temp.path().join(METRICS_LOG_FILE);
+    let metrics_contents = std::fs::read_to_string(&metrics_path).expect("tool metrics");
+    let metrics_lines: Vec<&str> = metrics_contents.lines().collect();
+    assert_eq!(metrics_lines.len(), 1);
+    let metric: Value = serde_json::from_str(metrics_lines[0]).expect("metrics record");
+    assert_eq!(metric["tool"], json!("hue_list_lights"));
+    assert_eq!(metric["target_count"], json!(0));
+    assert_eq!(metric["put_count"], json!(0));
+    assert_eq!(metric["accept_ms"], json!(0));
+    assert_eq!(metric["event_ms"], json!(0));
+    assert!(metric["total_ms"].as_u64().is_some());
+    assert_eq!(metric["outcome"], json!("ok"));
+    assert_no_secret("tool metrics", &metrics_contents, MODEL_TOKEN);
+    assert_no_secret("tool metrics", &metrics_contents, APP_KEY);
 }
 
 #[test]
@@ -1577,6 +1611,38 @@ fn tool_error_continues_turn_and_reports_final_text() {
     let tool_content = tool_message["content"].as_str().expect("tool content");
     assert!(tool_content.contains("\"ok\":false"));
     assert!(tool_content.contains("\"category\":\"validation\""));
+    let metrics_contents =
+        std::fs::read_to_string(temp.path().join(METRICS_LOG_FILE)).expect("tool metrics");
+    let metric: Value =
+        serde_json::from_str(metrics_contents.lines().next().expect("metrics line"))
+            .expect("metrics record");
+    assert_eq!(metric["tool"], json!("hue_get_light"));
+    assert_eq!(metric["outcome"], json!("validation"));
+}
+
+#[test]
+fn host_warns_and_continues_when_tool_metrics_log_cannot_open() {
+    let temp = TempDir::new("metrics-open");
+    let bridge = TestBridge::start(snapshot_resources());
+    let log_path = temp.path().join("logs").join("state.jsonl");
+    std::fs::create_dir_all(log_path.parent().expect("log parent")).expect("log dir");
+    let metrics_path = log_path.parent().expect("log parent").join(METRICS_LOG_FILE);
+    std::fs::create_dir_all(&metrics_path).expect("block metrics path with directory");
+    let model = MockOpenAi::start(|_, _| {
+        ResponseSpec::sse(text_events("Still works.", "stop"))
+    });
+    let config = write_config(&temp, "config.json", &default_spec(model.base_url()));
+    let env = host_env(&log_path);
+    let args = host_args(&config, &bridge, Some("hello"));
+    let (code, stdout, stderr) = run_capture(&args, "", &env, no_discovery);
+    assert_eq!(code, 0, "host failed: {stderr}");
+    assert_eq!(stdout, "Still works.\n");
+    assert!(stderr.contains("tool metrics log unavailable"));
+    assert_no_secret("stderr", &stderr, MODEL_TOKEN);
+    assert_no_secret("stderr", &stderr, APP_KEY);
+    assert_eq!(model.request_count(), 1);
+    let state_contents = std::fs::read_to_string(&log_path).expect("state log");
+    assert!(state_contents.contains("seed_started"));
 }
 
 #[test]

@@ -4,7 +4,7 @@ Format: `T<phase>-NN` entries for Hue tool API phases, with severity (`Critical`
 
 The implementing phase owns implementation verification, review, defect classification, and defect logging for its scope. Append entries; never rewrite historical entries. Mirror entries to `/root/dev/hue-lights-hue-tool-api/docs/defects/2026-12-26-hue-lights.md`. Write `No defects found.` plus what was checked when a phase finds none.
 
-Completed phases: T1, T2, T3, T4, T5.
+Completed phases: T1, T2, T3, T4, T5, T6, T7.
 
 ## Phase T1 — Event-confirmed light and group writes with advisory bridge errors — 2026-12-27
 
@@ -78,3 +78,7 @@ No defects found. Checked `factor` multiplication and signed `brightness_delta` 
 - Resolution or next step: Fixed during implementation in `core/harness/src/backend.rs` by explicitly constructing expected wire-state objects from scene action accessors and recall `dimming` brightness.
 
 No other defects found. Checked expected member-light state from scene `on`, `dimming`, `color_temperature`, and `color` actions plus recall `dimming` override, non-light action skipping, deterministic light ordering, member lookup, immediate confirmation of matching cached members, partial confirmation, shared confirmation deadline and overflow-safe remaining time, disconnected live-GET fallback with per-light errors, scene lookup and not-found behavior, `hue_recall_scene` argument compatibility, success and failure envelope shapes, advisory diagnostics and rejected-value absence, comment-free sources, ownership and modes (`999:992`, files `0660`), focused build, five-target test/lint run, affected read-tools test, and synchronized plan copies. No open Critical or High defect. Phase T6 gate: passed.
+
+## Phase T7 — Per-tool-call metrics JSONL — 2026-12-27
+
+No defects found. Checked append-only `tool-metrics.jsonl` resolution beside the state-update log and create-append-open behavior; one flushed record per tool call in call order with exact fields `tool`, `target_count`, `put_count`, `accept_ms`, `event_ms`, `total_ms`, and `outcome`; known-tool mapping and `unknown` for unrecognized names; injected-clock determinism for single writes, composite writes, skipped adjust targets, scene recalls, cache reads, and live-fetch reads; PUT and target counts, zero phases for reads and skipped targets, validation and unknown-tool outcomes, and bounded `u64` conversion; secret and rejected-value absence from records and warnings; open failure warning without startup failure, write failure warning without changing the tool result, and redacted host warnings; file append after existing content; comment-free sources; ownership and modes (`999:992`, files `0660`); focused build and six-target test/lint run (`6/6`); full `//tools:verify` run; and synchronized plan copies. No open Critical or High defect. Phase T7 gate: passed.

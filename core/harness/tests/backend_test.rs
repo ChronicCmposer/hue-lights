@@ -1,13 +1,19 @@
+use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use hue_harness::{Clock, FixedClock, Harness, HarnessOptions, ListenerStatus, SeedStatus};
+use hue_harness::{
+    Clock, FileToolMetricsLogger, FixedClock, Harness, HarnessOptions, ListenerStatus,
+    MemoryToolMetricsLogger, SeedStatus, ToolMetricsError, ToolMetricsLogger, ToolMetricsRecord,
+};
 use hue_tools::{
-    BrightnessAdjustment, HueReadSource, RECALL_SCENE_TOOL, SET_LIGHT_TOOL, TargetKind,
-    TargetSelector, TargetState, TargetWrite, WritePath, execute_tool,
+    BrightnessAdjustment, GET_LIGHT_TOOL, HUE_ADJUST_TOOL, HUE_SET_TOOL, HueReadSource,
+    LIST_LIGHTS_TOOL, RECALL_SCENE_TOOL, SET_LIGHT_TOOL, TargetKind, TargetSelector, TargetState,
+    TargetWrite, WritePath, execute_tool,
 };
 use libhue::state::{
     ColorState, DimmingState, DynamicsState, Effect, EffectsState, GradientPoint, GradientState,
@@ -280,6 +286,22 @@ impl TestBridge {
                 .with_client_options(client_options())
                 .with_reconnect(reconnect_policy())
                 .with_clock(clock),
+        )
+        .expect("harness start")
+    }
+
+    fn harness_with_metrics(
+        &self,
+        clock: Arc<dyn Clock>,
+        logger: Arc<dyn ToolMetricsLogger>,
+        warning: Arc<dyn Fn(&str) + Send + Sync>,
+    ) -> Harness {
+        Harness::start(
+            HarnessOptions::new(self.endpoint.clone(), trust_config())
+                .with_client_options(client_options())
+                .with_reconnect(reconnect_policy())
+                .with_clock(clock)
+                .with_tool_metrics(logger, warning),
         )
         .expect("harness start")
     }
@@ -2736,4 +2758,453 @@ fn adjust_brightness_rejects_missing_brightness_empty_group_and_duplicates() {
     );
     harness.shutdown().expect("shutdown");
     server.stop();
+}
+
+struct SequenceClock {
+    times: Mutex<VecDeque<SystemTime>>,
+}
+
+impl SequenceClock {
+    fn new() -> Self {
+        Self {
+            times: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn reset(&self, millis: &[u64]) {
+        let mut times = self.times.lock().expect("clock lock");
+        times.clear();
+        for value in millis {
+            times.push_back(UNIX_EPOCH + Duration::from_millis(*value));
+        }
+    }
+}
+
+impl Clock for SequenceClock {
+    fn now(&self) -> SystemTime {
+        self.times
+            .lock()
+            .expect("clock lock")
+            .pop_front()
+            .unwrap_or(UNIX_EPOCH)
+    }
+}
+
+struct WarningLog {
+    messages: Mutex<Vec<String>>,
+}
+
+impl WarningLog {
+    fn new() -> Self {
+        Self {
+            messages: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn sink(self: &Arc<Self>) -> Arc<dyn Fn(&str) + Send + Sync> {
+        let log = self.clone();
+        Arc::new(move |message: &str| {
+            log.messages
+                .lock()
+                .expect("warnings lock")
+                .push(message.to_owned());
+        })
+    }
+
+    fn messages(&self) -> Vec<String> {
+        self.messages.lock().expect("warnings lock").clone()
+    }
+}
+
+struct FailingMetricsLogger;
+
+impl ToolMetricsLogger for FailingMetricsLogger {
+    fn log(&self, _record: &ToolMetricsRecord) -> Result<(), ToolMetricsError> {
+        Err(ToolMetricsError::Write {
+            path: "test-metrics".to_owned(),
+            message: "disk full".to_owned(),
+        })
+    }
+}
+
+fn metric_values(logger: &MemoryToolMetricsLogger) -> Vec<Value> {
+    logger
+        .lines()
+        .into_iter()
+        .map(|line| serde_json::from_str(&line).expect("metrics json line"))
+        .collect()
+}
+
+fn assert_metric_shape(record: &Value) {
+    let object = record.as_object().expect("record object");
+    let mut keys: Vec<&String> = object.keys().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec![
+            "accept_ms",
+            "event_ms",
+            "outcome",
+            "put_count",
+            "target_count",
+            "tool",
+            "total_ms"
+        ]
+    );
+}
+
+#[test]
+fn tool_metrics_records_single_write_phases_from_injected_clock() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+    ]);
+    let clock = Arc::new(SequenceClock::new());
+    let logger = Arc::new(MemoryToolMetricsLogger::new());
+    let warnings = Arc::new(WarningLog::new());
+    let harness = server.harness_with_metrics(clock.clone(), logger.clone(), warnings.sink());
+    wait_connected(&harness);
+    let executor = harness.tool_executor();
+    clock.reset(&[1000, 1100, 1250, 1400]);
+    let outcome = executor.execute_json(
+        SET_LIGHT_TOOL,
+        &json!({"id": "light-1", "state": {"on": {"on": false}}}).to_string(),
+    );
+    assert!(
+        !outcome.is_error(),
+        "unexpected error outcome: {}",
+        outcome.content()
+    );
+    let records = metric_values(&logger);
+    assert_eq!(records.len(), 1);
+    assert_metric_shape(&records[0]);
+    assert_eq!(records[0]["tool"], json!("hue_set_light"));
+    assert_eq!(records[0]["target_count"], json!(1));
+    assert_eq!(records[0]["put_count"], json!(1));
+    assert_eq!(records[0]["accept_ms"], json!(100));
+    assert_eq!(records[0]["event_ms"], json!(150));
+    assert_eq!(records[0]["total_ms"], json!(400));
+    assert_eq!(records[0]["outcome"], json!("ok"));
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        1
+    );
+    assert!(warnings.messages().is_empty());
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn tool_metrics_records_composite_target_and_put_counts() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+        light_json("light-2", "Lamp", false, 20.0),
+    ]);
+    let clock = Arc::new(SequenceClock::new());
+    let logger = Arc::new(MemoryToolMetricsLogger::new());
+    let warnings = Arc::new(WarningLog::new());
+    let harness = server.harness_with_metrics(clock.clone(), logger.clone(), warnings.sink());
+    wait_connected(&harness);
+    let executor = harness.tool_executor();
+    clock.reset(&[1000, 1100, 1250, 1400]);
+    let outcome = executor.execute_json(
+        HUE_SET_TOOL,
+        &json!({
+            "targets": [
+                {"target": {"id": "light-1"}, "state": {"on": {"on": false}}},
+                {"target": {"id": "light-2"}, "state": {"on": {"on": false}}}
+            ]
+        })
+        .to_string(),
+    );
+    assert!(
+        !outcome.is_error(),
+        "unexpected error outcome: {}",
+        outcome.content()
+    );
+    let records = metric_values(&logger);
+    assert_eq!(records.len(), 1);
+    assert_metric_shape(&records[0]);
+    assert_eq!(records[0]["tool"], json!("hue_set"));
+    assert_eq!(records[0]["target_count"], json!(2));
+    assert_eq!(records[0]["put_count"], json!(2));
+    assert_eq!(records[0]["accept_ms"], json!(100));
+    assert_eq!(records[0]["event_ms"], json!(150));
+    assert_eq!(records[0]["total_ms"], json!(400));
+    assert_eq!(records[0]["outcome"], json!("ok"));
+    assert_eq!(server.state.count_requests("PUT", "/clip/v2/resource/light/light-1"), 1);
+    assert_eq!(server.state.count_requests("PUT", "/clip/v2/resource/light/light-2"), 1);
+    assert!(warnings.messages().is_empty());
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn tool_metrics_records_skipped_adjust_target_without_put() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+    ]);
+    let clock = Arc::new(SequenceClock::new());
+    let logger = Arc::new(MemoryToolMetricsLogger::new());
+    let warnings = Arc::new(WarningLog::new());
+    let harness = server.harness_with_metrics(clock.clone(), logger.clone(), warnings.sink());
+    wait_connected(&harness);
+    let executor = harness.tool_executor();
+    clock.reset(&[1000, 1300]);
+    let outcome = executor.execute_json(
+        HUE_ADJUST_TOOL,
+        &json!({
+            "targets": [{"id": "light-1"}],
+            "brightness_delta": 10
+        })
+        .to_string(),
+    );
+    assert!(
+        !outcome.is_error(),
+        "unexpected error outcome: {}",
+        outcome.content()
+    );
+    let records = metric_values(&logger);
+    assert_eq!(records.len(), 1);
+    assert_metric_shape(&records[0]);
+    assert_eq!(records[0]["tool"], json!("hue_adjust"));
+    assert_eq!(records[0]["target_count"], json!(1));
+    assert_eq!(records[0]["put_count"], json!(0));
+    assert_eq!(records[0]["accept_ms"], json!(0));
+    assert_eq!(records[0]["event_ms"], json!(0));
+    assert_eq!(records[0]["total_ms"], json!(300));
+    assert_eq!(records[0]["outcome"], json!("ok"));
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        0
+    );
+    assert!(warnings.messages().is_empty());
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn tool_metrics_records_recall_timings_and_target_count() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 42.0),
+        scene_with_actions_json(
+            "scene-1",
+            vec![scene_action_json(
+                "light-1",
+                json!({"on": {"on": true}, "dimming": {"brightness": 42.0}}),
+            )],
+        ),
+    ]);
+    let clock = Arc::new(SequenceClock::new());
+    let logger = Arc::new(MemoryToolMetricsLogger::new());
+    let warnings = Arc::new(WarningLog::new());
+    let harness = server.harness_with_metrics(clock.clone(), logger.clone(), warnings.sink());
+    wait_connected(&harness);
+    let executor = harness.tool_executor();
+    clock.reset(&[1000, 1100, 1250, 1400]);
+    let outcome = executor.execute_json(
+        RECALL_SCENE_TOOL,
+        &json!({"id": "scene-1", "recall": {"action": "active"}}).to_string(),
+    );
+    assert!(
+        !outcome.is_error(),
+        "unexpected error outcome: {}",
+        outcome.content()
+    );
+    let records = metric_values(&logger);
+    assert_eq!(records.len(), 1);
+    assert_metric_shape(&records[0]);
+    assert_eq!(records[0]["tool"], json!("hue_recall_scene"));
+    assert_eq!(records[0]["target_count"], json!(1));
+    assert_eq!(records[0]["put_count"], json!(1));
+    assert_eq!(records[0]["accept_ms"], json!(100));
+    assert_eq!(records[0]["event_ms"], json!(150));
+    assert_eq!(records[0]["total_ms"], json!(400));
+    assert_eq!(records[0]["outcome"], json!("ok"));
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/scene/scene-1"),
+        1
+    );
+    assert!(warnings.messages().is_empty());
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn tool_metrics_records_live_read_total_time_without_write_counts() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+    ]);
+    let clock = Arc::new(SequenceClock::new());
+    let logger = Arc::new(MemoryToolMetricsLogger::new());
+    let warnings = Arc::new(WarningLog::new());
+    let harness = server.harness_with_metrics(clock.clone(), logger.clone(), warnings.sink());
+    wait_connected(&harness);
+    server.state.add_resource(light_json("light-2", "New", true, 33.0));
+    let executor = harness.tool_executor();
+    clock.reset(&[1000, 1100, 1250, 1400]);
+    let outcome = executor.execute_json(GET_LIGHT_TOOL, &json!({"id": "light-2"}).to_string());
+    assert!(
+        !outcome.is_error(),
+        "unexpected error outcome: {}",
+        outcome.content()
+    );
+    let records = metric_values(&logger);
+    assert_eq!(records.len(), 1);
+    assert_metric_shape(&records[0]);
+    assert_eq!(records[0]["tool"], json!("hue_get_light"));
+    assert_eq!(records[0]["target_count"], json!(0));
+    assert_eq!(records[0]["put_count"], json!(0));
+    assert_eq!(records[0]["accept_ms"], json!(0));
+    assert_eq!(records[0]["event_ms"], json!(0));
+    assert_eq!(records[0]["total_ms"], json!(400));
+    assert_eq!(records[0]["outcome"], json!("ok"));
+    assert_eq!(
+        server
+            .state
+            .count_requests("GET", "/clip/v2/resource/light/light-2"),
+        1
+    );
+    assert!(warnings.messages().is_empty());
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn tool_metrics_records_are_ordered_and_free_of_secrets() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 50.0),
+    ]);
+    let clock = Arc::new(FixedClock::new(UNIX_EPOCH + Duration::from_millis(1000)));
+    let logger = Arc::new(MemoryToolMetricsLogger::new());
+    let warnings = Arc::new(WarningLog::new());
+    let harness = server.harness_with_metrics(clock, logger.clone(), warnings.sink());
+    wait_connected(&harness);
+    let executor = harness.tool_executor();
+    let first = executor.execute_json(LIST_LIGHTS_TOOL, "{}");
+    assert!(!first.is_error());
+    let secret = "cfg-secret-token-value";
+    let second = executor.execute_json(
+        SET_LIGHT_TOOL,
+        &json!({"id": "light-1", "state": {"apiToken": secret}}).to_string(),
+    );
+    assert!(second.is_error());
+    assert_eq!(second.error_category(), Some("validation"));
+    let third = executor.execute_json(secret, "{}");
+    assert!(third.is_error());
+    assert_eq!(third.error_category(), Some("unknown_tool"));
+    let records = metric_values(&logger);
+    assert_eq!(records.len(), 3);
+    for record in &records {
+        assert_metric_shape(record);
+    }
+    assert_eq!(records[0]["tool"], json!("hue_list_lights"));
+    assert_eq!(records[0]["outcome"], json!("ok"));
+    assert_eq!(records[0]["target_count"], json!(0));
+    assert_eq!(records[0]["put_count"], json!(0));
+    assert_eq!(records[1]["tool"], json!("hue_set_light"));
+    assert_eq!(records[1]["outcome"], json!("validation"));
+    assert_eq!(records[1]["target_count"], json!(0));
+    assert_eq!(records[1]["put_count"], json!(0));
+    assert_eq!(records[2]["tool"], json!("unknown"));
+    assert_eq!(records[2]["outcome"], json!("unknown_tool"));
+    let joined = logger.lines().join("\n");
+    for forbidden in [
+        secret,
+        APP_KEY,
+        "apiToken",
+        "application_key",
+        "HUE_APPLICATION_KEY",
+        "HUE_BRIDGE_CERT_SHA256",
+    ] {
+        assert!(
+            !joined.contains(forbidden),
+            "secret-like value {forbidden} in metrics records: {joined}"
+        );
+    }
+    assert!(warnings.messages().is_empty());
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn tool_metrics_logger_failure_warns_without_changing_tool_result() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 50.0),
+    ]);
+    let clock = Arc::new(FixedClock::new(UNIX_EPOCH + Duration::from_millis(1000)));
+    let warnings = Arc::new(WarningLog::new());
+    let harness = server.harness_with_metrics(clock, Arc::new(FailingMetricsLogger), warnings.sink());
+    wait_connected(&harness);
+    let executor = harness.tool_executor();
+    let outcome = executor.execute_json(LIST_LIGHTS_TOOL, "{}");
+    assert!(
+        !outcome.is_error(),
+        "unexpected error outcome: {}",
+        outcome.content()
+    );
+    let value: Value = serde_json::from_str(outcome.content()).expect("outcome json");
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["result"]["lights"][0]["name"], json!("Desk"));
+    let messages = warnings.messages();
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].contains("tool metrics log failed"));
+    assert!(messages[0].contains("failed to write tool metrics log test-metrics: disk full"));
+    assert!(!messages[0].contains(APP_KEY));
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn file_tool_metrics_logger_appends_records_after_existing_content() {
+    let base = std::env::var_os("TEST_TMPDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join(format!("hue_tool_metrics_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create metrics dir");
+    let path = dir.join("tool-metrics.jsonl");
+    std::fs::write(&path, "{\"existing\":true}\n").expect("existing metrics line");
+    let logger = Arc::new(FileToolMetricsLogger::open(&path).expect("open metrics log"));
+    assert_eq!(logger.path(), path.as_path());
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 50.0),
+    ]);
+    let clock = Arc::new(FixedClock::new(UNIX_EPOCH + Duration::from_millis(1000)));
+    let warnings = Arc::new(WarningLog::new());
+    let harness = server.harness_with_metrics(clock, logger.clone(), warnings.sink());
+    wait_connected(&harness);
+    let executor = harness.tool_executor();
+    let outcome = executor.execute_json(LIST_LIGHTS_TOOL, "{}");
+    assert!(
+        !outcome.is_error(),
+        "unexpected error outcome: {}",
+        outcome.content()
+    );
+    let contents = std::fs::read_to_string(&path).expect("metrics file");
+    let lines: Vec<&str> = contents.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0], "{\"existing\":true}");
+    let record: Value = serde_json::from_str(lines[1]).expect("metrics line");
+    assert_metric_shape(&record);
+    assert_eq!(record["tool"], json!("hue_list_lights"));
+    assert_eq!(record["outcome"], json!("ok"));
+    assert_eq!(record["total_ms"], json!(0));
+    assert!(warnings.messages().is_empty());
+    harness.shutdown().expect("shutdown");
+    server.stop();
+    std::fs::remove_dir_all(&dir).expect("cleanup metrics dir");
 }

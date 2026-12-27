@@ -12,9 +12,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 
 use hue_harness::{
-    FileStateLogger, Harness, HarnessOptions, StateUpdateLogger, resolve_startup_with_discovery,
+    FileStateLogger, FileToolMetricsLogger, Harness, HarnessOptions, StateUpdateLogger,
+    ToolExecutor, ToolMetricsLogger, ToolMetricsWarning, resolve_startup_with_discovery,
 };
-use hue_tools::HueBackend;
 use libhue::{
     APPLICATION_KEY_ENV, BridgeEndpoint, BridgeTrustConfig, HueError, discover_bridge,
 };
@@ -23,7 +23,8 @@ pub use args::{CliError, Command, RunOptions, USAGE, help_text, parse_args, vers
 pub use output::{HostStreams, SharedWriter};
 pub use snapshot::{build_snapshot, snapshot_from_state};
 pub use state_path::{
-    APP_DIR, STATE_LOG_ENV, STATE_LOG_FILE, resolve_state_log_path,
+    APP_DIR, METRICS_LOG_FILE, STATE_LOG_ENV, STATE_LOG_FILE, resolve_metrics_log_path,
+    resolve_state_log_path,
 };
 
 mod build_info {
@@ -55,7 +56,7 @@ impl SessionIoState {
 }
 
 struct CallbackContext {
-    backend: Arc<dyn HueBackend>,
+    executor: ToolExecutor,
     trust: BridgeTrustConfig,
     executor_output: Mutex<Option<CString>>,
     io: Option<SessionIoState>,
@@ -103,7 +104,7 @@ unsafe extern "C" fn tool_executor_callback(
             Ok(arguments) => arguments,
             Err(_) => return tool_error_pointer(),
         };
-        let tool_outcome = hue_tools::execute_tool_json(context.backend.as_ref(), name, arguments);
+        let tool_outcome = context.executor.execute_json(name, arguments);
         let content = context.trust.redact(tool_outcome.content());
         let is_error = tool_outcome.is_error();
         match context.store_output(&content) {
@@ -368,9 +369,31 @@ where
                 return 1;
             }
         };
-    let harness = match Harness::start(
-        HarnessOptions::new(endpoint, trust.clone()).with_logger(logger),
-    ) {
+    let metrics_path = resolve_metrics_log_path(&log_path);
+    let metrics_logger: Option<Arc<dyn ToolMetricsLogger>> =
+        match FileToolMetricsLogger::open(&metrics_path) {
+            Ok(logger) => Some(Arc::new(logger)),
+            Err(error) => {
+                write_error(
+                    &stderr,
+                    &secrets,
+                    &format!("tool metrics log unavailable: {error}"),
+                );
+                None
+            }
+        };
+    let mut harness_options =
+        HarnessOptions::new(endpoint, trust.clone()).with_logger(logger);
+    if let Some(metrics_logger) = metrics_logger {
+        let warning_stderr = stderr.clone();
+        let warning_secrets = [config.api_token.clone(), app_key.clone()];
+        let warning: ToolMetricsWarning = Arc::new(move |message: &str| {
+            let refs: Vec<&str> = warning_secrets.iter().map(String::as_str).collect();
+            write_error(&warning_stderr, &refs, message);
+        });
+        harness_options = harness_options.with_tool_metrics(metrics_logger, warning);
+    }
+    let harness = match Harness::start(harness_options) {
         Ok(harness) => harness,
         Err(error) => {
             write_error(
@@ -479,7 +502,7 @@ fn run_session(
         None
     };
     let context = Box::new(CallbackContext {
-        backend: harness.backend(),
+        executor: harness.tool_executor(),
         trust: trust.clone(),
         executor_output: Mutex::new(None),
         io: io_state,
