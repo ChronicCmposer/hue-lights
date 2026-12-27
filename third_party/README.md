@@ -70,23 +70,25 @@ No overlay or patch files are needed for these crates.
 `third_party/linters` pins the precompiled Starlark and C lint archives, and
 `third_party/workspace-tools` pins the build-provenance and publish binaries.
 `third_party/libharness` pins the stripped `libharness` `linux/aarch64` musl
-release archive `libharness-linux-aarch64-musl-v0.3.30.tar.gz`
-(`683982b12f002efb016a117f0108f2879b277f7b610ecdf3ade6a9a3e945756f`) from
-`ChronicCmposer/harness` release `v0.3.30`
-(`https://github.com/ChronicCmposer/harness/releases/tag/v0.3.30`, tag commit
-`785cd28656408f4ba590107bbc2d720e41c25641`, asset
-`https://github.com/ChronicCmposer/harness/releases/download/v0.3.30/libharness-linux-aarch64-musl-v0.3.30.tar.gz`),
+release archive `libharness-linux-aarch64-musl-v0.3.32.tar.gz`
+(`d3dbc5591e9072780050609079dc4d99a0863dd6fbf54819794a0a1e46432aaf`) from
+`ChronicCmposer/harness` release `v0.3.32`
+(`https://github.com/ChronicCmposer/harness/releases/tag/v0.3.32`, tag commit
+`406137bbe2a8944de47aa29e9aacb688d24f0a10`, asset
+`https://github.com/ChronicCmposer/harness/releases/download/v0.3.32/libharness-linux-aarch64-musl-v0.3.32.tar.gz`),
 verifies the extracted `lib/libharness.a`
-(`4bc4448a449b372d8da497ef4a3b3ba855aaaa4a96cb14abcee7a7832d8fdab0`) and
+(`3350c0bb640db45c9b4a06a6a57c811406715c9ed62775d2d1c8ab5188c8bbe3`) and
 `include/libharness.h`
-(`6d2687a914e9a648724635d204de9d2bd5458fff4fa311b5581cef15409ece82`), and
+(`c9a64ec829382fb8da9b2ac50a622fcd50876b1bb899ec27b7f0a18ff6b8de36`), and
 exposes a `cc_import`/`cc_library` `libharness` target. Its extension uses
 Bazel-native archive extraction and file-URL downloads only, so no host archive
 or hashing tool runs. The pinned archive is stripped (no `.debug_*` sections)
 and retains the linkable `libharness_*` symbols, including
-`libharness_session_run` from the shared-session C ABI.
+`libharness_session_run` from the shared-session C ABI and
+`libharness_config_resolve_path`.
 `//tools/smoke:libharness_smoke_test` links the archive, checks the pinned
-build version and commit, and verifies `libharness_session_run`.
+build version and commit, and verifies `libharness_session_run` and
+`libharness_config_resolve_path`.
 `third_party/bun` pins the Bun `1.4.4` `linux/aarch64` redistributable used
 to bundle the project-local OpenCode release plugin and run its TypeScript
 tests; it is a binary pin and registers the `//third_party/bun:bun_linux_aarch64`

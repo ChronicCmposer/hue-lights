@@ -8,6 +8,12 @@ unsafe extern "C" {
         out_exit_code: *mut c_int,
         out_error_json: *mut *mut c_char,
     ) -> c_int;
+    fn libharness_config_resolve_path(
+        app_dir: *const c_char,
+        config_path: *const c_char,
+        out_path: *mut *mut c_char,
+        out_error_json: *mut *mut c_char,
+    ) -> c_int;
     fn libharness_string_free(text: *mut c_char);
 }
 
@@ -22,11 +28,11 @@ fn build_info_returns_pinned_version_and_commit() {
             .to_owned();
         libharness_string_free(info);
         assert!(
-            text.contains("\"version\":\"0.3.30\""),
+            text.contains("\"version\":\"0.3.32\""),
             "build info missing pinned version: {text}"
         );
         assert!(
-            text.contains("\"commit\":\"785cd28656408f4ba590107bbc2d720e41c25641\""),
+            text.contains("\"commit\":\"406137bbe2a8944de47aa29e9aacb688d24f0a10\""),
             "build info missing pinned commit: {text}"
         );
     }
@@ -36,6 +42,17 @@ fn build_info_returns_pinned_version_and_commit() {
 fn session_run_symbol_is_linked() {
     let symbol: unsafe extern "C" fn(*const c_void, *mut c_int, *mut *mut c_char) -> c_int =
         libharness_session_run;
+    assert!(symbol as usize != 0);
+}
+
+#[test]
+fn config_resolve_path_symbol_is_linked() {
+    let symbol: unsafe extern "C" fn(
+        *const c_char,
+        *const c_char,
+        *mut *mut c_char,
+        *mut *mut c_char,
+    ) -> c_int = libharness_config_resolve_path;
     assert!(symbol as usize != 0);
 }
 
