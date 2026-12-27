@@ -6,13 +6,23 @@ package(default_visibility = ["//visibility:public"])
 rust_library(
     name = "libhue",
     srcs = [
+        "src/client.rs",
+        "src/endpoint.rs",
         "src/error.rs",
         "src/lib.rs",
+        "src/ssdp.rs",
+        "src/tls.rs",
         "src/trust.rs",
     ],
     crate_name = "libhue",
     crate_root = "src/lib.rs",
     edition = "2024",
+    deps = [
+        "//third_party/reqwest:reqwest",
+        "//third_party/ring:ring",
+        "//third_party/rustls:rustls",
+        "//third_party/tokio:tokio",
+    ],
 )
 
 rust_test(
@@ -22,4 +32,44 @@ rust_test(
     crate_root = "tests/trust_test.rs",
     edition = "2024",
     deps = [":libhue"],
+)
+
+rust_test(
+    name = "endpoint_test",
+    srcs = ["tests/endpoint_test.rs"],
+    crate_name = "endpoint_test",
+    crate_root = "tests/endpoint_test.rs",
+    edition = "2024",
+    deps = [":libhue"],
+)
+
+rust_test(
+    name = "ssdp_test",
+    srcs = ["tests/ssdp_test.rs"],
+    crate_name = "ssdp_test",
+    crate_root = "tests/ssdp_test.rs",
+    edition = "2024",
+    deps = [
+        ":libhue",
+        "//third_party/tokio:tokio",
+    ],
+)
+
+rust_test(
+    name = "client_test",
+    srcs = ["tests/client_test.rs"],
+    compile_data = glob(["tests/fixtures/tls/*"]),
+    crate_name = "client_test",
+    crate_root = "tests/client_test.rs",
+    edition = "2024",
+    deps = [
+        ":libhue",
+        "//third_party/bytes:bytes",
+        "//third_party/h2:h2",
+        "//third_party/http:http",
+        "//third_party/ring:ring",
+        "//third_party/rustls:rustls",
+        "//third_party/tokio:tokio",
+        "//third_party/tokio_rustls:tokio_rustls",
+    ],
 )

@@ -1,0 +1,443 @@
+use std::fmt;
+use std::time::Duration;
+
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use ring::rand::{SecureRandom, SystemRandom};
+
+use crate::endpoint::BridgeEndpoint;
+use crate::error::{ErrorCategory, HueError};
+use crate::tls::{FingerprintMismatch, bridge_tls_config};
+use crate::trust::BridgeTrustConfig;
+
+const APPLICATION_KEY_HEADER: &str = "hue-application-key";
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HttpTimeouts {
+    connect: Duration,
+    read: Duration,
+    total: Duration,
+}
+
+impl HttpTimeouts {
+    pub const DEFAULT_CONNECT: Duration = Duration::from_secs(5);
+    pub const DEFAULT_READ: Duration = Duration::from_secs(10);
+    pub const DEFAULT_TOTAL: Duration = Duration::from_secs(30);
+
+    pub fn new(connect: Duration, read: Duration, total: Duration) -> Result<Self, HueError> {
+        if connect.is_zero() || read.is_zero() || total.is_zero() {
+            return Err(HueError::config("HTTP timeouts must be greater than zero"));
+        }
+        if connect > total {
+            return Err(HueError::config(
+                "HTTP connect timeout must not exceed total timeout",
+            ));
+        }
+        if read > total {
+            return Err(HueError::config(
+                "HTTP read timeout must not exceed total timeout",
+            ));
+        }
+        Ok(Self {
+            connect,
+            read,
+            total,
+        })
+    }
+
+    pub fn connect(&self) -> Duration {
+        self.connect
+    }
+
+    pub fn read(&self) -> Duration {
+        self.read
+    }
+
+    pub fn total(&self) -> Duration {
+        self.total
+    }
+}
+
+impl Default for HttpTimeouts {
+    fn default() -> Self {
+        Self {
+            connect: Self::DEFAULT_CONNECT,
+            read: Self::DEFAULT_READ,
+            total: Self::DEFAULT_TOTAL,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    max_attempts: u32,
+    base_delay: Duration,
+    max_delay: Duration,
+}
+
+impl RetryPolicy {
+    pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+    pub const DEFAULT_BASE_DELAY: Duration = Duration::from_millis(200);
+    pub const DEFAULT_MAX_DELAY: Duration = Duration::from_secs(2);
+
+    pub fn new(
+        max_attempts: u32,
+        base_delay: Duration,
+        max_delay: Duration,
+    ) -> Result<Self, HueError> {
+        if max_attempts == 0 || max_attempts > 8 {
+            return Err(HueError::config(
+                "retry max_attempts must be between 1 and 8",
+            ));
+        }
+        if base_delay > max_delay {
+            return Err(HueError::config(
+                "retry base_delay must not exceed max_delay",
+            ));
+        }
+        if max_delay > Duration::from_secs(30) {
+            return Err(HueError::config(
+                "retry max_delay must be at most 30 seconds",
+            ));
+        }
+        Ok(Self {
+            max_attempts,
+            base_delay,
+            max_delay,
+        })
+    }
+
+    pub fn max_attempts(&self) -> u32 {
+        self.max_attempts
+    }
+
+    pub fn base_delay(&self) -> Duration {
+        self.base_delay
+    }
+
+    pub fn max_delay(&self) -> Duration {
+        self.max_delay
+    }
+
+    fn delay(&self, attempt: u32) -> Duration {
+        let multiplier = 1_u32
+            .checked_shl(attempt.saturating_sub(1))
+            .unwrap_or(u32::MAX);
+        let capped = self
+            .base_delay
+            .saturating_mul(multiplier)
+            .min(self.max_delay);
+        if capped.is_zero() {
+            return Duration::ZERO;
+        }
+        let mut bytes = [0u8; 8];
+        match SystemRandom::new().fill(&mut bytes) {
+            Ok(()) => {
+                let fraction = u128::from(u64::from_be_bytes(bytes));
+                let divisor = u128::from(u64::MAX) + 1;
+                let nanos = capped.as_nanos().saturating_mul(fraction) / divisor;
+                Duration::from_nanos(nanos.min(u128::from(u64::MAX)) as u64)
+            }
+            Err(_) => capped,
+        }
+    }
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: Self::DEFAULT_MAX_ATTEMPTS,
+            base_delay: Self::DEFAULT_BASE_DELAY,
+            max_delay: Self::DEFAULT_MAX_DELAY,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HueClientOptions {
+    timeouts: HttpTimeouts,
+    retry: RetryPolicy,
+}
+
+impl HueClientOptions {
+    pub fn new(timeouts: HttpTimeouts, retry: RetryPolicy) -> Self {
+        Self { timeouts, retry }
+    }
+
+    pub fn timeouts(&self) -> &HttpTimeouts {
+        &self.timeouts
+    }
+
+    pub fn retry(&self) -> &RetryPolicy {
+        &self.retry
+    }
+}
+
+impl Default for HueClientOptions {
+    fn default() -> Self {
+        Self {
+            timeouts: HttpTimeouts::default(),
+            retry: RetryPolicy::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HueResponse {
+    status: u16,
+    body: String,
+}
+
+impl HueResponse {
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+
+    pub fn into_body(self) -> String {
+        self.body
+    }
+}
+
+pub struct HueClient {
+    client: reqwest::Client,
+    endpoint: BridgeEndpoint,
+    application_key: String,
+    timeouts: HttpTimeouts,
+    retry: RetryPolicy,
+}
+
+impl fmt::Debug for HueClient {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HueClient")
+            .field("endpoint", &self.endpoint)
+            .field("timeouts", &self.timeouts)
+            .field("retry", &self.retry)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HueClient {
+    pub fn new(endpoint: BridgeEndpoint, trust: BridgeTrustConfig) -> Result<Self, HueError> {
+        Self::with_options(endpoint, trust, HueClientOptions::default())
+    }
+
+    pub fn with_options(
+        endpoint: BridgeEndpoint,
+        trust: BridgeTrustConfig,
+        options: HueClientOptions,
+    ) -> Result<Self, HueError> {
+        let tls_config = bridge_tls_config(trust.fingerprint())?;
+        let application_key = trust.application_key().secret().to_owned();
+        let header_value = HeaderValue::from_str(&application_key).map_err(|_| {
+            HueError::config("HUE_APPLICATION_KEY cannot be used as an HTTP header value")
+        })?;
+        let mut default_headers = HeaderMap::new();
+        default_headers.insert(HeaderName::from_static(APPLICATION_KEY_HEADER), header_value);
+        let client = reqwest::Client::builder()
+            .use_preconfigured_tls(tls_config)
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .connect_timeout(options.timeouts().connect())
+            .read_timeout(options.timeouts().read())
+            .timeout(options.timeouts().total())
+            .gzip(true)
+            .brotli(true)
+            .deflate(true)
+            .default_headers(default_headers)
+            .build()
+            .map_err(|error| {
+                HueError::config(redact_secret(
+                    &format!("failed to build HTTP client: {error}"),
+                    &application_key,
+                ))
+            })?;
+        Ok(Self {
+            client,
+            endpoint,
+            application_key,
+            timeouts: *options.timeouts(),
+            retry: *options.retry(),
+        })
+    }
+
+    pub fn endpoint(&self) -> &BridgeEndpoint {
+        &self.endpoint
+    }
+
+    pub fn timeouts(&self) -> &HttpTimeouts {
+        &self.timeouts
+    }
+
+    pub fn retry_policy(&self) -> &RetryPolicy {
+        &self.retry
+    }
+
+    pub async fn get(&self, path: &str) -> Result<HueResponse, HueError> {
+        let max_attempts = self.retry.max_attempts();
+        let mut attempt = 1_u32;
+        loop {
+            match self
+                .execute_once(reqwest::Method::GET, path, None)
+                .await
+            {
+                Ok(response) => return Ok(response),
+                Err(error) => {
+                    if attempt >= max_attempts || !is_retryable(&error) {
+                        return Err(error);
+                    }
+                    let delay = self.retry.delay(attempt);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
+    pub async fn put(&self, path: &str, body: &str) -> Result<HueResponse, HueError> {
+        self.execute_once(reqwest::Method::PUT, path, Some(body))
+            .await
+    }
+
+    fn request_url(&self, path: &str) -> String {
+        let trimmed = path.trim_start_matches('/');
+        if trimmed.is_empty() {
+            format!("{}/", self.endpoint.base_url())
+        } else {
+            format!("{}/{}", self.endpoint.base_url(), trimmed)
+        }
+    }
+
+    fn redact(&self, text: &str) -> String {
+        redact_secret(text, &self.application_key)
+    }
+
+    async fn execute_once(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&str>,
+    ) -> Result<HueResponse, HueError> {
+        let url = self.request_url(path);
+        let mut builder = self.client.request(method.clone(), &url);
+        if let Some(body) = body {
+            builder = builder
+                .header(CONTENT_TYPE, "application/json")
+                .body(body.to_owned());
+        }
+        let mut response = builder
+            .send()
+            .await
+            .map_err(|error| self.map_reqwest_error(&method, path, &error))?;
+        let status = response.status().as_u16();
+        if !(200..=299).contains(&status) {
+            let context = self.redact(&format!("{method} {path} returned HTTP {status}"));
+            return Err(HueError::http_status(status, context));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| self.map_reqwest_error(&method, path, &error))?
+        {
+            if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                return Err(HueError::protocol(self.redact(&format!(
+                    "{method} {path} response exceeds {MAX_RESPONSE_BYTES} bytes"
+                ))));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let body = String::from_utf8(bytes).map_err(|_| {
+            HueError::protocol(self.redact(&format!("{method} {path} response is not valid UTF-8")))
+        })?;
+        Ok(HueResponse { status, body })
+    }
+
+    fn map_reqwest_error(
+        &self,
+        method: &reqwest::Method,
+        path: &str,
+        error: &reqwest::Error,
+    ) -> HueError {
+        let redacted = self.redact(&format!("{method} {path}: {error}"));
+        if is_fingerprint_mismatch(error) {
+            return HueError::tls(self.redact(&format!(
+                "{method} {path}: bridge certificate fingerprint mismatch"
+            )));
+        }
+        if error.is_timeout() {
+            return HueError::timeout(redacted);
+        }
+        if error.is_builder() {
+            return HueError::config(redacted);
+        }
+        if is_tls_failure(error) {
+            return HueError::tls(redacted);
+        }
+        HueError::http(redacted)
+    }
+}
+
+fn is_retryable(error: &HueError) -> bool {
+    match error.category() {
+        ErrorCategory::Timeout => true,
+        ErrorCategory::Http => match error.status_code() {
+            Some(status) => matches!(status, 429 | 500 | 502 | 503 | 504),
+            None => true,
+        },
+        _ => false,
+    }
+}
+
+fn redact_secret(text: &str, secret: &str) -> String {
+    if secret.is_empty() {
+        return text.to_owned();
+    }
+    text.replace(secret, "[REDACTED]")
+}
+
+fn error_chain_has<T: std::error::Error + 'static>(
+    error: &(dyn std::error::Error + 'static),
+) -> bool {
+    if error.is::<T>() {
+        return true;
+    }
+    if let Some(io_error) = error.downcast_ref::<std::io::Error>() {
+        if let Some(inner) = io_error.get_ref() {
+            if error_chain_has::<T>(inner) {
+                return true;
+            }
+        }
+    }
+    error.source().map(error_chain_has::<T>).unwrap_or(false)
+}
+
+fn error_chain_text(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = String::new();
+    let mut current = Some(error);
+    while let Some(item) = current {
+        if !text.is_empty() {
+            text.push_str(": ");
+        }
+        text.push_str(&item.to_string());
+        current = item.source();
+    }
+    text
+}
+
+fn is_fingerprint_mismatch(error: &reqwest::Error) -> bool {
+    error_chain_has::<FingerprintMismatch>(error)
+        || error_chain_text(error).contains("bridge certificate fingerprint mismatch")
+}
+
+fn is_tls_failure(error: &reqwest::Error) -> bool {
+    error_chain_has::<rustls::Error>(error)
+        || error_chain_text(error).contains("invalid peer certificate")
+}

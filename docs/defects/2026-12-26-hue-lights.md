@@ -128,3 +128,21 @@ Mirror entries to `/root/dev/hue-lights/.ralph/20261226T235322Z-hue-lights/defec
 - Evidence: The first build of `//tools/smoke:libharness_smoke_test` failed with `error: extern blocks must be unsafe` at `tools/smoke/libharness_smoke_test.rs:4`; changing the declaration to `unsafe extern "C"` made the test compile and pass both checks against the pinned `libharness` archive.
 - Description: Rust 2024 edition requires `unsafe` on `extern` blocks, so the C ABI functions `libharness_build_info` and `libharness_string_free` must be declared in an `unsafe extern "C"` block.
 - Resolution or next step: Changed the smoke test declaration to `unsafe extern "C"`; `//tools/smoke:libharness_smoke_test` passes 2/2 and `bazel run //tools:verify` passes.
+
+## Phase L7 — libhue trust inputs, HTTP client, and SSDP discovery — 2026-12-27
+
+### L7-01
+- Severity: Low
+- Category: Error mapping / TLS verifier diagnostics
+- Status: fixed
+- Evidence: The first `client_rejects_certificate_with_other_fingerprint` run classified the error as TLS but its context lacked the specific "fingerprint mismatch" phrase because rustls renders `CertificateError::Other` through the inner error's `Debug` output. After replacing the derived `Debug` on `FingerprintMismatch` with the same explicit message as `Display`, the client error context contains "bridge certificate fingerprint mismatch" and `client_test` passes.
+- Description: The custom verifier's rejection message was only guaranteed through `Display`, but rustls formats `OtherError` in its certificate error text using `Debug`, so the client could not identify a fingerprint mismatch distinctly from other certificate failures.
+- Resolution or next step: Fixed in `core/libhue/src/tls.rs` with an explicit `Debug` implementation for `FingerprintMismatch`; `//core/libhue:client_test` asserts the mismatch context and the full `//core/libhue/...` suite plus `bazel run //tools:verify` pass.
+
+### L7-02
+- Severity: Info
+- Category: Scope / test layer interpretation
+- Status: fixed
+- Evidence: The L7.4 wording asks for "a C test assert that the client does not accept other certificates"; `libhue` exposes only Rust APIs in Phase L7 and the C ABI is scoped to `core/framework` in the harness phases. `core/libhue/tests/client_test.rs` asserts rejection of both the CA certificate fingerprint and an all-zero fingerprint against the loopback TLS mock, with no HTTP request recorded.
+- Description: The plan phrase "C test assert" was resolved at the client integration-test layer; adding a C ABI to `libhue` solely for this assertion would exceed the Phase L7 public surface.
+- Resolution or next step: Covered by `//core/libhue:client_test` (`client_rejects_certificate_with_other_fingerprint`) and documented in the Phase L7 plan evidence; no open Critical or High defect.

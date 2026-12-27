@@ -1,6 +1,10 @@
-use libhue::{BridgeFingerprint, FingerprintError};
+use libhue::{
+    APPLICATION_KEY_ENV, ApplicationKey, BRIDGE_CERT_SHA256_ENV, BridgeFingerprint,
+    BridgeTrustConfig, ErrorCategory, FingerprintError, HueError,
+};
 
 const SAMPLE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const APP_KEY: &str = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEF";
 
 #[test]
 fn parse_accepts_64_lowercase_hex_and_roundtrips() {
@@ -80,4 +84,88 @@ fn error_messages_state_the_rejection_reason() {
     }
     .to_string();
     assert!(message.contains("invalid character 'Z' at index 0"));
+}
+
+#[test]
+fn config_from_lookup_accepts_valid_trust_values() {
+    let config = BridgeTrustConfig::from_lookup(|name| match name {
+        BRIDGE_CERT_SHA256_ENV => Some(SAMPLE.to_owned()),
+        APPLICATION_KEY_ENV => Some(APP_KEY.to_owned()),
+        _ => None,
+    })
+    .expect("valid trust config");
+    assert_eq!(config.fingerprint().to_string(), SAMPLE);
+    assert!(!format!("{config:?}").contains(APP_KEY));
+}
+
+#[test]
+fn config_from_lookup_fails_closed_on_missing_values() {
+    let error = BridgeTrustConfig::from_lookup(|_| None).expect_err("missing fingerprint");
+    assert_eq!(error.category(), ErrorCategory::Config);
+    assert!(error.context().contains("HUE_BRIDGE_CERT_SHA256"));
+    let error = BridgeTrustConfig::from_lookup(|name| match name {
+        BRIDGE_CERT_SHA256_ENV => Some(SAMPLE.to_owned()),
+        _ => None,
+    })
+    .expect_err("missing application key");
+    assert_eq!(error.category(), ErrorCategory::Config);
+    assert!(error.context().contains("HUE_APPLICATION_KEY"));
+}
+
+#[test]
+fn config_from_lookup_rejects_invalid_fingerprint() {
+    let error = BridgeTrustConfig::from_lookup(|name| match name {
+        BRIDGE_CERT_SHA256_ENV => Some(SAMPLE.to_uppercase()),
+        APPLICATION_KEY_ENV => Some(APP_KEY.to_owned()),
+        _ => None,
+    })
+    .expect_err("uppercase fingerprint");
+    assert_eq!(error.category(), ErrorCategory::Config);
+    assert!(error.context().contains("HUE_BRIDGE_CERT_SHA256"));
+}
+
+#[test]
+fn application_key_rejects_empty_whitespace_control_and_oversized_values() {
+    for invalid in ["", "has space", "line\nbreak", "tab\tvalue", "non-ascii-é"] {
+        let error = ApplicationKey::parse(invalid).expect_err("invalid key");
+        assert_eq!(error.category(), ErrorCategory::Config);
+        if !invalid.is_empty() {
+            assert!(!error.context().contains(invalid));
+        }
+    }
+    let oversized = "a".repeat(257);
+    let error = ApplicationKey::parse(&oversized).expect_err("oversized key");
+    assert_eq!(error.category(), ErrorCategory::Config);
+    let maximum = "a".repeat(256);
+    ApplicationKey::parse(&maximum).expect("maximum length key");
+}
+
+#[test]
+fn application_key_and_config_debug_output_redacts_secret() {
+    let key = ApplicationKey::parse(APP_KEY).expect("valid key");
+    let debug = format!("{key:?}");
+    assert!(!debug.contains(APP_KEY));
+    assert!(debug.contains("REDACTED"));
+    assert!(!format!("{key}").contains(APP_KEY));
+    let config = BridgeTrustConfig::from_strings(SAMPLE, APP_KEY).expect("valid config");
+    let debug = format!("{config:?}");
+    assert!(!debug.contains(APP_KEY));
+    assert!(debug.contains(SAMPLE));
+    assert!(debug.contains("REDACTED"));
+}
+
+#[test]
+fn config_from_strings_validates_both_values() {
+    BridgeTrustConfig::from_strings(SAMPLE, APP_KEY).expect("valid values");
+    let error = BridgeTrustConfig::from_strings("bad", APP_KEY).expect_err("bad fingerprint");
+    assert_eq!(error.category(), ErrorCategory::Config);
+    let error = BridgeTrustConfig::from_strings(SAMPLE, "bad key").expect_err("bad key");
+    assert_eq!(error.category(), ErrorCategory::Config);
+}
+
+#[test]
+fn fingerprint_error_converts_to_config_error() {
+    let error: HueError = FingerprintError::WrongLength { found: 1 }.into();
+    assert_eq!(error.category(), ErrorCategory::Config);
+    assert!(error.to_string().contains("invalid bridge certificate fingerprint"));
 }

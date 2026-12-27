@@ -1,6 +1,11 @@
 use std::fmt;
 
-use crate::error::FingerprintError;
+use crate::error::{FingerprintError, HueError};
+
+pub const BRIDGE_CERT_SHA256_ENV: &str = "HUE_BRIDGE_CERT_SHA256";
+pub const APPLICATION_KEY_ENV: &str = "HUE_APPLICATION_KEY";
+
+pub const MAX_APPLICATION_KEY_LEN: usize = 256;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct BridgeFingerprint([u8; 32]);
@@ -51,5 +56,95 @@ impl fmt::Display for BridgeFingerprint {
 impl fmt::Debug for BridgeFingerprint {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "BridgeFingerprint({self})")
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ApplicationKey(String);
+
+impl ApplicationKey {
+    pub fn parse(value: &str) -> Result<Self, HueError> {
+        if value.is_empty()
+            || value.len() > MAX_APPLICATION_KEY_LEN
+            || !value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+        {
+            return Err(HueError::config(
+                "HUE_APPLICATION_KEY must be 1 to 256 visible ASCII characters",
+            ));
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    pub(crate) fn secret(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for ApplicationKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ApplicationKey([REDACTED])")
+    }
+}
+
+impl fmt::Display for ApplicationKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("[REDACTED]")
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct BridgeTrustConfig {
+    fingerprint: BridgeFingerprint,
+    application_key: ApplicationKey,
+}
+
+impl BridgeTrustConfig {
+    pub fn from_env() -> Result<Self, HueError> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    pub fn from_lookup<F>(lookup: F) -> Result<Self, HueError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let fingerprint_value = lookup(BRIDGE_CERT_SHA256_ENV)
+            .ok_or_else(|| HueError::config("missing HUE_BRIDGE_CERT_SHA256"))?;
+        let fingerprint = BridgeFingerprint::parse(&fingerprint_value).map_err(|error| {
+            HueError::config(format!("invalid HUE_BRIDGE_CERT_SHA256: {error}"))
+        })?;
+        let application_key_value = lookup(APPLICATION_KEY_ENV)
+            .ok_or_else(|| HueError::config("missing HUE_APPLICATION_KEY"))?;
+        let application_key = ApplicationKey::parse(&application_key_value)?;
+        Ok(Self {
+            fingerprint,
+            application_key,
+        })
+    }
+
+    pub fn from_strings(fingerprint: &str, application_key: &str) -> Result<Self, HueError> {
+        let fingerprint = BridgeFingerprint::parse(fingerprint)?;
+        let application_key = ApplicationKey::parse(application_key)?;
+        Ok(Self {
+            fingerprint,
+            application_key,
+        })
+    }
+
+    pub fn fingerprint(&self) -> &BridgeFingerprint {
+        &self.fingerprint
+    }
+
+    pub(crate) fn application_key(&self) -> &ApplicationKey {
+        &self.application_key
+    }
+}
+
+impl fmt::Debug for BridgeTrustConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BridgeTrustConfig")
+            .field("fingerprint", &self.fingerprint)
+            .field("application_key", &self.application_key)
+            .finish()
     }
 }
