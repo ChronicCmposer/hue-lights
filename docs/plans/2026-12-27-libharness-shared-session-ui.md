@@ -1,6 +1,6 @@
 ---
 status: planned
-phase: 2
+phase: 3
 updated: 2026-12-27
 ---
 
@@ -90,10 +90,10 @@ The previous Hue-lights plan is complete and pinned `libharness` `v0.3.27`. This
 
 ### Phase S3: Shared input and key decoding
 
-- [ ] S3.1 Move `input.rs` and `keys.rs` from `core/harness_cli/src` into `framework_session`, preserving public types, line decoding, TTY/secret reading, non-TTY polling, key decoding, timeouts, paste handling, and bounded limits.
-- [ ] S3.2 Update `core/harness_cli` editor and session imports, BUILD targets, and tests to use the framework modules. Move `input_test.rs` and any key-decoder-specific tests to framework test targets; keep editor/Vim tests in `harness_cli` temporarily until Phase S4.
-- [ ] S3.3 Verify: `bazel test //core/framework:input_test //core/framework:framework_session //core/framework:theme_test //core/harness_cli:editor_test //core/harness_cli:vim_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` and `bazel build //core/framework:framework_session --jobs=1`.
-- [ ] S3.4 Review and log defects: review input error handling, bounded buffers, timeout behavior, shared exports, comment-free sources, ownership and modes; log `S3-NN`; commit locally.
+- [x] S3.1 Move `input.rs` and `keys.rs` from `core/harness_cli/src` into `framework_session`, preserving public types, line decoding, TTY/secret reading, non-TTY polling, key decoding, timeouts, paste handling, and bounded limits.
+- [x] S3.2 Update `core/harness_cli` editor and session imports, BUILD targets, and tests to use the framework modules. Move `input_test.rs` and any key-decoder-specific tests to framework test targets; keep editor/Vim tests in `harness_cli` temporarily until Phase S4.
+- [x] S3.3 Verify: `bazel test //core/framework:input_test //core/framework:framework_session //core/framework:theme_test //core/harness_cli:editor_test //core/harness_cli:vim_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` and `bazel build //core/framework:framework_session --jobs=1`.
+- [x] S3.4 Review and log defects: review input error handling, bounded buffers, timeout behavior, shared exports, comment-free sources, ownership and modes; log `S3-NN`; commit locally.
 
 ### Phase S4: Shared raw-mode editor
 
@@ -196,3 +196,4 @@ The previous Hue-lights plan is complete and pinned `libharness` `v0.3.27`. This
 - 2026-12-27: The H2-04 MiniCPM nested tool-call parameter fix was published as `libharness` `v0.3.28` (commit `83e920457004fb8cab8c2e99d3c8cd8a69bd3dbd`) and pinned in Hue-lights; the shared-session release in Phase S9/U1 will therefore use the next patch after `v0.3.28` (`v0.3.29`).
 - 2026-12-27: Phase S1 completed and passed its phase gate (all S1 tasks verified, reviewed, and logged with no open defects).
 - 2026-12-27: Phase S2 completed and passed its phase gate (all S2 tasks verified, reviewed, and logged with no open defects).
+- 2026-12-27: Phase S3 completed and passed its phase gate (all S3 tasks verified, reviewed, and logged with no open defects).
