@@ -200,3 +200,14 @@ No defects found. Checked full L9 writable state surface parity for `hue_set_lig
 ### State-update logging follow-up (L13.3-L13.7) — 2026-12-27
 
 No new defects found. Checked injected append-only file state-update logging outside the pure reducer: one flushed JSONL record per `Store::dispatch` in order (including no-op, stale-generation, ignored-failure, and reentrant effect dispatches), monotonic sequence numbers and UTC timestamps from the injected clock, action/`changed`/effects/complete before-and-after `StoreState` serialization, secret-free records (no configuration credential fields), deterministic `MemoryStateLogger` sink, `FileStateLogger` create-parents + append + flush behavior, clear `StateLogError` open/write failures surfaced through `Store::dispatch`, state-lock release before logger I/O, comment-free sources, ownership/modes (`999:992`, dirs `0770`, files `0660`), focused `//core/harness/...` tests (38 pass), and `bazel run //tools:verify`. Host default log path (`HUE_STATE_LOG` otherwise `$XDG_STATE_HOME/hue-lights/state-updates.jsonl` fallback `~/.local/state/hue-lights/state-updates.jsonl`) remains for L15 wiring. No open Critical or High defect.
+
+
+## Phase L14 — `core/harness` backend, SSE effects, cache fallback, and startup seed — 2026-12-27
+
+### L14-01
+- Severity: Medium
+- Category: Concurrency / Tokio runtime context
+- Status: fixed
+- Evidence: The first `bazel test //core/harness/... --test_output=errors --jobs=1` run failed `disconnect_uses_live_fallback_and_reconnect_reseeds_store` with `thread 'hue-sse-listener' panicked at listener.rs: there is no reactor running, must be called from the context of a Tokio 1.x runtime` during reconnect backoff; after wrapping the sleep in an async block inside `runtime.block_on(cancel_or(...))`, `//core/harness:backend_test` passes 5/5 including reconnect reseed, and the fresh harness gate passes 4/4 targets.
+- Description: `sleep_backoff` constructed `tokio::time::sleep(delay)` before entering `Runtime::block_on`, so when the listener needed to reconnect or retry the panic aborted the background thread and prevented live recovery/reseed.
+- Resolution or next step: Fixed in `core/harness/src/listener.rs` by creating the sleep future inside an `async` block passed to `cancel_or`; reconnect/reseed and shutdown tests in `core/harness/tests/backend_test.rs` cover the path. No other defects found on review of task ownership/joins, bounded queues and retry delays, cache coherence, lock scope, fail-fast startup, and secret redaction; no open Critical or High defect. Phase L14 gate: passed.
