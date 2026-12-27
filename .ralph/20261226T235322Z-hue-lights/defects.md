@@ -47,3 +47,13 @@ No defects found. Checked archive exact layout/required files/content/modes and 
 - Evidence: `bazel build //...` and `bazel build //... --jobs=1` failed only on libpython-linked static links with `clang++: error: unable to execute command: Killed` (`//core/harness_cli:harness_cli`, `//core/harness_cli:session_test`; about 5.0 GiB available memory, no swap). `bazel test //third_party/... //core/... //tools/... --nocache_test_results --test_output=errors` aborted on the same link kill for `//core/tools/python_eval:python_eval_suite_test`; with `--keep_going`, 116 of 118 tests passed and only `//core/harness_cli:e2e_test` and `//core/harness_cli:session_test` failed to build. `bazel run //tools:verify` passed the libpython link guard (`5 allowed target(s)`) and failed in `bazel build //...` on `//core/harness_cli:harness_cli` with the same OOM kill. Focused framework/archive/release-plugin tests passed 20/20; comment lints passed 2/2. No explicit user approval for release actions was available.
 - Description: Phase H5 release actions (commit of release changes, annotated patch version bump, `--config=release` build, tag, push, canonical `//:publish`, and GitHub release upload) require explicit user approval and could not run; therefore no `libharness-linux-aarch64-musl-vX.Y.Z.tar.gz` URL or SHA-256 exists. The libpython link kills match the known host memory limit recorded in Phase H1 and are not a code defect.
 - Resolution or next step: Obtain explicit user approval, then run the harness release workflow and upload the libharness archive to the matching GitHub release; record its version, URL, and SHA-256 in the plan and hue-lights status. Later phases remain blocked until then.
+
+## Phase L1 — Hue-lights Bazel workspace scaffold and Rust smoke target — 2026-12-27
+
+### L1-01
+- Severity: Low
+- Category: Error diagnostics / trust input validation
+- Status: fixed
+- Evidence: `BridgeFingerprint::parse` originally mapped invalid bytes with `byte as char`, so a non-ASCII fingerprint character was reported as its Latin-1 byte value (for example `'Ã'` instead of `'é'`). Added `parse_reports_non_ascii_characters_at_their_character_index` in `core/libhue/tests/trust_test.rs`; `//core/libhue:trust_test` passes with character-indexed reporting (`InvalidCharacter { index: 1, found: 'é' }`).
+- Description: The fingerprint parse error is part of the fail-closed trust boundary introduced in Phase L1; misleading characters reduce the clarity of configuration errors even though rejection itself was correct.
+- Resolution or next step: Fixed in `core/libhue/src/trust.rs` by iterating `chars()` for both length and validation; regression coverage added in `core/libhue/tests/trust_test.rs`.

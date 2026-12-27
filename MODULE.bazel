@@ -1,0 +1,64 @@
+module(
+    name = "hue-lights",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rules_cc", version = "0.2.29")
+bazel_dep(name = "rules_go", version = "0.65.0")
+bazel_dep(name = "bazel_skylib", version = "1.9.2")
+bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "rules_pkg", version = "1.3.0")
+
+bazel_dep(name = "llvm", version = "0.8.27")
+bazel_dep(name = "rules_rs", version = "0.2.5")
+
+rust_toolchains = use_extension("@rules_rs//rs/toolchains:module_extension.bzl", "toolchains")
+rust_toolchains.toolchain(
+    edition = "2024",
+    version = "1.92.0",
+)
+use_repo(rust_toolchains, "default_rust_toolchains")
+
+rules_rust = use_extension("@rules_rs//rs:rules_rust.bzl", "rules_rust")
+use_repo(rules_rust, "rules_rust")
+
+itoa = use_extension("//third_party/itoa:itoa-module-extension.bzl", "itoa")
+itoa.archive(name = "itoa")
+use_repo(itoa, "itoa")
+
+memchr = use_extension("//third_party/memchr:memchr-module-extension.bzl", "memchr")
+memchr.archive(name = "memchr")
+use_repo(memchr, "memchr")
+
+serde = use_extension("//third_party/serde:serde-module-extension.bzl", "serde")
+serde.archive(name = "serde")
+use_repo(serde, "serde")
+
+serde_core = use_extension("//third_party/serde_core:serde_core-module-extension.bzl", "serde_core")
+serde_core.archive(name = "serde_core")
+use_repo(serde_core, "serde_core")
+
+serde_json = use_extension("//third_party/serde_json:serde_json-module-extension.bzl", "serde_json")
+serde_json.archive(name = "serde_json")
+use_repo(serde_json, "serde_json")
+
+zmij = use_extension("//third_party/zmij:zmij-module-extension.bzl", "zmij")
+zmij.archive(name = "zmij")
+use_repo(zmij, "zmij")
+
+go_sdk = use_extension("@rules_go//go:extensions.bzl", "go_sdk")
+go_sdk.download(version = "1.27.4")
+
+toolchain = use_extension("@llvm//extensions:toolchain.bzl", "toolchain")
+use_repo(toolchain, "llvm_toolchains")
+llvm_toolchain_minimal = use_extension(
+    "@llvm//extensions:llvm_toolchain_minimal.bzl",
+    "llvm_toolchain_minimal",
+)
+use_repo(
+    llvm_toolchain_minimal,
+    "llvm-toolchain-minimal-linux-arm64",
+)
+
+register_toolchains("@llvm_toolchains//:linux_aarch64_to_linux_aarch64")
+register_toolchains("@default_rust_toolchains//rustc:default_linux_aarch64_to_non_bpf_targets_1_92_0")

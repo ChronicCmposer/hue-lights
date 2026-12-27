@@ -1,0 +1,6 @@
+package(default_visibility = ["//:__pkg__"])
+
+exports_files([
+    "build_info.bzl",
+    "publish.bzl",
+])

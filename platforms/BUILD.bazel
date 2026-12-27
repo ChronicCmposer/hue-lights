@@ -1,0 +1,24 @@
+platform(
+    name = "linux_aarch64_musl",
+    parents = ["@llvm//platforms:linux_aarch64_musl"],
+    constraint_values = ["@rules_rs//rs/platforms/constraints:musl"],
+    visibility = ["//visibility:public"],
+)
+
+platform(
+    name = "linux_aarch64_gnu_2_36",
+    parents = ["@llvm//platforms:linux_aarch64_gnu.2.36"],
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "linux_aarch64_gnu",
+    actual = "@llvm//platforms:linux_aarch64",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "musl_libc",
+    actual = "@llvm//constraints/libc:musl",
+    visibility = ["//visibility:public"],
+)

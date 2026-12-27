@@ -1,0 +1,26 @@
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+load("//rules:build_info.bzl", "build_info")
+
+package(default_visibility = ["//visibility:public"])
+
+build_info(
+    name = "smoke_build_info_rs",
+    out = "smoke_build_info.rs",
+    mode = "rust",
+)
+
+rust_test(
+    name = "smoke_test",
+    srcs = ["smoke_test.rs"],
+    compile_data = [":smoke_build_info_rs"],
+    crate_name = "smoke_test",
+    crate_root = "smoke_test.rs",
+    edition = "2024",
+    rustc_env = {
+        "SMOKE_BUILD_INFO_RS": "$(execpath :smoke_build_info_rs)",
+    },
+    deps = [
+        "//third_party/serde:serde",
+        "//third_party/serde_json:serde_json",
+    ],
+)

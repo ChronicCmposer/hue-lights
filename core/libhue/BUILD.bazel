@@ -1,0 +1,25 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+rust_library(
+    name = "libhue",
+    srcs = [
+        "src/error.rs",
+        "src/lib.rs",
+        "src/trust.rs",
+    ],
+    crate_name = "libhue",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+)
+
+rust_test(
+    name = "trust_test",
+    srcs = ["tests/trust_test.rs"],
+    crate_name = "trust_test",
+    crate_root = "tests/trust_test.rs",
+    edition = "2024",
+    deps = [":libhue"],
+)

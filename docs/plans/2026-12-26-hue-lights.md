@@ -169,14 +169,26 @@ Git and release rules:
 
 ## Hue-lights phases
 
-### Phase L1: Hue-lights Bazel workspace scaffold and Rust smoke target [PENDING]
+### Phase L1: Hue-lights Bazel workspace scaffold and Rust smoke target [DONE]
 
-- [ ] L1.1 Create `docs/defects/2026-12-26-hue-lights.md` with the phase defect header, and set the hue-lights repository policy in `AGENTS.md` for the canonical verify commands.
-- [ ] L1.2 Copy and adapt the minimal harness Bazel scaffold: `.bazelrc`, `.bazelversion`, `.bazelignore`, `.gitignore`, `platforms/BUILD.bazel`, `MODULE.bazel` module `hue-lights` with `rules_cc`, `rules_go`, `bazel_skylib`, `platforms`, `rules_pkg`, `llvm`, `rules_rs` and rust 1.92.0 edition 2024 toolchains, Go SDK pin, and the toolchain/platform registrations required for hermetic linux/aarch64 musl Rust and Go builds.
-- [ ] L1.3 Copy the shared build-info/publish rule support needed later, with `tools/build_info` and `rules/build_info.bzl` compatible with `rust` build info. Add a small Rust smoke target under `tools/` that compiles and runs under `rules_rs` with a pinned serde/serde_json dependency, proving the toolchain and pin path.
-- [ ] L1.4 Create the initial `core/libhue` package only with the minimal crate boundary needed to validate workspace paths; keep it free of placeholder logic by adding the first real error/trust value types if needed. Keep all sources comment-free.
-- [ ] L1.5 Verify: `bazel build //...`, focused smoke tests, and check that no `WORKSPACE` or host-tool path was introduced.
-- [ ] L1.6 Review and log defects: review module/toolchain compatibility, hermeticity, ownership/modes (`999:992`, `0770`/`0660`), no comments; log `L1-NN` or `No defects found.`; commit locally.
+- [x] L1.1 Create `docs/defects/2026-12-26-hue-lights.md` with the phase defect header, and set the hue-lights repository policy in `AGENTS.md` for the canonical verify commands.
+- [x] L1.2 Copy and adapt the minimal harness Bazel scaffold: `.bazelrc`, `.bazelversion`, `.bazelignore`, `.gitignore`, `platforms/BUILD.bazel`, `MODULE.bazel` module `hue-lights` with `rules_cc`, `rules_go`, `bazel_skylib`, `platforms`, `rules_pkg`, `llvm`, `rules_rs` and rust 1.92.0 edition 2024 toolchains, Go SDK pin, and the toolchain/platform registrations required for hermetic linux/aarch64 musl Rust and Go builds.
+- [x] L1.3 Copy the shared build-info/publish rule support needed later, with `tools/build_info` and `rules/build_info.bzl` compatible with `rust` build info. Add a small Rust smoke target under `tools/` that compiles and runs under `rules_rs` with a pinned serde/serde_json dependency, proving the toolchain and pin path.
+- [x] L1.4 Create the initial `core/libhue` package only with the minimal crate boundary needed to validate workspace paths; keep it free of placeholder logic by adding the first real error/trust value types if needed. Keep all sources comment-free.
+- [x] L1.5 Verify: `bazel build //...`, focused smoke tests, and check that no `WORKSPACE` or host-tool path was introduced.
+- [x] L1.6 Review and log defects: review module/toolchain compatibility, hermeticity, ownership/modes (`999:992`, `0770`/`0660`), no comments; log `L1-NN` or `No defects found.`; commit locally.
+
+
+#### Phase L1 verification evidence (2026-12-27)
+
+- Created `docs/defects/2026-12-26-hue-lights.md` and `AGENTS.md` with the bzlmod-only build policy (`bazel build //...`, `bazel test //third_party/... //core/... //tools/...`, `bazel run //tools:verify`, with the verify target wired in Phase L2), the comment-free rule, hermetic action and pin rules, ownership/modes, and local-only Git/release rules.
+- Copied and adapted the minimal harness Bazel scaffold: `.bazelrc` (hermetic `//platforms:linux_aarch64_musl` target plus GNU/musl execution platforms; workspace-status stamping is deferred to Phase L2 with `workspace-tools`), `.bazelversion` (`9.3.3`), `.bazelignore`, `.gitignore`, `platforms/BUILD.bazel`, and `MODULE.bazel` module `hue-lights` with `rules_cc` `0.2.29`, `rules_go` `0.65.0`, `bazel_skylib` `1.9.2`, `platforms` `1.1.0`, `rules_pkg` `1.3.0`, `llvm` `0.8.27`, `rules_rs` `0.2.5`, rust `1.92.0` edition 2024 toolchains, Go SDK `1.27.4`, and the LLVM/Rust toolchain registrations.
+- Copied `//rules:build_info.bzl`, `//rules:publish.bzl` (publish wiring waits for Phase L2 `workspace-tools`), `//tools/build_info` writer and tests, and comment-free per-crate pins for `serde` `1.0.230`, `serde_core` `1.0.230`, `serde_json` `1.0.157`, `itoa` `1.0.19`, `memchr` `2.8.4`, and `zmij` `1.0.23` with committed overlays/patches. Added `//tools/smoke:smoke_test` using `serde`/`serde_json` and a generated rust build-info file, plus `//core/libhue` with `BridgeFingerprint`/`FingerprintError` value types and unit tests.
+- `bazel build //...` -> `Build completed successfully, 14 targets`.
+- `bazel test //... --nocache_test_results --test_output=errors` -> `Executed 3 out of 3 tests: 3 tests pass.` (`//core/libhue:trust_test`, `//tools/build_info:build_info_writer_test`, `//tools/smoke:smoke_test`).
+- `bazel query //...` lists the `core/libhue`, `platforms`, six third-party pin, `tools/build_info`, and `tools/smoke` targets. `bazel aquery //core/libhue:libhue` targets `aarch64-unknown-linux-musl`; `bazel aquery //tools/build_info:build_info_writer` runs on `@llvm//platforms:linux_aarch64` with Bazel-built `GoCompilePkg`/`GoLink` and no host compiler or archive tool in the command line.
+- No `WORKSPACE` file exists; source scans show no Cargo, rustup, host `tar`/`unzip`/`patch`/`curl`/compiler invocations in actions (only Bazel-native `download_and_extract` and `ctx.patch`); all Starlark/Rust/Go sources are comment-free (copied `.bzl` docstrings/comments stripped); new/changed paths are owner `999:992`, directories `0770`, files `0660`; committed crate patches keep unified-diff context whitespace and are marked `-whitespace` in `.gitattributes`; `git diff --check` clean; no push/tag/publish/deploy.
+- Review: module/toolchain compatibility, hermeticity, pin checksums/overlays, ownership/modes, comment-free sources, and initial value-type error behavior checked. `L1-01` Low fixed (non-ASCII fingerprint diagnostic now reports the actual character; regression test added). No open Critical or High defect. Phase L1 gate: passed.
 
 ### Phase L2: Copy verifier, linters, workspace tools, and verify gate [PENDING]
 
