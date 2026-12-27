@@ -530,3 +530,21 @@ No other defects found. Final audit checked comment-free changed sources, no `WO
 - Resolution or next step: `collect_transitions` returns immediately when the transition map is empty; focused and full tests pass.
 
 No other defects found. Checked derived timing for single light, grouped, fan-out, and scene writes; active/expired/cleared transitions; compact, detailed, group, and member-light read surfaces; `stale` cutoff/disconnected/mixed-age conditions; README alignment; comment-free sources; ownership and modes (`999:992`, files `0660`); focused tests and full verification. Review found F4-02 and F4-03, fixed; no open Critical or High defect.
+
+## Phase U1 — Pin libharness v0.3.31 in hue-lights — 2026-12-27
+
+### U1-01
+- Severity: High
+- Category: Release / provenance dependency
+- Status: blocked
+- Evidence: Stage 06 handoff from Phase S5 records S5.2-S5.4 as not run and lists no `v0.3.31` archive SHA-256, `lib/libharness.a` SHA-256, `include/libharness.h` SHA-256, tag commit, asset URL, or publication time. Re-checked on 2026-12-27: `/root/dev/harness` HEAD is `6f805f8` on `main`, `git ls-remote origin` and `git ls-remote github` report `main` at `a3464cdfbb3b6db5e3a8a9584a2bc4d72a8e5625` and tag `v0.3.31` at tag object `ca5c4e9e728dd773f2463f5b702847729ca8e3a3` pointing to `a3464cd` (before the S1-S3 build_info commits `52754d2`, `656460f`, `29353ea`); no `refs/tags/v0.3.32` exists; `gh release list --limit 5` shows `v0.3.30` as latest release with no `v0.3.31` release; the only local `/root/Downloads/libharness-linux-aarch64-musl-v0.3.31.tar.gz` (SHA-256 `2d49e942382a3965ee1c8f43fe124f15afdd2b0ecde9fdc2e84402ef63a4c7ab`) carries `BUILD-INFO.txt` `GIT_COMMIT=a3464cdfbb3b6db5e3a8a9584a2bc4d72a8e5625`, so it predates the build_info changes and was not produced by a stamped Phase S5 release. `third_party/libharness/pin.json` is still `0.3.30` with SHA-256 `683982b1...`.
+- Description: Phase U1.1 requires the exact `v0.3.31` tag commit, asset URL, archive SHA-256, binary SHA-256, and header SHA-256 recorded by Phase S5. None of those build_info values exist because Phase S5 stopped at its precondition check, and the tag-prompt rule forbids inventing values or reusing `v0.3.30` values.
+- Resolution or next step: Stopped at U1.1 with no pin, doc, smoke, source, or build changes and no verification run. Complete Phase S4, resolve `S5-01`/`S5-02`, publish a stamped `libharness` release (likely `v0.3.32` after user approval) with recorded provenance, then re-run Phase U1 against those recorded values.
+
+### U1-02
+- Severity: High
+- Category: Process / phase dependency
+- Status: blocked
+- Evidence: Phase U1 declares `Depends on: Phase S5`. In `/root/dev/harness`, commit `6f805f8` is the S5 blocked-defect log commit; Phase S4 checkboxes remain unchecked in both synchronized hue-lights plan copies; `S5-01` and `S5-02` are open/blocked High defects; both remotes lag local `main`. The stage-06 plan gate requires no open Critical or High defect before the next phase.
+- Description: The upstream release phase gate is blocked, so Phase U1 cannot consume a release pin and Phase U2 must not start.
+- Resolution or next step: Keep Phase U1 blocked and do not start Phase U2 until Phase S4 and Phase S5 pass and the pinned release provenance is recorded.

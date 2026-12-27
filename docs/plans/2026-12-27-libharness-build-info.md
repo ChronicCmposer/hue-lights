@@ -1,6 +1,6 @@
 ---
 status: blocked
-phase: 5
+phase: 6
 updated: 2026-12-27
 ---
 
@@ -126,6 +126,12 @@ Settled by design grilling on 2026-12-27 (Q1–Q13), then confirmed by the user.
 - [ ] U1.2 Verify: `bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test //tools/smoke:libharness_smoke_test --jobs=1 --nocache_test_results --test_output=errors`, `bazel build //core/harness:harness --jobs=1`, and lint tests; bootstrap workspace-status once before builds if needed.
 - [ ] U1.3 Review and log defects: review pin hashes against the published release, Bazel-native download rules, docs consistency, comment-free sources, ownership and modes; log `U1-NN`; commit locally.
 
+#### Phase U1 blocked outcome (2026-12-27)
+
+- U1.1 precondition failed: Phase S5 is blocked (`S5-01`, `S5-02`) and recorded no `v0.3.31` build_info release provenance (`S5.2`-`S5.4` were not run).
+- Verified on 2026-12-27: harness HEAD `6f805f8`; `origin/main` and `github/main` still at `a3464cd`; annotated tag `v0.3.31` (`ca5c4e9e728dd773f2463f5b702847729ca8e3a3`) resolves to `a3464cdfbb3b6db5e3a8a9584a2bc4d72a8e5625`, before the S1-S3 build_info commits; no `v0.3.32` tag exists; `gh release list` latest is `v0.3.30` and `gh release view v0.3.31` reports no release; local `/root/Downloads/libharness-linux-aarch64-musl-v0.3.31.tar.gz` (SHA-256 `2d49e942382a3965ee1c8f43fe124f15afdd2b0ecde9fdc2e84402ef63a4c7ab`) has `BUILD-INFO.txt` `GIT_COMMIT=a3464cd`, so it lacks the build_info work and the `libharness_config_resolve_path` export.
+- Action: stopped at U1.1 as instructed. No pin, docs, smoke, source, or build change was made; U1.2 verification was not run; U1.3 review logged `U1-01` and `U1-02` (both High, blocked). Phase U1 gate: blocked. Phase U2 must not start until a `libharness` release with build_info provenance is published and the user approves the resulting pin version.
+
 ### Phase U2: hue-harness build_info wiring
 
 - [ ] U2.1 Extend `core/harness/src/host/ffi.rs` and `core/harness/src/host/mod.rs`: declare and call `libharness_config_resolve_path` for the `hue-lights` app dir with any `--config` override, pass the resolved path as `config_path`, and pass `build_info_json` `{"version": VERSION, "commit": COMMIT}` using the existing host build-info constants. Keep startup bootstrap and error ordering behavior; report resolve failures as non-secret startup errors.
@@ -156,3 +162,5 @@ Settled by design grilling on 2026-12-27 (Q1–Q13), then confirmed by the user.
 - 2026-12-27: Phase S3 completed and passed its phase gate. Removed the host-local `BuildInfoTool` from `core/harness_cli/src/host.rs`, wired the shared framework `build_info` input from `harness_cli_core::{VERSION, COMMIT}` plus the resolved config path when available, updated `session_test` and `e2e_test` for the shared tool definition, generic description, nested `libharness` object, and with/without config-path cases (adding a direct `//core/framework:framework` dep to `session_test`), and refreshed `core/harness_cli/README.md`. Verified `bazel build //core/harness_cli:harness_cli_core --jobs=1` (success), `bazel test //core/harness_cli:cli_test //core/harness_cli:config_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` (4/4 pass), `bazel test //core/harness_cli:session_test --jobs=1 --nocache_test_results --test_output=errors` (1/1 pass), and `bazel test //core/harness_cli:e2e_test --jobs=1 --nocache_test_results --test_output=errors` (1/1 pass). Review found no defects.
 
 - 2026-12-27: Phase S5 blocked at S5.1. Annotated tag `v0.3.31` already exists on both remotes at commit `a3464cdfbb3b6db5e3a8a9584a2bc4d72a8e5625` (created 19:14:25Z, before the build_info commits `52754d2`, `656460f`, `29353ea`), and a local `v0.3.31` archive exists from that earlier commit; the approved `v0.3.31` release cannot be created at HEAD without rewriting published history (forbidden), while a normal patch bump would produce `v0.3.32`. Phase S4 is also incomplete (all checkboxes unchecked, no S4 defect entry or commit, background `bazel build //... --jobs=1` still running). Logged `S5-01` and `S5-02` (both High, blocked); no release action, provenance update, or Phase U1 work occurred.
+
+- 2026-12-27: Phase U1 blocked at U1.1. Phase S5 is blocked and recorded no `v0.3.31` release provenance (tag commit, asset URL, archive/binary/header SHA-256). Confirmed tag `v0.3.31` still points to pre-build_info commit `a3464cd` on both remotes and no `v0.3.31` GitHub release or `v0.3.32` tag exists. Logged `U1-01` and `U1-02` (both High, blocked); `third_party/libharness/pin.json` remains at `0.3.30`; no verification run and no pin/docs changes.
