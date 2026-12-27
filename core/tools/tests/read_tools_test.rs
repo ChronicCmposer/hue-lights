@@ -338,8 +338,10 @@ fn compact_light_json(id: &str) -> Value {
         "name": format!("Light {id}"),
         "on": true,
         "brightness": 42.5,
+        "min_dim_level": 1.0,
         "color": {"xy": {"x": 0.3, "y": 0.4}},
-        "color_temperature": {"mirek": 300}
+        "color_temperature": {"mirek": 300},
+        "color_mode": "color_temperature"
     })
 }
 
@@ -628,6 +630,69 @@ fn list_lights_detail_returns_full_shape() {
 }
 
 #[test]
+fn compact_group_rows_surface_dynamics_color_mode_and_min_dim_level() {
+    let mut backend = FakeBackend::new();
+    backend.groups = Ok(vec![group_fixture(
+        "zone-ramp",
+        "zone",
+        Some(json!({
+            "id": "grouped-ramp",
+            "type": "grouped_light",
+            "owner": {"rid": "zone-ramp", "rtype": "zone"},
+            "on": {"on": true},
+            "dimming": {"brightness": 33.0, "min_dim_level": 0.1},
+            "color": {"xy": {"x": 0.3, "y": 0.4}},
+            "color_temperature": {"mirek": 300, "mirek_valid": false},
+            "dynamics": {"status": "transitioning", "duration": 1200}
+        })),
+    )]);
+    let value = assert_success(&execute_tool(&backend, LIST_GROUPS_TOOL, &json!({})));
+    let row = &value["result"]["groups"][0];
+    assert_eq!(row["color_mode"], "xy");
+    assert_eq!(row["min_dim_level"], 0.1);
+    assert_eq!(
+        row["dynamics"],
+        json!({"status": "transitioning", "duration": 1200})
+    );
+}
+
+#[test]
+fn compact_light_rows_surface_dynamics_color_mode_and_min_dim_level() {
+    let mut backend = FakeBackend::new();
+    backend.lights = Ok(vec![light_fixture(
+        "light-ramp",
+        true,
+        json!({
+            "dimming": {"brightness": 54.0, "min_dim_level": 0.07},
+            "color": {"xy": {"x": 0.3, "y": 0.4}},
+            "color_temperature": {"mirek": 300, "mirek_valid": false},
+            "dynamics": {"status": "dynamic_palette", "speed": 0.5, "duration": 60000}
+        }),
+    )]);
+    let outcome = execute_tool(&backend, LIST_LIGHTS_TOOL, &json!({}));
+    let value = assert_success(&outcome);
+    assert_eq!(value["result"]["lights"][0]["color_mode"], "xy");
+    assert_eq!(value["result"]["lights"][0]["min_dim_level"], 0.07);
+    assert_eq!(
+        value["result"]["lights"][0]["dynamics"],
+        json!({"status": "dynamic_palette", "speed": 0.5, "duration": 60000})
+    );
+    let detail = assert_success(&execute_tool(
+        &backend,
+        LIST_LIGHTS_TOOL,
+        &json!({"detail": true}),
+    ));
+    assert_eq!(
+        detail["result"]["lights"][0]["dynamics"]["status"],
+        "dynamic_palette"
+    );
+    assert_eq!(
+        detail["result"]["lights"][0]["dynamics"]["speed"],
+        0.5
+    );
+}
+
+#[test]
 fn list_lights_on_filter_selects_matching_lights() {
     let mut backend = FakeBackend::new();
     backend.lights = Ok(vec![
@@ -718,7 +783,8 @@ fn compact_rows_omit_absent_optional_fields_without_nulls() {
                 "name": "Light light-warm",
                 "on": true,
                 "brightness": 12.0,
-                "color_temperature": {"mirek": 400}
+                "color_temperature": {"mirek": 400},
+                "color_mode": "color_temperature"
             }
         ])
     );

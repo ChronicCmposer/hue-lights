@@ -660,19 +660,19 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::new(
             LIST_GROUPS_TOOL,
-            "List unified Hue rooms and zones as compact rows (id, name, kind, grouped_light_id, on, brightness); set detail true for full groups.",
+            "List unified Hue rooms and zones as compact rows (id, name, kind, grouped_light_id, on, brightness, min_dim_level, color_mode, dynamics); set detail true for full groups. During transitions Hue may report interpolated brightness on the grouped light while member lights report target brightness; grouped_light writes skip member lights that are off.",
             list_detail_arguments_schema(
                 "Return full group views instead of compact rows.",
             ),
         ),
         ToolDefinition::new(
             GET_GROUP_TOOL,
-            "Get one unified Hue room or zone by resource ID. Set fresh true or max_age_ms to force or bound a live read.",
+            "Get one unified Hue room or zone by resource ID. Set fresh true or max_age_ms to force or bound a live read. During transitions grouped_light brightness may be interpolated while member lights report target brightness.",
             freshness_arguments_schema("The Hue room or zone resource ID."),
         ),
         ToolDefinition::new(
             SET_GROUP_TOOL,
-            "Set writable state on a Hue grouped light by grouped-light resource ID; use the id reported in grouped_light of hue_list_groups or hue_get_group.",
+            "Set writable state on a Hue grouped light by grouped-light resource ID; use the id reported in grouped_light of hue_list_groups or hue_get_group. Grouped-light commands skip member lights that are off. During transitions grouped_light brightness may be interpolated while member lights report target brightness.",
             mutation_arguments_schema(
                 "The Hue grouped-light resource ID.",
                 "state",

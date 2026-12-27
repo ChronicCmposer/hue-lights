@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 use crate::arguments::{
-    as_u32, id_field, object, optional_bool_field, reject_unknown_fields, required_id,
+    as_u32, id_field, object, optional_bool_field, reject_unknown_fields,
 };
 use crate::backend::{Freshness, HueBackend, HueReadSource};
 use crate::outcome::{ToolFailure, serialize_payload};
@@ -87,9 +87,25 @@ struct CompactLight {
     #[serde(skip_serializing_if = "Option::is_none")]
     brightness: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    min_dim_level: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     color: Option<CompactColor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     color_temperature: Option<CompactColorTemperature>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    color_mode: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dynamics: Option<CompactDynamics>,
+}
+
+#[derive(Serialize)]
+struct CompactDynamics {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speed: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -119,6 +135,12 @@ struct CompactGroup {
     on: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     brightness: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_dim_level: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    color_mode: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dynamics: Option<CompactDynamics>,
 }
 
 #[derive(Serialize)]
@@ -208,13 +230,27 @@ fn compact_light(light: &LightResource) -> CompactLight {
         .color_temperature()
         .and_then(|temperature| temperature.mirek())
         .map(|mirek| CompactColorTemperature { mirek });
+    let min_dim_level = light
+        .dimming()
+        .and_then(|dimming| dimming.min_dim_level());
     CompactLight {
         id: light.id().as_str().to_owned(),
         name: light.metadata().name().to_owned(),
         on: light.on().on(),
         brightness,
+        min_dim_level,
         color,
         color_temperature,
+        color_mode: light.color_mode(),
+        dynamics: light.dynamics().map(compact_dynamics),
+    }
+}
+
+fn compact_dynamics(dynamics: &libhue::LightDynamics) -> CompactDynamics {
+    CompactDynamics {
+        status: dynamics.status().map(str::to_owned),
+        speed: dynamics.speed(),
+        duration: dynamics.duration(),
     }
 }
 
@@ -272,6 +308,13 @@ fn compact_group(group: &GroupView) -> CompactGroup {
         brightness: grouped_light
             .and_then(|light| light.dimming())
             .map(|dimming| dimming.brightness()),
+        min_dim_level: grouped_light
+            .and_then(|light| light.dimming())
+            .and_then(|dimming| dimming.min_dim_level()),
+        color_mode: grouped_light.and_then(|light| light.color_mode()),
+        dynamics: grouped_light
+            .and_then(|light| light.dynamics())
+            .map(compact_dynamics),
     }
 }
 

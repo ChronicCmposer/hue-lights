@@ -387,6 +387,46 @@ impl ColorState {
     }
 }
 
+fn derive_color_mode(
+    has_color: bool,
+    color_temperature_valid: Option<bool>,
+) -> Option<&'static str> {
+    if color_temperature_valid == Some(true) {
+        return Some("color_temperature");
+    }
+    if has_color {
+        return Some("xy");
+    }
+    if color_temperature_valid.is_some() {
+        return Some("color_temperature");
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LightDynamics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    speed: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    duration: Option<u32>,
+}
+
+impl LightDynamics {
+    pub fn status(&self) -> Option<&str> {
+        self.status.as_deref()
+    }
+
+    pub fn speed(&self) -> Option<f64> {
+        self.speed
+    }
+
+    pub fn duration(&self) -> Option<u32> {
+        self.duration
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LightResource {
     id: ResourceId,
@@ -403,6 +443,12 @@ pub struct LightResource {
     #[serde(default, deserialize_with = "deserialize_optional_state")]
     color: Option<ColorState>,
     mode: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    dynamics: Option<LightDynamics>,
 }
 
 impl LightResource {
@@ -444,6 +490,19 @@ impl LightResource {
 
     pub fn mode(&self) -> Option<&str> {
         self.mode.as_deref()
+    }
+
+    pub fn dynamics(&self) -> Option<&LightDynamics> {
+        self.dynamics.as_ref()
+    }
+
+    pub fn color_mode(&self) -> Option<&'static str> {
+        derive_color_mode(
+            self.color.is_some(),
+            self.color_temperature
+                .as_ref()
+                .map(|temperature| temperature.mirek_valid() == Some(true)),
+        )
     }
 }
 
@@ -559,6 +618,12 @@ pub struct GroupedLightResource {
     color_temperature: Option<ColorTemperatureState>,
     #[serde(default, deserialize_with = "deserialize_optional_state")]
     color: Option<ColorState>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    dynamics: Option<LightDynamics>,
 }
 
 impl GroupedLightResource {
@@ -592,6 +657,19 @@ impl GroupedLightResource {
 
     pub fn color(&self) -> Option<&ColorState> {
         self.color.as_ref()
+    }
+
+    pub fn dynamics(&self) -> Option<&LightDynamics> {
+        self.dynamics.as_ref()
+    }
+
+    pub fn color_mode(&self) -> Option<&'static str> {
+        derive_color_mode(
+            self.color.is_some(),
+            self.color_temperature
+                .as_ref()
+                .map(|temperature| temperature.mirek_valid() == Some(true)),
+        )
     }
 }
 

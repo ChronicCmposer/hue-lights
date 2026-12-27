@@ -1,6 +1,6 @@
 ---
 status: in-progress
-phase: 4
+phase: 5
 updated: 2026-12-27
 ---
 
@@ -93,12 +93,12 @@ Git and release rules:
 
 ### Phase F5: List `ids` filter, bridge time evidence, and remaining small friction
 
-- [ ] F5.1 Reproduce first (red): tests that fail on current behavior — list tools reject `ids`, `hue_bridge_info` has no `bridge_time`, and write results lack an interpolation expectation helper if one is warranted.
-- [ ] F5.2 Add an optional `ids` array filter (bounded, unique resource IDs validated at the boundary) to `hue_list_lights`, `hue_list_groups`, and `hue_list_scenes`; return one coherent snapshot with per-row freshness, omit-filtered behavior documented, and reject unknown or duplicate IDs consistently (decided in task and documented).
-- [ ] F5.3 Evidence first for bridge time: inspect committed fixtures and, when configured, run an opt-in live check for a bridge clock field. If the bridge exposes a time value, add `bridge_time` to `hue_bridge_info` and align write `written_at` with it; if not, document the harness-clock `written_at` limitation instead of inventing a bridge field. Add predicted interpolated-value documentation only if transition math is evidenced from F4.
-- [ ] F5.4 Add tests for `ids` filtering, validation errors without rejected-value echo, snapshot coherence, and the bridge-time or documented-limitation behavior.
-- [ ] F5.5 Update both package READMEs.
-- [ ] F5.6 Verify: `bazel build //core/... --jobs=1` and `bazel test //core/tools:read_tools_test //core/tools:mutation_tools_test //core/harness:backend_test //core/harness:e2e_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
+- [x] F5.1 Reproduce first (red): tests that fail on current behavior — list tools reject `ids`, `hue_bridge_info` has no `bridge_time`, and write results lack an interpolation expectation helper if one is warranted.
+- [x] F5.2 Add an optional `ids` array filter (bounded, unique resource IDs validated at the boundary) to `hue_list_lights`, `hue_list_groups`, and `hue_list_scenes`; return one coherent snapshot with per-row freshness, omit-filtered behavior documented, and reject unknown or duplicate IDs consistently (decided in task and documented).
+- [x] F5.3 Evidence first for bridge time: inspect committed fixtures and, when configured, run an opt-in live check for a bridge clock field. If the bridge exposes a time value, add `bridge_time` to `hue_bridge_info` and align write `written_at` with it; if not, document the harness-clock `written_at` limitation instead of inventing a bridge field. Add predicted interpolated-value documentation only if transition math is evidenced from F4.
+- [x] F5.4 Add tests for `ids` filtering, validation errors without rejected-value echo, snapshot coherence, and the bridge-time or documented-limitation behavior.
+- [x] F5.5 Update both package READMEs.
+- [x] F5.6 Verify: `bazel build //core/... --jobs=1` and `bazel test //core/tools:read_tools_test //core/tools:mutation_tools_test //core/harness:backend_test //core/harness:e2e_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
 - [ ] F5.7 Review and log defects (`F5-NN`); commit locally.
 
 ### Phase F6: Documentation, final audit, and completion
@@ -114,6 +114,7 @@ Git and release rules:
 - Phases run F1 through F6 in sequence; each ends with its verification commands, review, defect log entries (`F<phase>-NN`), and a local commit.
 - Hermetic tests use committed fixtures, loopback mock bridge/model servers, injected clocks, injected sleepers, and injectable timeouts. Opt-in live checks stay excluded from the default gate.
 - Existing tool names and fields are preserved; new fields and arguments are additive except the accepted-but-unverified write envelope rule, which the user approved.
+- Phase F5 gate: passed 2026-12-27. Read models expose optional `dynamics` on lights/grouped lights, compact rows include `min_dim_level`, derived `color_mode`, and `dynamics` fields, tool descriptions document grouped-vs-member transition asymmetry, and no transition estimates or timestamps are invented. `bazel build //core/... --jobs=1` succeeded; focused tests including libhue and comment lints pass. Review found and fixed F5-01; no open Critical or High defect.
 - Phase F4 gate: passed 2026-12-27. `fresh: true` and `max_age_ms` are accepted on `hue_get_light` and `hue_get_group`, forwarded through backend freshness methods, serve young cache, and trigger live reads for forced, expired, or missing snapshots. `fresh_within_ms` remains rejected. `bazel build //core/... --jobs=1` succeeded; focused tests and comment lints pass. Review found and fixed F4-01; no open Critical or High defect.
 - Phase F3 gate: passed 2026-12-27. Read `as_of` now uses the newest contributing snapshot timestamp so grouped reads advance when grouped-light state changes; every read row and single-resource object carries per-resource `source`, `as_of`, and `stale`, with `stale` flagging rows older than the newest row in the same result. `bazel build //core/... --jobs=1` succeeded; focused tests and comment lints pass. Review found and fixed F3-01; no open Critical or High defect.
 - Phase F2 gate: passed 2026-12-27. Write tools accept `verify` (boolean or bounded `poll_ms`/`max_ms` window), default to 500 ms polls over a 5000 ms window scaled by write duration, return `verification_attempts` and `confirmed_at`, and use injected-clock-free monotonic boundary timing with an injectable confirmation sleeper. `bazel build //core/... --jobs=1` succeeded; focused tests and comment lints pass. Review found and fixed F2-01 and F2-02; no open Critical or High defect.

@@ -19,7 +19,7 @@ pub use events::{
 };
 pub use models::{
     BridgeResource, BridgeTimeZone, ColorGamut, ColorState, ColorTemperatureState, DimmingState,
-    GroupedLightResource, LightResource, MAX_RESOURCE_ID_LEN, MirekSchema, OnState,
+    GroupedLightResource, LightDynamics, LightResource, MAX_RESOURCE_ID_LEN, MirekSchema, OnState,
     ResourceEnvelope, ResourceError, ResourceId, ResourceIdentifier, ResourceMetadata,
     ResourceType, RoomResource, SceneAction, SceneActionState, SceneResource, SceneStatus,
     XyColor, ZoneResource,

@@ -65,12 +65,6 @@ pub(crate) fn required_field<'a>(
     })
 }
 
-pub(crate) fn required_id(arguments: &Value) -> Result<ResourceId, ToolFailure> {
-    let map = object(arguments)?;
-    reject_unknown_fields(map, &["id"], "")?;
-    id_field(map)
-}
-
 pub(crate) fn id_field(map: &Map<String, Value>) -> Result<ResourceId, ToolFailure> {
     let value = required_field(map, "id", "")?;
     let text = as_string(value, "id")?;

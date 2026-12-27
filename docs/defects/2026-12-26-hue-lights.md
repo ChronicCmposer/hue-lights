@@ -486,3 +486,15 @@ No other defects found. Checked grouped read `as_of` advancing after SSE grouped
 - Resolution or next step: Fixed in `core/tools/src/read_tools.rs`; focused read tool tests pass.
 
 No other defects found. Checked `fresh` and `max_age_ms` parsing and rejection (`fresh_within_ms` still rejected), schema bounds, young-cache serving, forced/expired live light reads, forced/expired live group refreshes, live source and per-resource freshness reporting, unchanged default read behavior and metrics clock, comment-free sources, ownership and modes (`999:992`, files `0660`), focused builds and tests. Review found F4-01, fixed; no open Critical or High defect. Phase F4 gate: passed.
+
+## Phase F5 — Transition state, color mode, and documented asymmetry — 2026-12-27
+
+### F5-01
+- Severity: Low
+- Category: Compiler warnings / dead helpers after freshness controls
+- Status: fixed
+- Evidence: After F4 moved `hue_get_light`/`hue_get_group` to `id_field(map)`, `core/tools:tools` emitted warnings for unused `required_id` and, after the schema swap, unused `id_arguments_schema`. Both helpers were removed; the build is warning-free and focused tests pass.
+- Description: Freshness-control changes left obsolete argument helpers behind.
+- Resolution or next step: Removed the unused helpers in `core/tools/src/arguments.rs` and `core/tools/src/schema.rs`.
+
+No other defects found. Checked optional read `dynamics` deserialization on light and grouped-light resources, compact row `min_dim_level`/`color_mode`/`dynamics`, `color_mode` derivation with invalid mirek, absent fields omitted without nulls, detail read dynamics passthrough, grouped-vs-member asymmetry documentation in tool descriptions and READMEs, no invented transition timestamps or targets, comment-free sources, ownership and modes (`999:992`, files `0660`), focused builds and tests including libhue. Review found F5-01, fixed; no open Critical or High defect. Phase F5 gate: passed.
