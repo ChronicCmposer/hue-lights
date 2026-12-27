@@ -1,6 +1,6 @@
 ---
 status: in-progress
-phase: 2
+phase: 3
 updated: 2026-12-27
 ---
 
@@ -89,11 +89,11 @@ Settled by design grilling on 2026-12-27 (Q1–Q13), then confirmed by the user.
 
 ### Phase S3: `harness_cli` migration to the shared tool
 
-- [ ] S3.1 Remove the host-local `BuildInfoTool` from `core/harness_cli/src/host.rs`; build the session with the framework build-info input from `harness_cli_core::{VERSION, COMMIT}` and the resolved config path when available. Keep the `python_eval` registration, the `build_info` tool name, and the `{version, commit, configPath?}` output shape.
-- [ ] S3.2 Update `core/harness_cli` tests (`session_test.rs`, `e2e_test.rs`, `cli_test.rs` and any tool-list assertions) for the shared tool definition, the generic description, the added nested `libharness` object, and the with/without config-path cases; keep existing shutdown, stats, and tool-list behavior.
-- [ ] S3.3 Update `core/harness_cli/README.md` and any framework README references that describe the host-owned `build_info` tool.
-- [ ] S3.4 Verify: `bazel build //core/harness_cli:harness_cli_core --jobs=1`, the focused `core/harness_cli` tests feasible on this host, and the Starlark/C comment lints; record any environment-blocked libpython static-link result with evidence.
-- [ ] S3.5 Review and log defects: review parity of output, error paths, removed duplicates, docs accuracy, comment-free sources, ownership and modes; log `S3-NN`; commit locally.
+- [x] S3.1 Remove the host-local `BuildInfoTool` from `core/harness_cli/src/host.rs`; build the session with the framework build-info input from `harness_cli_core::{VERSION, COMMIT}` and the resolved config path when available. Keep the `python_eval` registration, the `build_info` tool name, and the `{version, commit, configPath?}` output shape.
+- [x] S3.2 Update `core/harness_cli` tests (`session_test.rs`, `e2e_test.rs`, `cli_test.rs` and any tool-list assertions) for the shared tool definition, the generic description, the added nested `libharness` object, and the with/without config-path cases; keep existing shutdown, stats, and tool-list behavior.
+- [x] S3.3 Update `core/harness_cli/README.md` and any framework README references that describe the host-owned `build_info` tool.
+- [x] S3.4 Verify: `bazel build //core/harness_cli:harness_cli_core --jobs=1`, the focused `core/harness_cli` tests feasible on this host, and the Starlark/C comment lints; record any environment-blocked libpython static-link result with evidence.
+- [x] S3.5 Review and log defects: review parity of output, error paths, removed duplicates, docs accuracy, comment-free sources, ownership and modes; log `S3-NN`; commit locally.
 
 ### Phase S4: Harness final verification and defect audit
 
@@ -144,3 +144,5 @@ Settled by design grilling on 2026-12-27 (Q1–Q13), then confirmed by the user.
 - 2026-12-27: Phase S1 completed and passed its phase gate. Added `core/framework/src/build_info.rs` (`BuildInfo`, `BuildInfoTool`, libharness stamp), `SessionRequest::with_build_info` duplicate-safe registration, `//core/framework:build_info_test`, and framework README documentation. Verified `bazel build //core/framework:framework_core //core/framework:framework_session --jobs=1` and `bazel test //core/framework:build_info_test //core/framework:session_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` (4/4 pass). Review fixed `S1-01`; no open defects.
 
 - 2026-12-27: Phase S2 completed and passed its phase gate. Extended `libharness_session_options` with `build_info_json` and `config_path`, always registered the reserved `build_info` tool in `libharness_session_run` (collision returns `LIBHARNESS_STATUS_CONFIG`), added `libharness_config_resolve_path` with panic containment and owned structured output, updated both framework READMEs and archive symbol checks, and added resolver/session C ABI tests. Verified `bazel build //core/framework:libharness --jobs=1` (success) and `bazel test //core/framework:c_api_test //tools/libharness_archive:archive_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` (4/4 pass); also `//core/framework:build_info_test` and `//core/framework:session_test` passed. Review logged and fixed `S2-01`; no open defects.
+
+- 2026-12-27: Phase S3 completed and passed its phase gate. Removed the host-local `BuildInfoTool` from `core/harness_cli/src/host.rs`, wired the shared framework `build_info` input from `harness_cli_core::{VERSION, COMMIT}` plus the resolved config path when available, updated `session_test` and `e2e_test` for the shared tool definition, generic description, nested `libharness` object, and with/without config-path cases (adding a direct `//core/framework:framework` dep to `session_test`), and refreshed `core/harness_cli/README.md`. Verified `bazel build //core/harness_cli:harness_cli_core --jobs=1` (success), `bazel test //core/harness_cli:cli_test //core/harness_cli:config_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` (4/4 pass), `bazel test //core/harness_cli:session_test --jobs=1 --nocache_test_results --test_output=errors` (1/1 pass), and `bazel test //core/harness_cli:e2e_test --jobs=1 --nocache_test_results --test_output=errors` (1/1 pass). Review found no defects.
