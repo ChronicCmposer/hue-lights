@@ -365,7 +365,7 @@ fn snapshot_resources() -> Vec<Value> {
     ]
 }
 
-const EXPECTED_SNAPSHOT: &str = "Lights:\n- id=light-a name=\"Alpha Lamp\" on=off brightness=20% color=mired(300)\n- id=light-c name=\"Alpha Lamp\" on=on\n- id=light-b name=\"Zed Desk\" on=on brightness=50% color=xy(0.3,0.4)\nGroups:\n- id=zone-hall name=\"Hall\" kind=zone members=[light-a \"Alpha Lamp\"] on=unknown\n- id=room-living name=\"Living Room\" kind=room members=[light-a \"Alpha Lamp\", light-b \"Zed Desk\"] on=on brightness=75% color=xy(0.5,0.6)";
+const EXPECTED_SNAPSHOT: &str = "Lights:\n- id=light-a name=\"Alpha Lamp\"\n- id=light-c name=\"Alpha Lamp\"\n- id=light-b name=\"Zed Desk\"\nGroups:\n- id=zone-hall name=\"Hall\"\n- id=room-living name=\"Living Room\"";
 
 fn snapshot_from_resources(resources: &[Value]) -> String {
     let lights: Vec<LightResource> = resources
@@ -968,7 +968,7 @@ fn snapshot_escapes_names_and_never_truncates() {
     let snapshot = build_snapshot(&[escaped], &[]);
     assert_eq!(
         snapshot,
-        "Lights:\n- id=light-1 name=\"Lamp \\\"Main\\\"\\nLine\" on=on\nGroups:"
+        "Lights:\n- id=light-1 name=\"Lamp \\\"Main\\\"\\nLine\"\nGroups:"
     );
     assert_eq!(snapshot.lines().count(), 3);
 

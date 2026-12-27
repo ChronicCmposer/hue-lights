@@ -221,21 +221,18 @@ this compact form:
 
 ```text
 Lights:
-- id=<light-id> name="<json-escaped name>" on=on brightness=50% color=xy(0.3,0.3)
+- id=<light-id> name="<json-escaped name>"
 Groups:
-- id=<group-id> name="<json-escaped name>" kind=<room|zone> members=[<light-id> "<name>", ...] on=on brightness=50%
+- id=<group-id> name="<json-escaped name>"
 ```
 
-Lights are sorted by name then ID. Groups are sorted by name then ID. Member
-lists are sorted by member name then ID. Lights show `on`, brightness when
-present, and either `color=xy(x,y)` or `color=mired(mirek)`. Groups show `kind`,
-member IDs and names, and grouped-light state (or `on=unknown` when no
-grouped-light resource is present). Names are JSON-escaped. The snapshot is
-never truncated. `libharness` sends it as a separate user-role context message
-after the system prompt and before conversation history, counts it in prompt
-tokens, drops it first during pruning, and fails agent creation when it cannot
-fit the prompt budget. A snapshot overflow therefore fails startup with exit
-code `1` before any model request.
+Lights are sorted by name then ID. Groups are sorted by name then ID. Each entry
+lists only its ID and JSON-escaped name; state, group kind, members, and other
+fields are omitted. The snapshot is never truncated. `libharness` sends it as a
+separate user-role context message after the system prompt and before
+conversation history, counts it in prompt tokens, drops it first during pruning,
+and fails agent creation when it cannot fit the prompt budget. A snapshot
+overflow therefore fails startup with exit code `1` before any model request.
 
 ## C ABI integration
 

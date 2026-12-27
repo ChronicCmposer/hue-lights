@@ -585,7 +585,10 @@ fn binary_one_shot_and_repl_use_loopback_services_and_inject_snapshot() {
     assert!(snapshot.starts_with("Lights:\n"));
     assert!(snapshot.contains("id=light-a name=\"Alpha Lamp\""));
     assert!(snapshot.contains("Groups:\n"));
-    assert!(snapshot.contains("id=room-1 name=\"Living Room\" kind=room members=[light-a \"Alpha Lamp\"] on=on brightness=50%"));
+    assert!(snapshot.contains("id=room-1 name=\"Living Room\""));
+    assert!(!snapshot.contains("kind="));
+    assert!(!snapshot.contains("members="));
+    assert!(!snapshot.contains("on="));
     assert_eq!(messages[2]["role"], "user");
     assert_eq!(messages[2]["content"], "Binary prompt");
 

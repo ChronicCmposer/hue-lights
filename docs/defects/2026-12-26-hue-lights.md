@@ -259,3 +259,13 @@ No other defects found. Checked all new and changed files in both repositories f
 - Evidence: Live `hue-harness` reported `turn failed: context error: prompt accounting failed: message 8: tool call 0 parameter "state" must be a scalar value`. Hue model tools send `state` as a nested JSON object such as `{"on":{"on":true}}`; the pinned MiniCPM prompt renderer rejected object and array parameters during prompt accounting. The harness fix renders non-scalar parameters as Python `tojson` JSON text with CDATA protection when needed; `//core/framework:minicpm_prompt_test` and `//core/framework:agent_test` now cover array and nested Hue-like tool arguments, and the focused framework suite passes 19/19.
 - Description: Valid Hue mutation tool calls with nested object state could not be projected through MiniCPM prompt accounting, so a live turn failed before returning a tool result.
 - Resolution or next step: Fixed in Harness `core/framework/src/prompt/minicpm.rs` with fixtures, regression tests, and README updates; the prebuilt `libharness` pin remains `v0.3.27` until a new release is explicitly approved and published.
+
+## Startup snapshot simplification — 2026-12-27
+
+### L15-02
+- Severity: Low
+- Category: Startup snapshot / context verbosity
+- Status: fixed
+- Evidence: The startup seed listed light state (`on`, brightness, color) and group kind/member/state fields, making the initial context unnecessarily verbose. `build_snapshot` now emits only `id` and JSON-escaped `name` for lights and groups; `//core/harness:host_test` and `//core/harness:host_binary_test` pass 2/2 after updating the expected snapshot and assertions, and the host binary assertions reject `kind=`, `members=`, and `on=` in the seed.
+- Description: The initial light and group seed included per-resource configuration and state details beyond the IDs and names needed to orient the model.
+- Resolution or next step: Reduced `core/harness/src/host/snapshot.rs` to ID/name entries, updated `core/harness/README.md`, host tests, binary tests, and the startup-snapshot note in the plan.
