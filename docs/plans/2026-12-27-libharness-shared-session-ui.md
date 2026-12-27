@@ -122,12 +122,12 @@ The previous Hue-lights plan is complete and pinned `libharness` `v0.3.27`. This
 
 ### Phase S7: Redaction pipeline and observer tee
 
-- [ ] S7.1 Add generic host-secret redaction input to the shared session runtime: automatic redaction of the model `apiToken` plus optional host-supplied secret strings. Apply redaction to every displayed fragment, reasoning fragment, tool name/arguments/result, stats/notice/error text, and observer JSON payload.
-- [ ] S7.2 Implement streaming-safe redaction for text and reasoning deltas: hold back only a bounded suffix that can be a prefix of a secret, flush safe text as soon as possible, and flush held text at section/turn/session end. A secret split across arbitrary deltas must never appear in rendered output or observer payloads. Redact longer secrets before shorter overlapping secrets.
-- [ ] S7.3 Add an optional observer tee hook to the shared session runtime. It receives observer events after redaction, with the same event types and payload fields as the existing C ABI observer contract. No host UI observer is required for rendering.
-- [ ] S7.4 Add tests for automatic API-token redaction, host secret redaction, split-delta secrets, multiple/overlapping secrets, empty secret handling, redaction in tool arguments/results, redaction in error/notice/stats output, observer payload redaction, and no secret in returned error details. Verify `[REDACTED]` replacement and bounded buffering behavior.
-- [ ] S7.5 Update the framework session README and public Rust API docs. Verify: `bazel test //core/framework:session_test //core/framework:c_api_test //core/framework:redaction_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` (use the focused test target names added during implementation) and `bazel build //core/harness_cli:harness_cli_core --jobs=1`.
-- [ ] S7.6 Review and log defects: review redaction boundary, streaming buffer bound, observer secrecy, error redaction, replacement ordering, comment-free sources, ownership and modes; log `S7-NN`; commit locally.
+- [x] S7.1 Add generic host-secret redaction input to the shared session runtime: automatic redaction of the model `apiToken` plus optional host-supplied secret strings. Apply redaction to every displayed fragment, reasoning fragment, tool name/arguments/result, stats/notice/error text, and observer JSON payload.
+- [x] S7.2 Implement streaming-safe redaction for text and reasoning deltas: hold back only a bounded suffix that can be a prefix of a secret, flush safe text as soon as possible, and flush held text at section/turn/session end. A secret split across arbitrary deltas must never appear in rendered output or observer payloads. Redact longer secrets before shorter overlapping secrets.
+- [x] S7.3 Add an optional observer tee hook to the shared session runtime. It receives observer events after redaction, with the same event types and payload fields as the existing C ABI observer contract. No host UI observer is required for rendering.
+- [x] S7.4 Add tests for automatic API-token redaction, host secret redaction, split-delta secrets, multiple/overlapping secrets, empty secret handling, redaction in tool arguments/results, redaction in error/notice/stats output, observer payload redaction, and no secret in returned error details. Verify `[REDACTED]` replacement and bounded buffering behavior.
+- [x] S7.5 Update the framework session README and public Rust API docs. Verify: `bazel test //core/framework:session_test //core/framework:c_api_test //core/framework:redaction_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` (use the focused test target names added during implementation) and `bazel build //core/harness_cli:harness_cli_core --jobs=1`.
+- [x] S7.6 Review and log defects: review redaction boundary, streaming buffer bound, observer secrecy, error redaction, replacement ordering, comment-free sources, ownership and modes; log `S7-NN`; commit locally.
 
 ### Phase S8: C ABI session runner and header contract
 
@@ -201,3 +201,4 @@ The previous Hue-lights plan is complete and pinned `libharness` `v0.3.27`. This
 - 2026-12-27: Phase S4 completed and passed its phase gate (all S4 tasks verified, reviewed, and logged with no open defects).
 - 2026-12-27: Phase S5 completed and passed its phase gate (all S5 tasks verified, reviewed, and logged with no open defects).
 - 2026-12-27: Phase S6 completed and passed its phase gate (all S6 tasks verified, reviewed, and logged with no open defects).
+- 2026-12-27: Phase S7 completed and passed its phase gate (all S7 tasks verified, reviewed, and logged with no open defects).
