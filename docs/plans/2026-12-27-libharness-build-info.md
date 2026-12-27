@@ -17,7 +17,7 @@ The finished work has these results:
 - Tool output is `{"version","commit","configPath"?,"libharness":{"version","commit"},...extras}`. The nested `libharness` object comes from libharness's own compile-time stamp. Description: `Return build and configuration information for this harness.` Empty object parameters, read-only (`parallel_safe = true`), non-object arguments return a tool error.
 - A new C function `libharness_config_resolve_path(app_dir, config_path, out_path, out_error_json)` reuses libharness's XDG/HOME resolution (no existence check, no canonicalization).
 - `harness_cli` drops its own `BuildInfoTool` and supplies its stamped `VERSION`/`COMMIT` and config path through the shared session request; its `build_info` output keeps the same JSON shape.
-- A new approved `libharness` release `v0.3.31` is published, and `hue-lights` pins it and wires `hue-harness` to pass `{"version": VERSION, "commit": COMMIT}` plus the resolved config path. No extra keys are added in hue-harness.
+- A new approved `libharness` release `v0.3.32` is published, and `hue-lights` pins it and wires `hue-harness` to pass `{"version": VERSION, "commit": COMMIT}` plus the resolved config path. No extra keys are added in hue-harness.
 - `hue-lights` cuts release `v0.1.2` (local publish archive to `~/Downloads`; GitHub upload remains separate).
 
 ## Phase protocol
@@ -38,7 +38,7 @@ Defect logs, appended to and never rewritten:
 Git and release rules:
 
 - Commit locally in each changed repository at the end of each phase after review and defect logging.
-- Only Phase S5 (`libharness` v0.3.31) and Phase U4 (hue-lights v0.1.2) may tag, push, or publish. The user explicitly approved both releases on 2026-12-27 as part of this plan. Uploading the libharness archive to GitHub is approved for Phase S5 only; uploading the hue-lights archive to GitHub remains a separate unapproved step.
+- Only Phase S5 (`libharness` v0.3.32) and Phase U4 (hue-lights v0.1.2) may tag, push, or publish. The user explicitly approved both releases on 2026-12-27 as part of this plan. Uploading the libharness archive to GitHub is approved for Phase S5 only; uploading the hue-lights archive to GitHub remains a separate unapproved step.
 - Never force-push and never rewrite existing history. Never fake a tag or bypass release preflight.
 - Do not add a `WORKSPACE` file. Run no host `tar`, `unzip`, `patch`, `curl`, compiler, or package manager from Bazel actions.
 - Keep all Starlark, Rust, Go, C, and header source files comment-free.
@@ -62,7 +62,7 @@ Settled by design grilling on 2026-12-27 (Q1–Q13), then confirmed by the user.
 | `harness_cli` shares the tool with generic description; output JSON shape is the compatibility contract | Removes the duplicate host tool | Design grilling Q8 |
 | Tool description: `Return build and configuration information for this harness.`; read-only, empty object parameters, `parallel_safe = true` | Generic wording; tool has no side effects | Design grilling Q8 |
 | `hue-harness` passes only `{"version", "commit"}` plus resolved `config_path` now | No extra keys needed yet; mechanism remains available | Design grilling Q10 |
-| Release `libharness` `v0.3.31` (patch) and `hue-lights` `v0.1.2` | Additive ABI change in the v0.3.x line; downstream release after pin | Design grilling Q11, Q12 |
+| Release `libharness` `v0.3.32` (patch) and `hue-lights` `v0.1.2` | Additive ABI change in the v0.3.x line; downstream release after pin | Design grilling Q11, Q12 |
 | Struct layout change requires downstream rebuild against the new header | libharness is statically linked and pinned per release | Design grilling Q13 |
 
 ## Harness phases
@@ -102,12 +102,12 @@ Settled by design grilling on 2026-12-27 (Q1–Q13), then confirmed by the user.
 - [x] S4.3 Update the phase status in the run-local `implementation-plan.md` and the synchronized `docs/plans/2026-12-27-libharness-build-info.md` copy.
 - [x] S4.4 Review and log defects (`S4-NN`, or `No defects found.` with what was checked); commit locally.
 
-### Phase S5: libharness v0.3.31 release and provenance
+### Phase S5: libharness v0.3.32 release and provenance
 
 - [x] S5.1 Confirm release preconditions: clean tree on `main`, remotes synced at HEAD, and the user's release approval recorded in this plan. If a precondition fails, stop with a blocked defect.
-- [ ] S5.2 Follow the `harness-release-workflow` skill: commit, `bazel run //:bump_version -- patch` (or the `harness_bump_patch` tool) to v0.3.31, `bazel build --config=release --jobs=1 //:libharness_linux_aarch64_musl` (and the full release build required by the workflow), and `bazel run --config=release --jobs=1 //:publish`. Do not bypass preflight.
-- [ ] S5.3 Upload `libharness-linux-aarch64-musl-v0.3.31.tar.gz` to the GitHub `v0.3.31` release (approved for this phase) and verify the uploaded asset matches the local archive; record archive SHA-256, `lib/libharness.a` SHA-256, `include/libharness.h` SHA-256, tag commit, asset URL, and publication time.
-- [ ] S5.4 Update harness provenance docs (`README.md`, `AGENTS.md`) from `v0.3.30` to `v0.3.31` and commit locally; record provenance for Phase U1 in the handoff.
+- [x] S5.2 Follow the `harness-release-workflow` skill: commit, `bazel run //:bump_version -- patch` (or the `harness_bump_patch` tool) to v0.3.32, `bazel build --config=release --jobs=1 //:libharness_linux_aarch64_musl` (and the full release build required by the workflow), and `bazel run --config=release --jobs=1 //:publish`. Do not bypass preflight.
+- [x] S5.3 Upload `libharness-linux-aarch64-musl-v0.3.32.tar.gz` to the GitHub `v0.3.32` release (approved for this phase) and verify the uploaded asset matches the local archive; record archive SHA-256, `lib/libharness.a` SHA-256, `include/libharness.h` SHA-256, tag commit, asset URL, and publication time.
+- [x] S5.4 Update harness provenance docs (`README.md`, `AGENTS.md`) from `v0.3.30` to `v0.3.32` and commit locally; record provenance for Phase U1 in the handoff.
 - [x] S5.5 Review and log defects (`S5-NN`, or `No defects found.`); commit locally.
 
 #### Phase S5 blocked outcome (2026-12-27)
@@ -122,9 +122,9 @@ Settled by design grilling on 2026-12-27 (Q1–Q13), then confirmed by the user.
 
 ## Hue-lights phases
 
-### Phase U1: Pin libharness v0.3.31 in hue-lights
+### Phase U1: Pin libharness v0.3.32 in hue-lights
 
-- [ ] U1.1 Update `third_party/libharness/pin.json` with version `0.3.31`, asset name/URL, archive SHA-256, binary SHA-256, and header SHA-256 from Phase S5. Update `third_party/README.md`, `AGENTS.md`, and `tools/smoke/libharness_smoke_test.rs` for the new pinned version, tag commit, and provenance; add a smoke link check for `libharness_config_resolve_path`.
+- [ ] U1.1 Update `third_party/libharness/pin.json` with version `0.3.32`, asset name/URL, archive SHA-256, binary SHA-256, and header SHA-256 from Phase S5. Update `third_party/README.md`, `AGENTS.md`, and `tools/smoke/libharness_smoke_test.rs` for the new pinned version, tag commit, and provenance; add a smoke link check for `libharness_config_resolve_path`.
 - [ ] U1.2 Verify: `bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test //tools/smoke:libharness_smoke_test --jobs=1 --nocache_test_results --test_output=errors`, `bazel build //core/harness:harness --jobs=1`, and lint tests; bootstrap workspace-status once before builds if needed.
 - [ ] U1.3 Review and log defects: review pin hashes against the published release, Bazel-native download rules, docs consistency, comment-free sources, ownership and modes; log `U1-NN`; commit locally.
 
@@ -199,3 +199,7 @@ Settled by design grilling on 2026-12-27 (Q1–Q13), then confirmed by the user.
 - 2026-12-27: Phase U3 blocked. Phase U2 is blocked (`U2-01`, `U2-02`), so the hue-lights build_info implementation is absent (`pin.json` still `0.3.30`; plan-scoped diff is docs-only). Ran the U3.1 gate on the unchanged baseline: `bazel build //... --jobs=1` succeeded, `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors` passed 124/124, and `bazel run //tools:verify --jobs=1` passed. Logged `U3-01` (High, blocked); no Phase U4 work, no push/tag/publish/deploy.
 
 - 2026-12-27: Phase U4 blocked at U4.1. Phase U3 is blocked (`U3-01`) and the plan's hue-lights build_info pin/wiring never landed; local `main` (`192c6ea`) is 7 commits ahead of `origin/main` and `github/main` (`831309f`), so the U4.1 remote-sync precondition fails. Logged `U4-01` and `U4-02` (both High, blocked); no bump, release build, publish, tag, push, or provenance change.
+
+- 2026-12-27: User approved releasing the build_info work as `v0.3.32` (the existing `v0.3.31` tag at `a3464cd` remains untouched). Retargeted Phases S5 and U1 from `v0.3.31` to `v0.3.32`; Phase S4 is complete and the remaining phases are resumed with full verification.
+
+- 2026-12-27: Phase S5 completed and passed its phase gate on the retargeted `v0.3.32` release. Pushed harness `main` (`406137b`) to `origin` and `github`, ran `bazel run //:bump_version -- patch` (`bumping v0.3.31 -> v0.3.32 (patch)`, tag `v0.3.32` pushed to both remotes), ran `bazel build --config=release --jobs=1 //:harness_opencode_arm64_deployment //:libharness_linux_aarch64_musl` (success) and `bazel run --config=release --jobs=1 //:publish` (`/root/Downloads/libharness-linux-aarch64-musl-v0.3.32.tar.gz`, 17,015,699 bytes, SHA-256 `d3dbc5591e9072780050609079dc4d99a0863dd6fbf54819794a0a1e46432aaf`), and published the GitHub release `v0.3.32` (asset digest matches; asset URL `https://github.com/ChronicCmposer/harness/releases/download/v0.3.32/libharness-linux-aarch64-musl-v0.3.32.tar.gz`; published 2026-12-27T20:13:05Z). Archive contents: `lib/libharness.a` SHA-256 `3350c0bb640db45c9b4a06a6a57c811406715c9ed62775d2d1c8ab5188c8bbe3`, `include/libharness.h` SHA-256 `c9a64ec829382fb8da9b2ac50a622fcd50876b1bb899ec27b7f0a18ff6b8de36`, `BUILD-INFO.txt` `GIT_TAG=v0.3.32`/`GIT_COMMIT=406137bbe2a8944de47aa29e9aacb688d24f0a10`; tag commit `406137bbe2a8944de47aa29e9aacb688d24f0a10`. Updated harness README provenance and logged `S5-03` (Info, fixed; resolves historical `S5-01`/`S5-02` by retargeting to the user-approved `v0.3.32` and completing S4). Harness commit `4aad91c`; no open Critical or High defect from Phase S5.
