@@ -14,6 +14,14 @@ pub struct MutationResult<S> {
 }
 
 impl<S> MutationResult<S> {
+    pub fn new(resource_id: ResourceId, resource_type: ResourceType, state: S) -> Self {
+        Self {
+            resource_id,
+            resource_type,
+            state,
+        }
+    }
+
     pub fn resource_id(&self) -> &ResourceId {
         &self.resource_id
     }

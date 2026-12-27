@@ -1,12 +1,65 @@
 use libhue::MAX_RESOURCE_ID_LEN;
-use serde_json::{Value, json};
+use libhue::state::{
+    AlertAction, BRIGHTNESS_MAX, BRIGHTNESS_MIN, DeltaAction, Effect, GRADIENT_POINTS_MAX,
+    GRADIENT_POINTS_MIN, GradientMode, MIREK_MAX, MIREK_MIN, RecallAction, SIGNALING_COLORS_MAX,
+    SIGNALING_COLORS_MIN, SIGNALING_DURATION_MAX_MS, SPEED_MAX, SPEED_MIN, Signal, XY_MAX, XY_MIN,
+};
+use serde_json::{Map, Value, json};
 
 pub const BRIDGE_INFO_TOOL: &str = "hue_bridge_info";
 pub const LIST_LIGHTS_TOOL: &str = "hue_list_lights";
 pub const GET_LIGHT_TOOL: &str = "hue_get_light";
+pub const SET_LIGHT_TOOL: &str = "hue_set_light";
 pub const LIST_GROUPS_TOOL: &str = "hue_list_groups";
 pub const GET_GROUP_TOOL: &str = "hue_get_group";
+pub const SET_GROUP_TOOL: &str = "hue_set_group";
 pub const LIST_SCENES_TOOL: &str = "hue_list_scenes";
+pub const RECALL_SCENE_TOOL: &str = "hue_recall_scene";
+
+pub(crate) const DELTA_ACTION_VARIANTS: &[(&str, DeltaAction)] = &[
+    ("up", DeltaAction::Up),
+    ("down", DeltaAction::Down),
+    ("stop", DeltaAction::Stop),
+];
+
+pub(crate) const GRADIENT_MODE_VARIANTS: &[(&str, GradientMode)] = &[
+    ("interpolated_palette", GradientMode::InterpolatedPalette),
+    (
+        "interpolated_palette_mirrored",
+        GradientMode::InterpolatedPaletteMirrored,
+    ),
+    ("random_pixelated", GradientMode::RandomPixelated),
+    ("segmented_palette", GradientMode::SegmentedPalette),
+];
+
+pub(crate) const EFFECT_VARIANTS: &[(&str, Effect)] = &[
+    ("prism", Effect::Prism),
+    ("opal", Effect::Opal),
+    ("glisten", Effect::Glisten),
+    ("sparkle", Effect::Sparkle),
+    ("fire", Effect::Fire),
+    ("candle", Effect::Candle),
+    ("no_effect", Effect::NoEffect),
+    ("underwater", Effect::Underwater),
+    ("cosmos", Effect::Cosmos),
+    ("sunbeam", Effect::Sunbeam),
+    ("enchant", Effect::Enchant),
+];
+
+pub(crate) const ALERT_ACTION_VARIANTS: &[(&str, AlertAction)] = &[("breathe", AlertAction::Breathe)];
+
+pub(crate) const SIGNAL_VARIANTS: &[(&str, Signal)] = &[
+    ("no_signal", Signal::NoSignal),
+    ("on_off", Signal::OnOff),
+    ("on_off_color", Signal::OnOffColor),
+    ("alternating", Signal::Alternating),
+];
+
+pub(crate) const RECALL_ACTION_VARIANTS: &[(&str, RecallAction)] = &[
+    ("active", RecallAction::Active),
+    ("dynamic_palette", RecallAction::DynamicPalette),
+    ("static", RecallAction::Static),
+];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolDefinition {
@@ -48,6 +101,10 @@ impl ToolDefinition {
     }
 }
 
+fn variant_names<'a, T>(variants: &'a [(&'a str, T)]) -> Vec<&'a str> {
+    variants.iter().map(|(name, _)| *name).collect()
+}
+
 fn no_arguments_schema() -> Value {
     json!({
         "type": "object",
@@ -56,19 +113,321 @@ fn no_arguments_schema() -> Value {
     })
 }
 
+fn id_property(description: &str) -> Value {
+    json!({
+        "type": "string",
+        "description": description,
+        "minLength": 1,
+        "maxLength": MAX_RESOURCE_ID_LEN,
+        "pattern": "^[A-Za-z0-9_-]+$",
+    })
+}
+
 fn id_arguments_schema(description: &str) -> Value {
     json!({
         "type": "object",
         "properties": {
-            "id": {
-                "type": "string",
-                "description": description,
-                "minLength": 1,
-                "maxLength": MAX_RESOURCE_ID_LEN,
-                "pattern": "^[A-Za-z0-9_-]+$",
-            }
+            "id": id_property(description),
         },
         "required": ["id"],
+        "additionalProperties": false,
+    })
+}
+
+fn mutation_arguments_schema(id_description: &str, field: &str, field_schema: Value) -> Value {
+    let mut properties = Map::new();
+    properties.insert("id".to_owned(), id_property(id_description));
+    properties.insert(field.to_owned(), field_schema);
+    json!({
+        "type": "object",
+        "properties": Value::Object(properties),
+        "required": ["id", field],
+        "additionalProperties": false,
+    })
+}
+
+fn on_state_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Turn the light on or off.",
+        "properties": {
+            "on": {
+                "type": "boolean",
+                "description": "True to turn on, false to turn off.",
+            }
+        },
+        "required": ["on"],
+        "additionalProperties": false,
+    })
+}
+
+fn dimming_state_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "brightness": {
+                "type": "number",
+                "description": "Brightness percentage.",
+                "minimum": BRIGHTNESS_MIN,
+                "maximum": BRIGHTNESS_MAX,
+            }
+        },
+        "required": ["brightness"],
+        "additionalProperties": false,
+    })
+}
+
+fn dimming_delta_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Relative brightness change.",
+        "properties": {
+            "action": {
+                "type": "string",
+                "description": "Direction of the brightness change.",
+                "enum": variant_names(DELTA_ACTION_VARIANTS),
+            },
+            "brightness_delta": {
+                "type": "number",
+                "description": "Brightness change percentage.",
+                "minimum": BRIGHTNESS_MIN,
+                "maximum": BRIGHTNESS_MAX,
+            },
+        },
+        "required": ["action"],
+        "additionalProperties": false,
+    })
+}
+
+fn xy_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "x": {
+                "type": "number",
+                "minimum": XY_MIN,
+                "maximum": XY_MAX,
+            },
+            "y": {
+                "type": "number",
+                "minimum": XY_MIN,
+                "maximum": XY_MAX,
+            },
+        },
+        "required": ["x", "y"],
+        "additionalProperties": false,
+    })
+}
+
+fn color_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Color in CIE xy coordinates.",
+        "properties": {
+            "xy": xy_schema(),
+        },
+        "required": ["xy"],
+        "additionalProperties": false,
+    })
+}
+
+fn color_temperature_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "mirek": {
+                "type": "integer",
+                "description": "Color temperature in mirek.",
+                "minimum": MIREK_MIN,
+                "maximum": MIREK_MAX,
+            }
+        },
+        "required": ["mirek"],
+        "additionalProperties": false,
+    })
+}
+
+fn gradient_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Light gradient with two to five color points.",
+        "properties": {
+            "points": {
+                "type": "array",
+                "minItems": GRADIENT_POINTS_MIN,
+                "maxItems": GRADIENT_POINTS_MAX,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "color": color_schema(),
+                    },
+                    "required": ["color"],
+                    "additionalProperties": false,
+                },
+            },
+            "mode": {
+                "type": "string",
+                "enum": variant_names(GRADIENT_MODE_VARIANTS),
+            },
+        },
+        "required": ["points"],
+        "additionalProperties": false,
+    })
+}
+
+fn effects_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "effect": {
+                "type": "string",
+                "description": "Light effect name.",
+                "enum": variant_names(EFFECT_VARIANTS),
+            }
+        },
+        "required": ["effect"],
+        "additionalProperties": false,
+    })
+}
+
+fn alert_state_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "description": "Alert pattern.",
+                "enum": variant_names(ALERT_ACTION_VARIANTS),
+            }
+        },
+        "required": ["action"],
+        "additionalProperties": false,
+    })
+}
+
+fn light_dynamics_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Transition timing in milliseconds and transition speed.",
+        "properties": {
+            "duration": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": u32::MAX,
+            },
+            "speed": {
+                "type": "number",
+                "minimum": SPEED_MIN,
+                "maximum": SPEED_MAX,
+            },
+        },
+        "minProperties": 1,
+        "additionalProperties": false,
+    })
+}
+
+fn grouped_dynamics_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Transition duration in milliseconds. Grouped lights support duration only.",
+        "properties": {
+            "duration": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": u32::MAX,
+            }
+        },
+        "required": ["duration"],
+        "additionalProperties": false,
+    })
+}
+
+fn signaling_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Temporary signaling animation.",
+        "properties": {
+            "signal": {
+                "type": "string",
+                "description": "Signal pattern.",
+                "enum": variant_names(SIGNAL_VARIANTS),
+            },
+            "duration": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": SIGNALING_DURATION_MAX_MS,
+            },
+            "color": {
+                "type": "array",
+                "description": "One or two signal colors.",
+                "minItems": SIGNALING_COLORS_MIN,
+                "maxItems": SIGNALING_COLORS_MAX,
+                "items": color_schema(),
+            },
+        },
+        "required": ["signal"],
+        "additionalProperties": false,
+    })
+}
+
+fn light_state_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Writable light state. Set at least one field; omitted fields stay unchanged. dimming and dimming_delta are mutually exclusive; color and color_temperature are mutually exclusive.",
+        "properties": {
+            "on": on_state_schema(),
+            "dimming": dimming_state_schema(),
+            "dimming_delta": dimming_delta_schema(),
+            "color": color_schema(),
+            "color_temperature": color_temperature_schema(),
+            "gradient": gradient_schema(),
+            "effects": effects_schema(),
+            "alert": alert_state_schema(),
+            "dynamics": light_dynamics_schema(),
+            "signaling": signaling_schema(),
+        },
+        "minProperties": 1,
+        "additionalProperties": false,
+    })
+}
+
+fn grouped_light_state_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Writable grouped-light state. Set at least one field; omitted fields stay unchanged. dimming and dimming_delta are mutually exclusive; color and color_temperature are mutually exclusive; dynamics supports duration only.",
+        "properties": {
+            "on": on_state_schema(),
+            "dimming": dimming_state_schema(),
+            "dimming_delta": dimming_delta_schema(),
+            "color": color_schema(),
+            "color_temperature": color_temperature_schema(),
+            "alert": alert_state_schema(),
+            "dynamics": grouped_dynamics_schema(),
+            "signaling": signaling_schema(),
+        },
+        "minProperties": 1,
+        "additionalProperties": false,
+    })
+}
+
+fn scene_recall_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Scene recall action with optional duration in milliseconds and optional dimming brightness.",
+        "properties": {
+            "action": {
+                "type": "string",
+                "description": "Recall mode.",
+                "enum": variant_names(RECALL_ACTION_VARIANTS),
+            },
+            "duration": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": u32::MAX,
+            },
+            "dimming": dimming_state_schema(),
+        },
+        "required": ["action"],
         "additionalProperties": false,
     })
 }
@@ -91,6 +450,11 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             id_arguments_schema("The Hue light resource ID."),
         ),
         ToolDefinition::new(
+            SET_LIGHT_TOOL,
+            "Set writable state on a Hue light by resource ID. Provide at least one state field.",
+            mutation_arguments_schema("The Hue light resource ID.", "state", light_state_schema()),
+        ),
+        ToolDefinition::new(
             LIST_GROUPS_TOOL,
             "List all unified Hue rooms and zones with member light IDs and grouped-light state.",
             no_arguments_schema(),
@@ -101,9 +465,27 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             id_arguments_schema("The Hue room or zone resource ID."),
         ),
         ToolDefinition::new(
+            SET_GROUP_TOOL,
+            "Set writable state on a Hue grouped light by grouped-light resource ID; use the id reported in grouped_light of hue_list_groups or hue_get_group.",
+            mutation_arguments_schema(
+                "The Hue grouped-light resource ID.",
+                "state",
+                grouped_light_state_schema(),
+            ),
+        ),
+        ToolDefinition::new(
             LIST_SCENES_TOOL,
             "List all Hue scenes with their group and action definitions.",
             no_arguments_schema(),
+        ),
+        ToolDefinition::new(
+            RECALL_SCENE_TOOL,
+            "Recall a Hue scene by scene resource ID with an optional duration in milliseconds and optional dimming brightness.",
+            mutation_arguments_schema(
+                "The Hue scene resource ID.",
+                "recall",
+                scene_recall_schema(),
+            ),
         ),
     ]
 }

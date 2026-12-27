@@ -2,19 +2,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::HueError;
 
-const BRIGHTNESS_MIN: f64 = 0.0;
-const BRIGHTNESS_MAX: f64 = 100.0;
-const XY_MIN: f64 = 0.0;
-const XY_MAX: f64 = 1.0;
-const MIREK_MIN: u16 = 153;
-const MIREK_MAX: u16 = 500;
-const SPEED_MIN: f64 = 0.0;
-const SPEED_MAX: f64 = 1.0;
-const GRADIENT_POINTS_MIN: usize = 2;
-const GRADIENT_POINTS_MAX: usize = 5;
-const SIGNALING_DURATION_MAX_MS: u32 = 65_534_000;
-const SIGNALING_COLORS_MIN: usize = 1;
-const SIGNALING_COLORS_MAX: usize = 2;
+pub const BRIGHTNESS_MIN: f64 = 0.0;
+pub const BRIGHTNESS_MAX: f64 = 100.0;
+pub const XY_MIN: f64 = 0.0;
+pub const XY_MAX: f64 = 1.0;
+pub const MIREK_MIN: u16 = 153;
+pub const MIREK_MAX: u16 = 500;
+pub const SPEED_MIN: f64 = 0.0;
+pub const SPEED_MAX: f64 = 1.0;
+pub const GRADIENT_POINTS_MIN: usize = 2;
+pub const GRADIENT_POINTS_MAX: usize = 5;
+pub const SIGNALING_DURATION_MAX_MS: u32 = 65_534_000;
+pub const SIGNALING_COLORS_MIN: usize = 1;
+pub const SIGNALING_COLORS_MAX: usize = 2;
 
 fn validate_number(name: &str, value: f64, min: f64, max: f64) -> Result<(), HueError> {
     if value >= min && value <= max {

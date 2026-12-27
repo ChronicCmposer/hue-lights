@@ -6,8 +6,12 @@ package(default_visibility = ["//visibility:public"])
 rust_library(
     name = "tools",
     srcs = [
+        "src/arguments.rs",
         "src/backend.rs",
+        "src/execute.rs",
         "src/lib.rs",
+        "src/mutation_tools.rs",
+        "src/outcome.rs",
         "src/read_tools.rs",
         "src/schema.rs",
     ],
@@ -26,6 +30,19 @@ rust_test(
     srcs = ["tests/read_tools_test.rs"],
     crate_name = "read_tools_test",
     crate_root = "tests/read_tools_test.rs",
+    edition = "2024",
+    deps = [
+        ":tools",
+        "//core/libhue:libhue",
+        "//third_party/serde_json:serde_json",
+    ],
+)
+
+rust_test(
+    name = "mutation_tools_test",
+    srcs = ["tests/mutation_tools_test.rs"],
+    crate_name = "mutation_tools_test",
+    crate_root = "tests/mutation_tools_test.rs",
     edition = "2024",
     deps = [
         ":tools",

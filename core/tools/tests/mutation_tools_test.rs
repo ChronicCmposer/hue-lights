@@ -1,0 +1,1438 @@
+use std::sync::Mutex;
+
+use hue_tools::{
+    BRIDGE_INFO_TOOL, GET_GROUP_TOOL, GET_LIGHT_TOOL, HueBackend, HueResult, LIST_GROUPS_TOOL,
+    LIST_LIGHTS_TOOL, LIST_SCENES_TOOL, RECALL_SCENE_TOOL, SET_GROUP_TOOL, SET_LIGHT_TOOL,
+    ToolDefinition, ToolOutcome, execute_tool, execute_tool_json, tool_definitions,
+};
+use libhue::state::{
+    BRIGHTNESS_MAX, BRIGHTNESS_MIN, GRADIENT_POINTS_MAX, GRADIENT_POINTS_MIN, MIREK_MAX, MIREK_MIN,
+    SIGNALING_COLORS_MAX, SIGNALING_COLORS_MIN, SIGNALING_DURATION_MAX_MS, SPEED_MAX, SPEED_MIN,
+    XY_MAX, XY_MIN,
+};
+use libhue::{
+    BridgeResource, GroupView, GroupedLightState, HueError, LightResource, LightState,
+    MAX_RESOURCE_ID_LEN, MutationResult, ResourceId, ResourceType, SceneRecall, SceneResource,
+};
+use serde_json::{Map, Value, json};
+
+#[derive(Debug, Clone, PartialEq)]
+enum RecordedCall {
+    SetLight { id: String, state: Value },
+    SetGroup { id: String, state: Value },
+    RecallScene { id: String, recall: Value },
+}
+
+struct FakeBackend {
+    set_light_error: Option<HueError>,
+    set_group_error: Option<HueError>,
+    recall_scene_error: Option<HueError>,
+    calls: Mutex<Vec<RecordedCall>>,
+}
+
+impl FakeBackend {
+    fn new() -> Self {
+        Self {
+            set_light_error: None,
+            set_group_error: None,
+            recall_scene_error: None,
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn record(&self, call: RecordedCall) {
+        self.calls.lock().expect("calls lock").push(call);
+    }
+
+    fn calls(&self) -> Vec<RecordedCall> {
+        self.calls.lock().expect("calls lock").clone()
+    }
+}
+
+impl HueBackend for FakeBackend {
+    fn bridge_info(&self) -> HueResult<BridgeResource> {
+        Err(HueError::validation("read tools are not used in mutation tests"))
+    }
+
+    fn list_lights(&self) -> HueResult<Vec<LightResource>> {
+        Err(HueError::validation("read tools are not used in mutation tests"))
+    }
+
+    fn get_light(&self, _id: &ResourceId) -> HueResult<LightResource> {
+        Err(HueError::validation("read tools are not used in mutation tests"))
+    }
+
+    fn list_groups(&self) -> HueResult<Vec<GroupView>> {
+        Err(HueError::validation("read tools are not used in mutation tests"))
+    }
+
+    fn get_group(&self, _id: &ResourceId) -> HueResult<GroupView> {
+        Err(HueError::validation("read tools are not used in mutation tests"))
+    }
+
+    fn list_scenes(&self) -> HueResult<Vec<SceneResource>> {
+        Err(HueError::validation("read tools are not used in mutation tests"))
+    }
+
+    fn set_light(
+        &self,
+        id: &ResourceId,
+        state: &LightState,
+    ) -> HueResult<MutationResult<LightState>> {
+        let payload = serde_json::to_value(state).expect("light state json");
+        self.record(RecordedCall::SetLight {
+            id: id.as_str().to_owned(),
+            state: payload,
+        });
+        if let Some(error) = &self.set_light_error {
+            return Err(error.clone());
+        }
+        Ok(MutationResult::new(
+            id.clone(),
+            ResourceType::Light,
+            state.clone(),
+        ))
+    }
+
+    fn set_group(
+        &self,
+        grouped_light_id: &ResourceId,
+        state: &GroupedLightState,
+    ) -> HueResult<MutationResult<GroupedLightState>> {
+        let payload = serde_json::to_value(state).expect("grouped light state json");
+        self.record(RecordedCall::SetGroup {
+            id: grouped_light_id.as_str().to_owned(),
+            state: payload,
+        });
+        if let Some(error) = &self.set_group_error {
+            return Err(error.clone());
+        }
+        Ok(MutationResult::new(
+            grouped_light_id.clone(),
+            ResourceType::GroupedLight,
+            state.clone(),
+        ))
+    }
+
+    fn recall_scene(
+        &self,
+        scene_id: &ResourceId,
+        recall: &SceneRecall,
+    ) -> HueResult<MutationResult<SceneRecall>> {
+        let payload = serde_json::to_value(recall).expect("scene recall json");
+        self.record(RecordedCall::RecallScene {
+            id: scene_id.as_str().to_owned(),
+            recall: payload,
+        });
+        if let Some(error) = &self.recall_scene_error {
+            return Err(error.clone());
+        }
+        Ok(MutationResult::new(
+            scene_id.clone(),
+            ResourceType::Scene,
+            *recall,
+        ))
+    }
+}
+
+fn definition(name: &str) -> ToolDefinition {
+    tool_definitions()
+        .into_iter()
+        .find(|definition| definition.name() == name)
+        .expect("tool definition")
+}
+
+fn sorted_keys(value: &Value) -> Vec<String> {
+    let mut keys: Vec<String> = value
+        .as_object()
+        .expect("object value")
+        .keys()
+        .cloned()
+        .collect();
+    keys.sort();
+    keys
+}
+
+fn sorted(keys: &[&str]) -> Vec<String> {
+    let mut keys: Vec<String> = keys.iter().map(|key| (*key).to_owned()).collect();
+    keys.sort();
+    keys
+}
+
+fn outcome_json(outcome: &ToolOutcome) -> Value {
+    serde_json::from_str(outcome.content()).expect("tool outcome json")
+}
+
+fn assert_success(outcome: &ToolOutcome) -> Value {
+    assert!(
+        !outcome.is_error(),
+        "unexpected error outcome: {}",
+        outcome.content()
+    );
+    let value = outcome_json(outcome);
+    assert_eq!(value.get("ok"), Some(&Value::Bool(true)));
+    value
+}
+
+fn assert_error(outcome: &ToolOutcome, category: &str, message: &str) {
+    assert!(
+        outcome.is_error(),
+        "expected error outcome, got {}",
+        outcome.content()
+    );
+    assert_eq!(
+        outcome_json(outcome),
+        json!({
+            "ok": false,
+            "error": {
+                "category": category,
+                "message": message,
+            }
+        })
+    );
+}
+
+fn gradient_points(count: usize) -> Vec<Value> {
+    (0..count)
+        .map(|_| json!({"color": {"xy": {"x": 0.1, "y": 0.2}}}))
+        .collect()
+}
+
+fn request(id: Value, field: &str, payload: Value) -> Value {
+    let mut map = Map::new();
+    map.insert("id".to_owned(), id);
+    map.insert(field.to_owned(), payload);
+    Value::Object(map)
+}
+
+fn valid_payload(tool: &str) -> (&'static str, Value) {
+    match tool {
+        SET_LIGHT_TOOL => ("state", json!({"on": {"on": true}})),
+        SET_GROUP_TOOL => ("state", json!({"on": {"on": false}})),
+        RECALL_SCENE_TOOL => ("recall", json!({"action": "active"})),
+        _ => panic!("not a mutation tool: {tool}"),
+    }
+}
+
+fn assert_color_schema(schema: &Value, context: &str) {
+    assert_eq!(schema["type"], "object", "{context}");
+    assert_eq!(schema["additionalProperties"], false, "{context}");
+    assert_eq!(schema["required"], json!(["xy"]), "{context}");
+    let xy = &schema["properties"]["xy"];
+    assert_eq!(xy["type"], "object", "{context}");
+    assert_eq!(xy["additionalProperties"], false, "{context}");
+    assert_eq!(xy["required"], json!(["x", "y"]), "{context}");
+    assert_eq!(xy["properties"]["x"]["type"], "number", "{context}");
+    assert_eq!(xy["properties"]["x"]["minimum"], json!(XY_MIN), "{context}");
+    assert_eq!(xy["properties"]["x"]["maximum"], json!(XY_MAX), "{context}");
+    assert_eq!(xy["properties"]["y"]["type"], "number", "{context}");
+    assert_eq!(xy["properties"]["y"]["minimum"], json!(XY_MIN), "{context}");
+    assert_eq!(xy["properties"]["y"]["maximum"], json!(XY_MAX), "{context}");
+}
+
+fn assert_dimming_schema(schema: &Value, context: &str) {
+    assert_eq!(schema["type"], "object", "{context}");
+    assert_eq!(schema["additionalProperties"], false, "{context}");
+    assert_eq!(schema["required"], json!(["brightness"]), "{context}");
+    let brightness = &schema["properties"]["brightness"];
+    assert_eq!(brightness["type"], "number", "{context}");
+    assert_eq!(brightness["minimum"], json!(BRIGHTNESS_MIN), "{context}");
+    assert_eq!(brightness["maximum"], json!(BRIGHTNESS_MAX), "{context}");
+}
+
+#[test]
+fn tool_definitions_expose_nine_tools_in_resource_order() {
+    let definitions = tool_definitions();
+    let names: Vec<&str> = definitions.iter().map(ToolDefinition::name).collect();
+    assert_eq!(
+        names,
+        vec![
+            BRIDGE_INFO_TOOL,
+            LIST_LIGHTS_TOOL,
+            GET_LIGHT_TOOL,
+            SET_LIGHT_TOOL,
+            LIST_GROUPS_TOOL,
+            GET_GROUP_TOOL,
+            SET_GROUP_TOOL,
+            LIST_SCENES_TOOL,
+            RECALL_SCENE_TOOL,
+        ]
+    );
+    for definition in &definitions {
+        let wire = definition.to_json();
+        assert_eq!(wire["type"], "function");
+        let function = wire["function"].as_object().expect("function object");
+        assert_eq!(function.len(), 3);
+        assert_eq!(function["name"], definition.name());
+        assert_eq!(function["description"], definition.description());
+        assert_eq!(function["parameters"], *definition.parameters());
+        assert!(!definition.description().is_empty());
+        let parameters = definition.parameters();
+        assert_eq!(parameters["type"], "object");
+        assert_eq!(parameters["additionalProperties"], false);
+    }
+}
+
+#[test]
+fn mutation_schemas_require_id_and_payload_object() {
+    for (tool, field) in [
+        (SET_LIGHT_TOOL, "state"),
+        (SET_GROUP_TOOL, "state"),
+        (RECALL_SCENE_TOOL, "recall"),
+    ] {
+        let parameters = definition(tool).parameters().clone();
+        assert_eq!(parameters["type"], "object");
+        assert_eq!(parameters["additionalProperties"], false);
+        assert_eq!(parameters["required"], json!(["id", field]));
+        assert_eq!(sorted_keys(&parameters["properties"]), sorted(&["id", field]));
+        let id = &parameters["properties"]["id"];
+        assert_eq!(id["type"], "string");
+        assert_eq!(id["minLength"], 1);
+        assert_eq!(id["maxLength"], MAX_RESOURCE_ID_LEN);
+        assert_eq!(id["pattern"], "^[A-Za-z0-9_-]+$");
+        let payload = &parameters["properties"][field];
+        assert_eq!(payload["type"], "object");
+        assert_eq!(payload["additionalProperties"], false);
+    }
+}
+
+#[test]
+fn set_light_schema_covers_every_writable_state_field() {
+    let parameters = definition(SET_LIGHT_TOOL).parameters().clone();
+    let state = &parameters["properties"]["state"];
+    assert_eq!(state["type"], "object");
+    assert_eq!(state["additionalProperties"], false);
+    assert_eq!(state["minProperties"], 1);
+    let properties = &state["properties"];
+    assert_eq!(
+        sorted_keys(properties),
+        sorted(&[
+            "on",
+            "dimming",
+            "dimming_delta",
+            "color",
+            "color_temperature",
+            "gradient",
+            "effects",
+            "alert",
+            "dynamics",
+            "signaling",
+        ])
+    );
+
+    let on = &properties["on"];
+    assert_eq!(on["type"], "object");
+    assert_eq!(on["additionalProperties"], false);
+    assert_eq!(on["required"], json!(["on"]));
+    assert_eq!(on["properties"]["on"]["type"], "boolean");
+
+    assert_dimming_schema(&properties["dimming"], "dimming");
+
+    let delta = &properties["dimming_delta"];
+    assert_eq!(delta["type"], "object");
+    assert_eq!(delta["additionalProperties"], false);
+    assert_eq!(delta["required"], json!(["action"]));
+    assert_eq!(delta["properties"]["action"]["type"], "string");
+    assert_eq!(delta["properties"]["action"]["enum"], json!(["up", "down", "stop"]));
+    assert_eq!(delta["properties"]["brightness_delta"]["type"], "number");
+    assert_eq!(delta["properties"]["brightness_delta"]["minimum"], json!(BRIGHTNESS_MIN));
+    assert_eq!(delta["properties"]["brightness_delta"]["maximum"], json!(BRIGHTNESS_MAX));
+
+    assert_color_schema(&properties["color"], "color");
+
+    let color_temperature = &properties["color_temperature"];
+    assert_eq!(color_temperature["type"], "object");
+    assert_eq!(color_temperature["additionalProperties"], false);
+    assert_eq!(color_temperature["required"], json!(["mirek"]));
+    assert_eq!(color_temperature["properties"]["mirek"]["type"], "integer");
+    assert_eq!(color_temperature["properties"]["mirek"]["minimum"], json!(MIREK_MIN));
+    assert_eq!(color_temperature["properties"]["mirek"]["maximum"], json!(MIREK_MAX));
+
+    let gradient = &properties["gradient"];
+    assert_eq!(gradient["type"], "object");
+    assert_eq!(gradient["additionalProperties"], false);
+    assert_eq!(gradient["required"], json!(["points"]));
+    let points = &gradient["properties"]["points"];
+    assert_eq!(points["type"], "array");
+    assert_eq!(points["minItems"], GRADIENT_POINTS_MIN);
+    assert_eq!(points["maxItems"], GRADIENT_POINTS_MAX);
+    assert_eq!(points["items"]["type"], "object");
+    assert_eq!(points["items"]["additionalProperties"], false);
+    assert_eq!(points["items"]["required"], json!(["color"]));
+    assert_color_schema(&points["items"]["properties"]["color"], "gradient point color");
+    assert_eq!(
+        gradient["properties"]["mode"]["type"],
+        "string"
+    );
+    assert_eq!(
+        gradient["properties"]["mode"]["enum"],
+        json!([
+            "interpolated_palette",
+            "interpolated_palette_mirrored",
+            "random_pixelated",
+            "segmented_palette",
+        ])
+    );
+
+    let effects = &properties["effects"];
+    assert_eq!(effects["type"], "object");
+    assert_eq!(effects["additionalProperties"], false);
+    assert_eq!(effects["required"], json!(["effect"]));
+    assert_eq!(effects["properties"]["effect"]["type"], "string");
+    assert_eq!(
+        effects["properties"]["effect"]["enum"],
+        json!([
+            "prism",
+            "opal",
+            "glisten",
+            "sparkle",
+            "fire",
+            "candle",
+            "no_effect",
+            "underwater",
+            "cosmos",
+            "sunbeam",
+            "enchant",
+        ])
+    );
+
+    let alert = &properties["alert"];
+    assert_eq!(alert["type"], "object");
+    assert_eq!(alert["additionalProperties"], false);
+    assert_eq!(alert["required"], json!(["action"]));
+    assert_eq!(alert["properties"]["action"]["enum"], json!(["breathe"]));
+
+    let dynamics = &properties["dynamics"];
+    assert_eq!(dynamics["type"], "object");
+    assert_eq!(dynamics["additionalProperties"], false);
+    assert_eq!(dynamics["minProperties"], 1);
+    assert_eq!(dynamics["properties"]["duration"]["type"], "integer");
+    assert_eq!(dynamics["properties"]["duration"]["minimum"], json!(0));
+    assert_eq!(dynamics["properties"]["duration"]["maximum"], json!(u32::MAX));
+    assert_eq!(dynamics["properties"]["speed"]["type"], "number");
+    assert_eq!(dynamics["properties"]["speed"]["minimum"], json!(SPEED_MIN));
+    assert_eq!(dynamics["properties"]["speed"]["maximum"], json!(SPEED_MAX));
+
+    let signaling = &properties["signaling"];
+    assert_eq!(signaling["type"], "object");
+    assert_eq!(signaling["additionalProperties"], false);
+    assert_eq!(signaling["required"], json!(["signal"]));
+    assert_eq!(signaling["properties"]["signal"]["type"], "string");
+    assert_eq!(
+        signaling["properties"]["signal"]["enum"],
+        json!(["no_signal", "on_off", "on_off_color", "alternating"])
+    );
+    assert_eq!(signaling["properties"]["duration"]["type"], "integer");
+    assert_eq!(signaling["properties"]["duration"]["minimum"], json!(0));
+    assert_eq!(
+        signaling["properties"]["duration"]["maximum"],
+        json!(SIGNALING_DURATION_MAX_MS)
+    );
+    let signal_color = &signaling["properties"]["color"];
+    assert_eq!(signal_color["type"], "array");
+    assert_eq!(signal_color["minItems"], SIGNALING_COLORS_MIN);
+    assert_eq!(signal_color["maxItems"], SIGNALING_COLORS_MAX);
+    assert_color_schema(&signal_color["items"], "signaling color");
+}
+
+#[test]
+fn set_group_schema_omits_light_only_fields_and_mirrors_bounds() {
+    let parameters = definition(SET_GROUP_TOOL).parameters().clone();
+    let state = &parameters["properties"]["state"];
+    assert_eq!(state["type"], "object");
+    assert_eq!(state["additionalProperties"], false);
+    assert_eq!(state["minProperties"], 1);
+    let properties = &state["properties"];
+    assert_eq!(
+        sorted_keys(properties),
+        sorted(&[
+            "on",
+            "dimming",
+            "dimming_delta",
+            "color",
+            "color_temperature",
+            "alert",
+            "dynamics",
+            "signaling",
+        ])
+    );
+    assert_dimming_schema(&properties["dimming"], "group dimming");
+    assert_color_schema(&properties["color"], "group color");
+    assert_eq!(
+        properties["color_temperature"]["properties"]["mirek"]["minimum"],
+        json!(MIREK_MIN)
+    );
+    assert_eq!(
+        properties["color_temperature"]["properties"]["mirek"]["maximum"],
+        json!(MIREK_MAX)
+    );
+    let dynamics = &properties["dynamics"];
+    assert_eq!(dynamics["type"], "object");
+    assert_eq!(dynamics["additionalProperties"], false);
+    assert_eq!(dynamics["required"], json!(["duration"]));
+    assert_eq!(sorted_keys(&dynamics["properties"]), vec!["duration".to_owned()]);
+    assert_eq!(dynamics["properties"]["duration"]["type"], "integer");
+    assert_eq!(dynamics["properties"]["duration"]["minimum"], json!(0));
+    assert_eq!(dynamics["properties"]["duration"]["maximum"], json!(u32::MAX));
+    assert_eq!(
+        properties["signaling"]["properties"]["signal"]["enum"],
+        json!(["no_signal", "on_off", "on_off_color", "alternating"])
+    );
+    assert_eq!(
+        properties["signaling"]["properties"]["duration"]["maximum"],
+        json!(SIGNALING_DURATION_MAX_MS)
+    );
+}
+
+#[test]
+fn recall_scene_schema_mirrors_recall_surface() {
+    let parameters = definition(RECALL_SCENE_TOOL).parameters().clone();
+    let recall = &parameters["properties"]["recall"];
+    assert_eq!(recall["type"], "object");
+    assert_eq!(recall["additionalProperties"], false);
+    assert_eq!(recall["required"], json!(["action"]));
+    assert_eq!(
+        sorted_keys(&recall["properties"]),
+        sorted(&["action", "duration", "dimming"])
+    );
+    assert_eq!(recall["properties"]["action"]["type"], "string");
+    assert_eq!(
+        recall["properties"]["action"]["enum"],
+        json!(["active", "dynamic_palette", "static"])
+    );
+    assert_eq!(recall["properties"]["duration"]["type"], "integer");
+    assert_eq!(recall["properties"]["duration"]["minimum"], json!(0));
+    assert_eq!(recall["properties"]["duration"]["maximum"], json!(u32::MAX));
+    assert_dimming_schema(&recall["properties"]["dimming"], "recall dimming");
+}
+
+#[test]
+fn set_light_accepts_each_writable_field_and_serializes_only_requested_state() {
+    let cases: Vec<(Value, Value)> = vec![
+        (
+            json!({"on": {"on": true}}),
+            json!({"on": {"on": true}}),
+        ),
+        (
+            json!({"dimming": {"brightness": 42.5}}),
+            json!({"dimming": {"brightness": 42.5}}),
+        ),
+        (
+            json!({"dimming_delta": {"action": "up", "brightness_delta": 10.0}}),
+            json!({"dimming_delta": {"action": "up", "brightness_delta": 10.0}}),
+        ),
+        (
+            json!({"color": {"xy": {"x": 0.3, "y": 0.4}}}),
+            json!({"color": {"xy": {"x": 0.3, "y": 0.4}}}),
+        ),
+        (
+            json!({"color_temperature": {"mirek": 300}}),
+            json!({"color_temperature": {"mirek": 300}}),
+        ),
+        (
+            json!({
+                "gradient": {
+                    "points": [
+                        {"color": {"xy": {"x": 0.1, "y": 0.2}}},
+                        {"color": {"xy": {"x": 0.8, "y": 0.9}}},
+                    ],
+                    "mode": "segmented_palette",
+                }
+            }),
+            json!({
+                "gradient": {
+                    "points": [
+                        {"color": {"xy": {"x": 0.1, "y": 0.2}}},
+                        {"color": {"xy": {"x": 0.8, "y": 0.9}}},
+                    ],
+                    "mode": "segmented_palette",
+                }
+            }),
+        ),
+        (
+            json!({"effects": {"effect": "prism"}}),
+            json!({"effects": {"effect": "prism"}}),
+        ),
+        (
+            json!({"alert": {"action": "breathe"}}),
+            json!({"alert": {"action": "breathe"}}),
+        ),
+        (
+            json!({"dynamics": {"duration": 1000, "speed": 0.5}}),
+            json!({"dynamics": {"duration": 1000, "speed": 0.5}}),
+        ),
+        (
+            json!({
+                "signaling": {
+                    "signal": "on_off",
+                    "duration": 2000,
+                    "color": [{"xy": {"x": 0.2, "y": 0.3}}],
+                }
+            }),
+            json!({
+                "signaling": {
+                    "signal": "on_off",
+                    "duration": 2000,
+                    "color": [{"xy": {"x": 0.2, "y": 0.3}}],
+                }
+            }),
+        ),
+    ];
+    for (state, expected) in cases {
+        let backend = FakeBackend::new();
+        let outcome = execute_tool(
+            &backend,
+            SET_LIGHT_TOOL,
+            &json!({"id": "light-1", "state": state}),
+        );
+        assert_eq!(
+            assert_success(&outcome),
+            json!({
+                "ok": true,
+                "result": {
+                    "resource_id": "light-1",
+                    "resource_type": "light",
+                    "state": expected,
+                }
+            })
+        );
+        assert_eq!(
+            backend.calls(),
+            vec![RecordedCall::SetLight {
+                id: "light-1".to_owned(),
+                state: expected,
+            }]
+        );
+    }
+}
+
+#[test]
+fn set_light_accepts_full_surface_across_valid_combinations() {
+    let first_state = json!({
+        "on": {"on": false},
+        "dimming": {"brightness": 35.0},
+        "color": {"xy": {"x": 0.2, "y": 0.3}},
+        "gradient": {
+            "points": [
+                {"color": {"xy": {"x": 0.1, "y": 0.2}}},
+                {"color": {"xy": {"x": 0.8, "y": 0.9}}},
+            ]
+        },
+        "effects": {"effect": "glisten"},
+        "alert": {"action": "breathe"},
+        "dynamics": {"duration": 400, "speed": 0.75},
+        "signaling": {
+            "signal": "on_off_color",
+            "duration": 1000,
+            "color": [{"xy": {"x": 0.4, "y": 0.5}}, {"xy": {"x": 0.6, "y": 0.7}}],
+        },
+    });
+    let second_state = json!({
+        "on": {"on": true},
+        "dimming_delta": {"action": "down", "brightness_delta": 25.0},
+        "color_temperature": {"mirek": 250},
+    });
+    for state in [first_state, second_state] {
+        let backend = FakeBackend::new();
+        let outcome = execute_tool(
+            &backend,
+            SET_LIGHT_TOOL,
+            &json!({"id": "light-2", "state": state}),
+        );
+        assert_success(&outcome);
+        assert_eq!(
+            backend.calls(),
+            vec![RecordedCall::SetLight {
+                id: "light-2".to_owned(),
+                state: state.clone(),
+            }]
+        );
+    }
+}
+
+#[test]
+fn set_light_boundary_values_are_accepted() {
+    let states = vec![
+        json!({"dimming": {"brightness": 0.0}}),
+        json!({"dimming": {"brightness": 100.0}}),
+        json!({"dimming_delta": {"action": "stop"}}),
+        json!({"dimming_delta": {"action": "up", "brightness_delta": 0.0}}),
+        json!({"dimming_delta": {"action": "down", "brightness_delta": 100.0}}),
+        json!({"color": {"xy": {"x": 0.0, "y": 0.0}}}),
+        json!({"color": {"xy": {"x": 1.0, "y": 1.0}}}),
+        json!({"color_temperature": {"mirek": 153}}),
+        json!({"color_temperature": {"mirek": 500}}),
+        json!({"gradient": {"points": gradient_points(2)}}),
+        json!({"gradient": {"points": gradient_points(5)}}),
+        json!({"effects": {"effect": "no_effect"}}),
+        json!({"dynamics": {"duration": 0}}),
+        json!({"dynamics": {"duration": u32::MAX}}),
+        json!({"dynamics": {"speed": 0.0}}),
+        json!({"dynamics": {"speed": 1.0}}),
+        json!({"signaling": {"signal": "no_signal"}}),
+        json!({"signaling": {"signal": "on_off_color", "duration": 65534000, "color": [{"xy": {"x": 0.0, "y": 0.0}}]}}),
+        json!({"signaling": {"signal": "alternating", "color": [{"xy": {"x": 0.1, "y": 0.2}}, {"xy": {"x": 0.8, "y": 0.9}}]}}),
+    ];
+    for state in states {
+        let backend = FakeBackend::new();
+        let outcome = execute_tool(
+            &backend,
+            SET_LIGHT_TOOL,
+            &json!({"id": "light-1", "state": state}),
+        );
+        assert!(
+            !outcome.is_error(),
+            "unexpected rejection for {state}: {}",
+            outcome.content()
+        );
+        assert_eq!(backend.calls().len(), 1);
+    }
+}
+
+#[test]
+fn set_light_rejects_invalid_state_without_calling_backend() {
+    let cases: Vec<(Value, &str)> = vec![
+        (json!({}), "light state must set at least one field"),
+        (json!(null), "argument state must be a JSON object"),
+        (json!("on"), "argument state must be a JSON object"),
+        (json!([]), "argument state must be a JSON object"),
+        (
+            json!({"feedback": {"status": "working"}}),
+            "unknown argument: state.feedback",
+        ),
+        (
+            json!({"on": {}}),
+            "missing required argument: state.on.on",
+        ),
+        (
+            json!({"on": {"on": "yes"}}),
+            "argument state.on.on must be a boolean",
+        ),
+        (
+            json!({"on": true}),
+            "argument state.on must be a JSON object",
+        ),
+        (
+            json!({"dimming": {}}),
+            "missing required argument: state.dimming.brightness",
+        ),
+        (
+            json!({"dimming": {"brightness": -0.5}}),
+            "dimming brightness must be within 0 and 100",
+        ),
+        (
+            json!({"dimming": {"brightness": 100.5}}),
+            "dimming brightness must be within 0 and 100",
+        ),
+        (
+            json!({"dimming": {"brightness": "50"}}),
+            "argument state.dimming.brightness must be a number",
+        ),
+        (
+            json!({"dimming": {"brightness": 50.0, "min_dim_level": 1.0}}),
+            "unknown argument: state.dimming.min_dim_level",
+        ),
+        (
+            json!({"dimming_delta": {"action": "sideways"}}),
+            "argument state.dimming_delta.action must be one of: up, down, stop",
+        ),
+        (
+            json!({"dimming_delta": {"brightness_delta": 5.0}}),
+            "missing required argument: state.dimming_delta.action",
+        ),
+        (
+            json!({"dimming_delta": {"action": "up", "brightness_delta": 100.5}}),
+            "dimming_delta brightness_delta must be within 0 and 100",
+        ),
+        (
+            json!({"color": {"xy": {"x": 1.5, "y": 0.2}}}),
+            "color xy.x must be within 0 and 1",
+        ),
+        (
+            json!({"color": {"xy": {"x": 0.2}}}),
+            "missing required argument: state.color.xy.y",
+        ),
+        (
+            json!({"color": {"xy": {"x": 0.2, "y": -0.1}}}),
+            "color xy.y must be within 0 and 1",
+        ),
+        (
+            json!({"color": {"xy": {"x": 0.2, "y": 0.3}, "gamut_type": "C"}}),
+            "unknown argument: state.color.gamut_type",
+        ),
+        (
+            json!({"color_temperature": {"mirek": 152}}),
+            "color_temperature mirek must be within 153 and 500",
+        ),
+        (
+            json!({"color_temperature": {"mirek": 501}}),
+            "color_temperature mirek must be within 153 and 500",
+        ),
+        (
+            json!({"color_temperature": {"mirek": 300.5}}),
+            "argument state.color_temperature.mirek must be a non-negative integer",
+        ),
+        (
+            json!({"color_temperature": {"mirek": 70000}}),
+            "argument state.color_temperature.mirek is out of range",
+        ),
+        (
+            json!({"gradient": {"points": gradient_points(1)}}),
+            "gradient points must contain between 2 and 5 points",
+        ),
+        (
+            json!({"gradient": {"points": gradient_points(6)}}),
+            "gradient points must contain between 2 and 5 points",
+        ),
+        (
+            json!({"gradient": {"points": [
+                {"color": {"xy": {"x": 0.1, "y": 0.2}}},
+                {},
+            ]}}),
+            "missing required argument: state.gradient.points.1.color",
+        ),
+        (
+            json!({"gradient": {"points": gradient_points(2), "mode": "rainbow"}}),
+            "argument state.gradient.mode must be one of: interpolated_palette, interpolated_palette_mirrored, random_pixelated, segmented_palette",
+        ),
+        (
+            json!({"effects": {"effect": "disco"}}),
+            "argument state.effects.effect must be one of: prism, opal, glisten, sparkle, fire, candle, no_effect, underwater, cosmos, sunbeam, enchant",
+        ),
+        (
+            json!({"effects": {}}),
+            "missing required argument: state.effects.effect",
+        ),
+        (
+            json!({"alert": {"action": "blink"}}),
+            "argument state.alert.action must be one of: breathe",
+        ),
+        (json!({"dynamics": {}}), "dynamics must set duration or speed"),
+        (
+            json!({"dynamics": {"speed": 1.5}}),
+            "dynamics speed must be within 0 and 1",
+        ),
+        (
+            json!({"dynamics": {"duration": -1}}),
+            "argument state.dynamics.duration must be a non-negative integer",
+        ),
+        (
+            json!({"dynamics": {"duration": 4294967296u64}}),
+            "argument state.dynamics.duration is out of range",
+        ),
+        (
+            json!({"signaling": {"signal": "morris"}}),
+            "argument state.signaling.signal must be one of: no_signal, on_off, on_off_color, alternating",
+        ),
+        (
+            json!({"signaling": {}}),
+            "missing required argument: state.signaling.signal",
+        ),
+        (
+            json!({"signaling": {"signal": "on_off", "duration": 65534001}}),
+            "signaling duration must be at most 65534000 ms",
+        ),
+        (
+            json!({"signaling": {"signal": "on_off_color", "color": []}}),
+            "signaling color must contain between 1 and 2 colors",
+        ),
+        (
+            json!({"signaling": {"signal": "on_off_color", "color": [
+                {"xy": {"x": 0.1, "y": 0.2}},
+                {"xy": {"x": 0.3, "y": 0.4}},
+                {"xy": {"x": 0.5, "y": 0.6}},
+            ]}}),
+            "signaling color must contain between 1 and 2 colors",
+        ),
+        (
+            json!({"signaling": {"signal": "on_off_color", "color": [{"xy": {"x": 2.0, "y": 0.5}}]}}),
+            "color xy.x must be within 0 and 1",
+        ),
+        (
+            json!({"signaling": {"signal": "on_off", "colors": []}}),
+            "unknown argument: state.signaling.colors",
+        ),
+        (
+            json!({"dimming": {"brightness": 50.0}, "dimming_delta": {"action": "up"}}),
+            "dimming and dimming_delta are mutually exclusive",
+        ),
+        (
+            json!({"color": {"xy": {"x": 0.1, "y": 0.2}}, "color_temperature": {"mirek": 300}}),
+            "color and color_temperature are mutually exclusive",
+        ),
+    ];
+    for (state, message) in cases {
+        let backend = FakeBackend::new();
+        let outcome = execute_tool(
+            &backend,
+            SET_LIGHT_TOOL,
+            &json!({"id": "light-1", "state": state}),
+        );
+        assert_error(&outcome, "validation", message);
+        assert!(backend.calls().is_empty());
+    }
+}
+
+#[test]
+fn set_group_accepts_grouped_light_state_and_serializes_requested_fields() {
+    let cases: Vec<(Value, Value)> = vec![
+        (json!({"on": {"on": true}}), json!({"on": {"on": true}})),
+        (
+            json!({"dimming": {"brightness": 60.0}}),
+            json!({"dimming": {"brightness": 60.0}}),
+        ),
+        (
+            json!({"dimming_delta": {"action": "down", "brightness_delta": 15.0}}),
+            json!({"dimming_delta": {"action": "down", "brightness_delta": 15.0}}),
+        ),
+        (
+            json!({"color": {"xy": {"x": 0.4, "y": 0.5}}}),
+            json!({"color": {"xy": {"x": 0.4, "y": 0.5}}}),
+        ),
+        (
+            json!({"color_temperature": {"mirek": 400}}),
+            json!({"color_temperature": {"mirek": 400}}),
+        ),
+        (
+            json!({"alert": {"action": "breathe"}}),
+            json!({"alert": {"action": "breathe"}}),
+        ),
+        (
+            json!({"dynamics": {"duration": 2500}}),
+            json!({"dynamics": {"duration": 2500}}),
+        ),
+        (
+            json!({"signaling": {"signal": "on_off", "duration": 500}}),
+            json!({"signaling": {"signal": "on_off", "duration": 500}}),
+        ),
+        (
+            json!({
+                "on": {"on": false},
+                "dimming": {"brightness": 10.0},
+                "color": {"xy": {"x": 0.1, "y": 0.9}},
+                "alert": {"action": "breathe"},
+                "dynamics": {"duration": 0},
+                "signaling": {"signal": "alternating", "color": [{"xy": {"x": 0.2, "y": 0.3}}]},
+            }),
+            json!({
+                "on": {"on": false},
+                "dimming": {"brightness": 10.0},
+                "color": {"xy": {"x": 0.1, "y": 0.9}},
+                "alert": {"action": "breathe"},
+                "dynamics": {"duration": 0},
+                "signaling": {"signal": "alternating", "color": [{"xy": {"x": 0.2, "y": 0.3}}]},
+            }),
+        ),
+    ];
+    for (state, expected) in cases {
+        let backend = FakeBackend::new();
+        let outcome = execute_tool(
+            &backend,
+            SET_GROUP_TOOL,
+            &json!({"id": "grouped-1", "state": state}),
+        );
+        assert_eq!(
+            assert_success(&outcome),
+            json!({
+                "ok": true,
+                "result": {
+                    "resource_id": "grouped-1",
+                    "resource_type": "grouped_light",
+                    "state": expected,
+                }
+            })
+        );
+        assert_eq!(
+            backend.calls(),
+            vec![RecordedCall::SetGroup {
+                id: "grouped-1".to_owned(),
+                state: expected,
+            }]
+        );
+    }
+}
+
+#[test]
+fn set_group_rejects_light_only_fields_and_invalid_state_without_calling_backend() {
+    let cases: Vec<(Value, &str)> = vec![
+        (
+            json!({}),
+            "grouped light state must set at least one field",
+        ),
+        (json!(null), "argument state must be a JSON object"),
+        (
+            json!({"gradient": {"points": gradient_points(2)}}),
+            "unknown argument: state.gradient",
+        ),
+        (
+            json!({"effects": {"effect": "prism"}}),
+            "unknown argument: state.effects",
+        ),
+        (
+            json!({"dynamics": {"speed": 0.5}}),
+            "grouped light dynamics supports duration only",
+        ),
+        (
+            json!({"dynamics": {"duration": 500, "speed": 0.5}}),
+            "grouped light dynamics supports duration only",
+        ),
+        (json!({"dynamics": {}}), "dynamics must set duration or speed"),
+        (
+            json!({"color_temperature": {"mirek": 100}}),
+            "color_temperature mirek must be within 153 and 500",
+        ),
+        (
+            json!({"signaling": {"signal": "on_off", "duration": 65534001}}),
+            "signaling duration must be at most 65534000 ms",
+        ),
+        (
+            json!({"on": {"on": true}, "dimming": {"brightness": 40.0}, "dimming_delta": {"action": "down"}}),
+            "dimming and dimming_delta are mutually exclusive",
+        ),
+    ];
+    for (state, message) in cases {
+        let backend = FakeBackend::new();
+        let outcome = execute_tool(
+            &backend,
+            SET_GROUP_TOOL,
+            &json!({"id": "grouped-1", "state": state}),
+        );
+        assert_error(&outcome, "validation", message);
+        assert!(backend.calls().is_empty());
+    }
+}
+
+#[test]
+fn recall_scene_accepts_action_duration_and_dimming() {
+    let cases: Vec<(Value, Value)> = vec![
+        (json!({"action": "active"}), json!({"action": "active"})),
+        (
+            json!({"action": "dynamic_palette", "duration": 5000, "dimming": {"brightness": 25.5}}),
+            json!({"action": "dynamic_palette", "duration": 5000, "dimming": {"brightness": 25.5}}),
+        ),
+        (
+            json!({"action": "static", "duration": 0}),
+            json!({"action": "static", "duration": 0}),
+        ),
+    ];
+    for (recall, expected) in cases {
+        let backend = FakeBackend::new();
+        let outcome = execute_tool(
+            &backend,
+            RECALL_SCENE_TOOL,
+            &json!({"id": "scene-1", "recall": recall}),
+        );
+        assert_eq!(
+            assert_success(&outcome),
+            json!({
+                "ok": true,
+                "result": {
+                    "resource_id": "scene-1",
+                    "resource_type": "scene",
+                    "recall": expected,
+                }
+            })
+        );
+        assert_eq!(
+            backend.calls(),
+            vec![RecordedCall::RecallScene {
+                id: "scene-1".to_owned(),
+                recall: expected,
+            }]
+        );
+    }
+}
+
+#[test]
+fn recall_scene_rejects_invalid_recall_without_calling_backend() {
+    let cases: Vec<(Value, &str)> = vec![
+        (
+            json!({}),
+            "missing required argument: recall.action",
+        ),
+        (json!([]), "argument recall must be a JSON object"),
+        (
+            json!({"action": "brisk"}),
+            "argument recall.action must be one of: active, dynamic_palette, static",
+        ),
+        (
+            json!({"action": "active", "duration": -5}),
+            "argument recall.duration must be a non-negative integer",
+        ),
+        (
+            json!({"action": "active", "duration": 4294967296u64}),
+            "argument recall.duration is out of range",
+        ),
+        (
+            json!({"action": "active", "duration": "fast"}),
+            "argument recall.duration must be a non-negative integer",
+        ),
+        (
+            json!({"action": "active", "dimming": {"brightness": 150.0}}),
+            "dimming brightness must be within 0 and 100",
+        ),
+        (
+            json!({"action": "active", "dimming": {}}),
+            "missing required argument: recall.dimming.brightness",
+        ),
+        (
+            json!({"action": "active", "speed": 0.5}),
+            "unknown argument: recall.speed",
+        ),
+        (
+            json!({"action": "active", "dimming": {"brightness": 50.0, "min_dim_level": 1.0}}),
+            "unknown argument: recall.dimming.min_dim_level",
+        ),
+    ];
+    for (recall, message) in cases {
+        let backend = FakeBackend::new();
+        let outcome = execute_tool(
+            &backend,
+            RECALL_SCENE_TOOL,
+            &json!({"id": "scene-1", "recall": recall}),
+        );
+        assert_error(&outcome, "validation", message);
+        assert!(backend.calls().is_empty());
+    }
+}
+
+#[test]
+fn mutation_tools_require_valid_id_and_object_arguments() {
+    for tool in [SET_LIGHT_TOOL, SET_GROUP_TOOL, RECALL_SCENE_TOOL] {
+        let (field, payload) = valid_payload(tool);
+        for arguments in [
+            Value::Null,
+            json!(true),
+            json!(1),
+            json!("id"),
+            json!(["id"]),
+        ] {
+            let backend = FakeBackend::new();
+            let outcome = execute_tool(&backend, tool, &arguments);
+            assert_error(&outcome, "validation", "arguments must be a JSON object");
+            assert!(backend.calls().is_empty());
+        }
+        let backend = FakeBackend::new();
+        let mut missing_map = Map::new();
+        missing_map.insert(field.to_owned(), payload.clone());
+        let missing = execute_tool(&backend, tool, &Value::Object(missing_map));
+        assert_error(&missing, "validation", "missing required argument: id");
+        let wrong_type = execute_tool(&backend, tool, &request(json!(7), field, payload.clone()));
+        assert_error(&wrong_type, "validation", "argument id must be a string");
+        let empty = execute_tool(&backend, tool, &request(json!(""), field, payload.clone()));
+        assert_error(
+            &empty,
+            "validation",
+            "invalid argument id: resource ID must not be empty",
+        );
+        let invalid = execute_tool(
+            &backend,
+            tool,
+            &request(json!("bad id!"), field, payload.clone()),
+        );
+        assert_error(
+            &invalid,
+            "validation",
+            "invalid argument id: resource ID contains invalid characters",
+        );
+        let too_long = execute_tool(
+            &backend,
+            tool,
+            &request(json!("a".repeat(MAX_RESOURCE_ID_LEN + 1)), field, payload.clone()),
+        );
+        assert_error(
+            &too_long,
+            "validation",
+            &format!(
+                "invalid argument id: resource ID must be at most {MAX_RESOURCE_ID_LEN} characters"
+            ),
+        );
+        let mut extra = Map::new();
+        extra.insert("id".to_owned(), json!("light-1"));
+        extra.insert(field.to_owned(), payload.clone());
+        extra.insert("mode".to_owned(), json!("fast"));
+        let unknown = execute_tool(&backend, tool, &Value::Object(extra));
+        assert_error(&unknown, "validation", "unknown argument: mode");
+        assert!(backend.calls().is_empty());
+    }
+}
+
+#[test]
+fn mutation_tools_reject_missing_payload_object() {
+    for (tool, message) in [
+        (SET_LIGHT_TOOL, "missing required argument: state"),
+        (SET_GROUP_TOOL, "missing required argument: state"),
+        (RECALL_SCENE_TOOL, "missing required argument: recall"),
+    ] {
+        let backend = FakeBackend::new();
+        let outcome = execute_tool(&backend, tool, &json!({"id": "resource-1"}));
+        assert_error(&outcome, "validation", message);
+        assert!(backend.calls().is_empty());
+    }
+}
+
+#[test]
+fn set_light_maps_every_bridge_error_category_to_stable_envelopes() {
+    let errors = vec![
+        HueError::config("bridge configuration is invalid"),
+        HueError::tls("certificate fingerprint mismatch"),
+        HueError::timeout("bridge request timed out"),
+        HueError::http("bridge rejected the request"),
+        HueError::http_status(503, "bridge unavailable"),
+        HueError::discovery("bridge discovery failed"),
+        HueError::protocol("unexpected response"),
+        HueError::not_found("light was not found"),
+        HueError::validation("light state must set at least one field"),
+    ];
+    for error in errors {
+        let mut backend = FakeBackend::new();
+        let category = error.category().as_str();
+        let message = error.context().to_owned();
+        backend.set_light_error = Some(error);
+        let outcome = execute_tool(
+            &backend,
+            SET_LIGHT_TOOL,
+            &json!({"id": "light-1", "state": {"on": {"on": true}}}),
+        );
+        assert_error(&outcome, category, &message);
+        assert_eq!(
+            backend.calls(),
+            vec![RecordedCall::SetLight {
+                id: "light-1".to_owned(),
+                state: json!({"on": {"on": true}}),
+            }]
+        );
+    }
+}
+
+#[test]
+fn set_group_and_recall_scene_map_backend_errors_to_stable_envelopes() {
+    let mut backend = FakeBackend::new();
+    backend.set_group_error = Some(HueError::http_status(503, "bridge unavailable"));
+    let grouped = execute_tool(
+        &backend,
+        SET_GROUP_TOOL,
+        &json!({"id": "grouped-1", "state": {"on": {"on": true}}}),
+    );
+    assert_error(&grouped, "http", "bridge unavailable");
+    backend.recall_scene_error = Some(HueError::not_found("scene was not found"));
+    let scene = execute_tool(
+        &backend,
+        RECALL_SCENE_TOOL,
+        &json!({"id": "scene-1", "recall": {"action": "active"}}),
+    );
+    assert_error(&scene, "not_found", "scene was not found");
+    assert_eq!(
+        backend.calls(),
+        vec![
+            RecordedCall::SetGroup {
+                id: "grouped-1".to_owned(),
+                state: json!({"on": {"on": true}}),
+            },
+            RecordedCall::RecallScene {
+                id: "scene-1".to_owned(),
+                recall: json!({"action": "active"}),
+            },
+        ]
+    );
+}
+
+#[test]
+fn execute_tool_json_parses_mutation_arguments_and_rejects_malformed_json() {
+    let backend = FakeBackend::new();
+    let outcome = execute_tool_json(
+        &backend,
+        SET_LIGHT_TOOL,
+        r#"{"id":"light-1","state":{"dimming":{"brightness":12.5}}}"#,
+    );
+    assert_eq!(
+        assert_success(&outcome),
+        json!({
+            "ok": true,
+            "result": {
+                "resource_id": "light-1",
+                "resource_type": "light",
+                "state": {"dimming": {"brightness": 12.5}},
+            }
+        })
+    );
+    assert_eq!(
+        backend.calls(),
+        vec![RecordedCall::SetLight {
+            id: "light-1".to_owned(),
+            state: json!({"dimming": {"brightness": 12.5}}),
+        }]
+    );
+    for text in ["{not json", "{\"id\":", "[", "{\"id\":1e9999}"] {
+        let backend = FakeBackend::new();
+        assert_error(
+            &execute_tool_json(&backend, SET_LIGHT_TOOL, text),
+            "validation",
+            "arguments must be valid JSON",
+        );
+        assert!(backend.calls().is_empty());
+    }
+    for text in ["[]", "null", "42", "true"] {
+        let backend = FakeBackend::new();
+        assert_error(
+            &execute_tool_json(&backend, SET_LIGHT_TOOL, text),
+            "validation",
+            "arguments must be a JSON object",
+        );
+        assert!(backend.calls().is_empty());
+    }
+    let backend = FakeBackend::new();
+    assert_error(
+        &execute_tool_json(&backend, RECALL_SCENE_TOOL, ""),
+        "validation",
+        "missing required argument: id",
+    );
+    assert!(backend.calls().is_empty());
+}
+
+#[test]
+fn mutation_tools_do_not_echo_rejected_values() {
+    for (tool, field, payload, message) in [
+        (
+            SET_LIGHT_TOOL,
+            "state",
+            json!({"on": {"on": true}}),
+            "invalid argument id: resource ID contains invalid characters",
+        ),
+        (
+            SET_GROUP_TOOL,
+            "state",
+            json!({"on": {"on": true}}),
+            "invalid argument id: resource ID contains invalid characters",
+        ),
+        (
+            RECALL_SCENE_TOOL,
+            "recall",
+            json!({"action": "active"}),
+            "invalid argument id: resource ID contains invalid characters",
+        ),
+    ] {
+        let backend = FakeBackend::new();
+        let outcome = execute_tool(
+            &backend,
+            tool,
+            &request(json!("SECRET-VALUE!"), field, payload),
+        );
+        assert_error(&outcome, "validation", message);
+        assert!(!outcome.content().contains("SECRET"));
+        assert!(backend.calls().is_empty());
+    }
+    let rejections = [
+        (
+            SET_LIGHT_TOOL,
+            json!({"effects": {"effect": "SECRET-EFFECT"}}),
+            "argument state.effects.effect must be one of: prism, opal, glisten, sparkle, fire, candle, no_effect, underwater, cosmos, sunbeam, enchant",
+        ),
+        (
+            SET_LIGHT_TOOL,
+            json!({"dimming": {"brightness": "SECRET-BRIGHTNESS"}}),
+            "argument state.dimming.brightness must be a number",
+        ),
+        (
+            SET_LIGHT_TOOL,
+            json!({"color_temperature": {"mirek": "SECRET-MIREK"}}),
+            "argument state.color_temperature.mirek must be a non-negative integer",
+        ),
+        (
+            SET_GROUP_TOOL,
+            json!({"signaling": {"signal": "SECRET-SIGNAL"}}),
+            "argument state.signaling.signal must be one of: no_signal, on_off, on_off_color, alternating",
+        ),
+        (
+            RECALL_SCENE_TOOL,
+            json!({"action": "SECRET-ACTION"}),
+            "argument recall.action must be one of: active, dynamic_palette, static",
+        ),
+    ];
+    for (tool, payload, message) in rejections {
+        let backend = FakeBackend::new();
+        let field = if tool == RECALL_SCENE_TOOL {
+            "recall"
+        } else {
+            "state"
+        };
+        let outcome = execute_tool(
+            &backend,
+            tool,
+            &request(json!("resource-1"), field, payload),
+        );
+        assert_error(&outcome, "validation", message);
+        assert!(!outcome.content().contains("SECRET"));
+        assert!(backend.calls().is_empty());
+    }
+}
+
+#[test]
+fn malformed_mutation_values_produce_error_envelopes_without_panicking() {
+    let states = vec![
+        json!(null),
+        json!(true),
+        json!(1),
+        json!("state"),
+        json!([1, 2, 3]),
+        json!({"on": []}),
+        json!({"on": null}),
+        json!({"dimming": {"brightness": "x"}}),
+        json!({"dimming": {"brightness": {"nested": 1}}}),
+        json!({"color": {"xy": {"x": [1], "y": {}}}}),
+        json!({"color": {"xy": null}}),
+        json!({"gradient": {"points": [null, {"color": null}]}}),
+        json!({"gradient": {"points": {"length": 2}}}),
+        json!({"signaling": {"signal": "on_off", "color": [null]}}),
+        json!({"signaling": {"signal": "on_off", "color": {"xy": {}}}}),
+        json!({"dynamics": {"duration": {"nested": true}}}),
+        json!({"dynamics": {"speed": [1.5]}}),
+        json!({"alert": {"action": 5}}),
+        json!({"effects": {"effect": ["prism"]}}),
+        json!({"color_temperature": {"mirek": {"value": 300}}}),
+    ];
+    for state in states {
+        let backend = FakeBackend::new();
+        let outcome = execute_tool(
+            &backend,
+            SET_LIGHT_TOOL,
+            &json!({"id": "light-1", "state": state}),
+        );
+        assert!(outcome.is_error());
+        assert!(outcome_json(&outcome).is_object());
+        assert!(backend.calls().is_empty());
+    }
+    let recalls = vec![
+        json!(null),
+        json!(true),
+        json!([]),
+        json!({"action": ["active"]}),
+        json!({"action": "active", "dimming": {"brightness": null}}),
+        json!({"action": "active", "dimming": "bright"}),
+        json!({"action": "active", "duration": "fast"}),
+        json!({"action": "active", "duration": {"ms": 1}}),
+        json!({"action": "active", "wrapped": {"recall": {}}}),
+    ];
+    for recall in recalls {
+        let backend = FakeBackend::new();
+        let outcome = execute_tool(
+            &backend,
+            RECALL_SCENE_TOOL,
+            &json!({"id": "scene-1", "recall": recall}),
+        );
+        assert!(outcome.is_error());
+        assert!(outcome_json(&outcome).is_object());
+        assert!(backend.calls().is_empty());
+    }
+    for arguments in [
+        json!({"id": {"nested": true}, "state": {"on": {"on": true}}}),
+        json!({"id": "light-1", "state": {"on": {"on": true}}, "extra": null}),
+        json!({"id": "light-1", "state": {"on": {"on": true}}, "on": {"on": false}}),
+    ] {
+        let backend = FakeBackend::new();
+        let outcome = execute_tool(&backend, SET_LIGHT_TOOL, &arguments);
+        assert!(outcome.is_error());
+        assert!(outcome_json(&outcome).is_object());
+        assert!(backend.calls().is_empty());
+    }
+}

@@ -172,6 +172,22 @@ fn sample_scene(id: &str) -> SceneResource {
     .expect("scene fixture")
 }
 
+const READ_TOOL_NAMES: [&str; 6] = [
+    BRIDGE_INFO_TOOL,
+    LIST_LIGHTS_TOOL,
+    GET_LIGHT_TOOL,
+    LIST_GROUPS_TOOL,
+    GET_GROUP_TOOL,
+    LIST_SCENES_TOOL,
+];
+
+fn read_tool_definitions() -> Vec<ToolDefinition> {
+    tool_definitions()
+        .into_iter()
+        .filter(|definition| READ_TOOL_NAMES.contains(&definition.name()))
+        .collect()
+}
+
 fn outcome_json(outcome: &ToolOutcome) -> Value {
     serde_json::from_str(outcome.content()).expect("tool outcome json")
 }
@@ -207,7 +223,7 @@ fn assert_error(outcome: &ToolOutcome, category: &str, message: &str) {
 
 #[test]
 fn tool_definitions_expose_six_read_tool_contracts() {
-    let definitions = tool_definitions();
+    let definitions = read_tool_definitions();
     let names: Vec<&str> = definitions.iter().map(ToolDefinition::name).collect();
     assert_eq!(
         names,
@@ -237,7 +253,7 @@ fn tool_definitions_expose_six_read_tool_contracts() {
 
 #[test]
 fn tool_definitions_match_argument_requirements() {
-    let definitions = tool_definitions();
+    let definitions = read_tool_definitions();
     let no_argument_tools = [
         BRIDGE_INFO_TOOL,
         LIST_LIGHTS_TOOL,
