@@ -87,6 +87,10 @@ and retains the linkable `libharness_*` symbols, including
 `libharness_session_run` from the shared-session C ABI.
 `//tools/smoke:libharness_smoke_test` links the archive, checks the pinned
 build version and commit, and verifies `libharness_session_run`.
+`third_party/bun` pins the Bun `1.4.4` `linux/aarch64` redistributable used
+to bundle the project-local OpenCode release plugin and run its TypeScript
+tests; it is a binary pin and registers the `//third_party/bun:bun_linux_aarch64`
+toolchain.
 `third_party/starlark-go` source-vendors the `go.starlark.net/syntax` parser
 used by the third-party verifier.
 

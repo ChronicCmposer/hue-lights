@@ -5,6 +5,8 @@ load("//rules:build_info.bzl", "build_info")
 
 package(default_visibility = ["//visibility:public"])
 
+exports_files(["README.md"])
+
 build_info(
     name = "build_info_rs",
     out = "build_info.rs",

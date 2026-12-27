@@ -1,0 +1,42 @@
+load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
+load("//rules:build_info.bzl", "build_info")
+load("//rules:publish.bzl", "publish")
+
+build_info(
+    name = "hue_lights_build_info",
+    out = "BUILD-INFO.txt",
+)
+
+pkg_tar(
+    name = "hue_lights_linux_aarch64_musl",
+    extension = "tar.gz",
+    files = {
+        "//core/harness:harness": "bin/hue-harness",
+        "//core/harness:README.md": "README.md",
+        ":hue_lights_build_info": "BUILD-INFO.txt",
+    },
+    mode = "0644",
+    modes = {
+        "bin/hue-harness": "0755",
+    },
+    package_file_name = "hue-lights-linux-aarch64-musl.tar.gz",
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:aarch64",
+        "//platforms:musl_libc",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+publish(
+    name = "publish",
+    archives = [
+        "//:hue_lights_linux_aarch64_musl",
+    ],
+)
+
+alias(
+    name = "bump_version",
+    actual = "//tools/bump_version:bump_version",
+    visibility = ["//visibility:public"],
+)

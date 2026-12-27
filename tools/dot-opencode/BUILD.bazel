@@ -20,6 +20,8 @@ opencode_stage(
     embed = ":stage_lib",
     entries = {
         "opencode.jsonc": "//tools/dot-opencode:config",
+        "plugins/hue-lights-release/": "//tools/dot-opencode/plugins/hue-lights-release:index",
+        "skills/hue-lights-release-workflow/": "//tools/dot-opencode/skills/hue-lights-release-workflow:skill",
     },
 )
 

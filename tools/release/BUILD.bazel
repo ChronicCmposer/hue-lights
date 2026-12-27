@@ -1,0 +1,13 @@
+load("@rules_go//go:def.bzl", "go_test")
+
+package(default_visibility = ["//visibility:public"])
+
+go_test(
+    name = "archive_test",
+    srcs = ["archive_test.go"],
+    data = ["//:hue_lights_linux_aarch64_musl"],
+    env = {
+        "RELEASE_ARCHIVE": "$(rootpath //:hue_lights_linux_aarch64_musl)",
+    },
+    pure = "on",
+)

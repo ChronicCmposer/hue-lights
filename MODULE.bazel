@@ -110,6 +110,10 @@ brotli_decompressor = use_extension("//third_party/brotli_decompressor:brotli_de
 brotli_decompressor.archive(name = "brotli_decompressor")
 use_repo(brotli_decompressor, "brotli_decompressor")
 
+bun = use_extension("//third_party/bun:bun-module-extension.bzl", "bun")
+bun.archive(name = "bun")
+use_repo(bun, "bun")
+
 bytes = use_extension("//third_party/bytes:bytes-module-extension.bzl", "bytes")
 bytes.archive(name = "bytes")
 use_repo(bytes, "bytes")
@@ -408,5 +412,6 @@ use_repo(
     "llvm-toolchain-minimal-linux-arm64",
 )
 
+register_toolchains("//third_party/bun:bun_linux_aarch64")
 register_toolchains("@llvm_toolchains//:linux_aarch64_to_linux_aarch64")
 register_toolchains("@default_rust_toolchains//rustc:default_linux_aarch64_to_non_bpf_targets_1_92_0")

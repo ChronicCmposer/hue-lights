@@ -15,9 +15,17 @@ category directories, and links `opencode.jsonc` to
 skills, and agents under this directory and wire them into the `entries` map in
 `BUILD.bazel`. Reload OpenCode after staging.
 
+Committed project-local additions:
+
+- `plugins/hue-lights-release/` defines the `hue_lights_commit`,
+  `hue_lights_bump_patch`, `hue_lights_release_build`, and
+  `hue_lights_release_publish` release tools.
+- `skills/hue-lights-release-workflow/` documents the ordered hue-lights
+  release workflow.
+
 `bundle.bzl` provides `opencode_bundle` for bundling TypeScript plugin entries
-with the caller-provided Bun executable. Verify the staging tool with:
+with the caller-provided Bun executable. Verify the staging tool and committed project-local assets with:
 
 ```sh
-bazel test //tools/dot-opencode:stage_test
+bazel test //tools/dot-opencode/...
 ```

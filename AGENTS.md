@@ -68,6 +68,28 @@ bazel test //tools/smoke:libharness_smoke_test //tools/lint/starlark:no_comments
 bazel run //tools:verify
 ```
 
+## Project-local release workflow
+
+The project-local OpenCode release plugin lives at
+`tools/dot-opencode/plugins/hue-lights-release/`, and the matching workflow
+skill lives at `tools/dot-opencode/skills/hue-lights-release-workflow/`. Stage
+the git-ignored `.opencode/` tree with `bazel run //tools/dot-opencode:stage`.
+Verify with `bazel test //tools/dot-opencode/...`.
+
+The canonical release commands are:
+
+```sh
+bazel build --workspace_status_command=/bin/true //third_party/workspace-tools:workspace_status
+bazel run //:bump_version -- patch
+bazel build --config=release --jobs=1 //:hue_lights_linux_aarch64_musl
+bazel run --config=release --jobs=1 //:publish
+```
+
+`//:bump_version` is a thin wrapper around the pinned `workspace-tools`
+`bump_version` supplying `--branch main --message-prefix hue-lights`.
+`//:publish` publishes the versioned hue-lights Linux aarch64 musl release
+archive (`hue-lights-linux-aarch64-musl-vX.Y.Z.tar.gz`) to `~/Downloads`.
+
 ## Pins, provenance, and releases
 
 Per-crate pins live under `third_party/<crate>/`; `third_party/README.md`
