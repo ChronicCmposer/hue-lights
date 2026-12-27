@@ -82,6 +82,8 @@ pub struct HueWriteResult<S> {
     affected_light_ids: Vec<String>,
     skipped_light_ids: Vec<String>,
     written_at: Option<String>,
+    verification_attempts: Vec<VerificationAttempt>,
+    confirmed_at: Option<String>,
 }
 
 impl<S> HueWriteResult<S> {
@@ -119,12 +121,24 @@ impl<S> HueWriteResult<S> {
             affected_light_ids: Vec::new(),
             skipped_light_ids: Vec::new(),
             written_at: None,
+            verification_attempts: Vec::new(),
+            confirmed_at: None,
         }
     }
 
     pub fn with_status_reason(mut self, status: WriteStatus, reason: WriteReason) -> Self {
         self.status = status;
         self.reason = reason;
+        self
+    }
+
+    pub fn with_verification(
+        mut self,
+        verification_attempts: Vec<VerificationAttempt>,
+        confirmed_at: Option<String>,
+    ) -> Self {
+        self.verification_attempts = verification_attempts;
+        self.confirmed_at = confirmed_at;
         self
     }
 
@@ -216,6 +230,14 @@ impl<S> HueWriteResult<S> {
     pub fn written_at(&self) -> Option<&str> {
         self.written_at.as_deref()
     }
+
+    pub fn verification_attempts(&self) -> &[VerificationAttempt] {
+        &self.verification_attempts
+    }
+
+    pub fn confirmed_at(&self) -> Option<&str> {
+        self.confirmed_at.as_deref()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -305,6 +327,96 @@ impl TargetWrite {
 pub enum BrightnessAdjustment {
     Factor(f64),
     Delta(f64),
+}
+
+pub const DEFAULT_VERIFY_POLL_MS: u64 = 500;
+pub const DEFAULT_VERIFY_MAX_MS: u64 = 5000;
+pub const MAX_VERIFY_POLL_MS: u64 = 60_000;
+pub const MAX_VERIFY_MAX_MS: u64 = 86_400_000;
+pub const VERIFY_DURATION_MARGIN_MS: u64 = 1000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Verification {
+    enabled: bool,
+    poll_ms: u64,
+    max_ms: Option<u64>,
+    duration_ms: u64,
+}
+
+impl Verification {
+    pub fn default_enabled() -> Self {
+        Self {
+            enabled: true,
+            poll_ms: DEFAULT_VERIFY_POLL_MS,
+            max_ms: None,
+            duration_ms: 0,
+        }
+    }
+
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            poll_ms: DEFAULT_VERIFY_POLL_MS,
+            max_ms: None,
+            duration_ms: 0,
+        }
+    }
+
+    pub fn enabled_with(poll_ms: u64, max_ms: Option<u64>) -> Self {
+        Self {
+            enabled: true,
+            poll_ms,
+            max_ms,
+            duration_ms: 0,
+        }
+    }
+
+    pub fn with_duration(mut self, duration_ms: u64) -> Self {
+        self.duration_ms = duration_ms;
+        self
+    }
+
+    pub fn is_enabled(self) -> bool {
+        self.enabled
+    }
+
+    pub fn poll_ms(self) -> u64 {
+        self.poll_ms
+    }
+
+    pub fn max_ms(self, base_max_ms: u64) -> u64 {
+        match self.max_ms {
+            Some(value) => value.min(MAX_VERIFY_MAX_MS),
+            None => {
+                let scaled = if self.duration_ms == 0 {
+                    base_max_ms
+                } else {
+                    base_max_ms.max(self.duration_ms.saturating_add(VERIFY_DURATION_MARGIN_MS))
+                };
+                scaled.min(MAX_VERIFY_MAX_MS)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct VerificationAttempt {
+    at_ms: u64,
+    observed: Value,
+}
+
+impl VerificationAttempt {
+    pub fn new(at_ms: u64, observed: Value) -> Self {
+        Self { at_ms, observed }
+    }
+
+    pub fn at_ms(&self) -> u64 {
+        self.at_ms
+    }
+
+    pub fn observed(&self) -> &Value {
+        &self.observed
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -402,6 +514,8 @@ pub struct TargetWriteResult {
     affected_light_ids: Vec<String>,
     skipped_light_ids: Vec<String>,
     written_at: Option<String>,
+    verification_attempts: Vec<VerificationAttempt>,
+    confirmed_at: Option<String>,
 }
 
 impl TargetWriteResult {
@@ -445,6 +559,8 @@ impl TargetWriteResult {
             affected_light_ids: Vec::new(),
             skipped_light_ids: Vec::new(),
             written_at: None,
+            verification_attempts: Vec::new(),
+            confirmed_at: None,
         }
     }
 
@@ -456,6 +572,16 @@ impl TargetWriteResult {
     pub fn with_status_reason(mut self, status: WriteStatus, reason: WriteReason) -> Self {
         self.status = status;
         self.reason = reason;
+        self
+    }
+
+    pub fn with_verification(
+        mut self,
+        verification_attempts: Vec<VerificationAttempt>,
+        confirmed_at: Option<String>,
+    ) -> Self {
+        self.verification_attempts = verification_attempts;
+        self.confirmed_at = confirmed_at;
         self
     }
 
@@ -558,6 +684,14 @@ impl TargetWriteResult {
 
     pub fn written_at(&self) -> Option<&str> {
         self.written_at.as_deref()
+    }
+
+    pub fn verification_attempts(&self) -> &[VerificationAttempt] {
+        &self.verification_attempts
+    }
+
+    pub fn confirmed_at(&self) -> Option<&str> {
+        self.confirmed_at.as_deref()
     }
 }
 
@@ -702,13 +836,42 @@ pub trait HueBackend: Send + Sync {
         state: &LightState,
     ) -> HueResult<HueWriteResult<LightState>>;
 
+    fn set_light_with_verification(
+        &self,
+        id: &ResourceId,
+        state: &LightState,
+        verification: Verification,
+    ) -> HueResult<HueWriteResult<LightState>> {
+        let _ = verification;
+        self.set_light(id, state)
+    }
+
     fn set_group(
         &self,
         grouped_light_id: &ResourceId,
         state: &GroupedLightState,
     ) -> HueResult<HueWriteResult<GroupedLightState>>;
 
+    fn set_group_with_verification(
+        &self,
+        grouped_light_id: &ResourceId,
+        state: &GroupedLightState,
+        verification: Verification,
+    ) -> HueResult<HueWriteResult<GroupedLightState>> {
+        let _ = verification;
+        self.set_group(grouped_light_id, state)
+    }
+
     fn set_targets(&self, targets: &[TargetWrite]) -> HueResult<Vec<TargetWriteResult>>;
+
+    fn set_targets_with_verification(
+        &self,
+        targets: &[TargetWrite],
+        verification: Verification,
+    ) -> HueResult<Vec<TargetWriteResult>> {
+        let _ = verification;
+        self.set_targets(targets)
+    }
 
     fn adjust_brightness(
         &self,
@@ -717,6 +880,18 @@ pub trait HueBackend: Send + Sync {
         duration: u32,
         include_off: bool,
     ) -> HueResult<Vec<TargetWriteResult>>;
+
+    fn adjust_brightness_with_verification(
+        &self,
+        targets: &[TargetSelector],
+        adjustment: BrightnessAdjustment,
+        duration: u32,
+        include_off: bool,
+        verification: Verification,
+    ) -> HueResult<Vec<TargetWriteResult>> {
+        let _ = verification;
+        self.adjust_brightness(targets, adjustment, duration, include_off)
+    }
 
     fn recall_scene(
         &self,

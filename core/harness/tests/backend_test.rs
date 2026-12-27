@@ -13,7 +13,7 @@ use hue_harness::{
 use hue_tools::{
     BrightnessAdjustment, GET_LIGHT_TOOL, HUE_ADJUST_TOOL, HUE_SET_TOOL, HueReadSource,
     LIST_LIGHTS_TOOL, RECALL_SCENE_TOOL, SET_LIGHT_TOOL, TargetKind, TargetSelector, TargetState,
-    TargetWrite, WritePath, execute_tool,
+    TargetWrite, Verification, WritePath, WriteReason, WriteStatus, execute_tool,
 };
 use libhue::state::{
     AlertAction, AlertState, ColorState, DeltaAction, DimmingDelta, DimmingState, DynamicsState,
@@ -2156,6 +2156,106 @@ fn set_targets_shares_one_confirmation_deadline_across_targets() {
     assert!(results[0].verified());
     assert!(!results[1].verified());
     assert!(elapsed < Duration::from_millis(950));
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn verify_false_returns_unverified_without_waiting_or_attempts() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+    ]);
+    let harness = server.harness_with(Duration::from_millis(700), reconnect_policy());
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let started = Instant::now();
+    let result = backend
+        .set_light_with_verification(
+            &resource_id("light-1"),
+            &LightState::new().with_on(true),
+            Verification::disabled(),
+        )
+        .expect("set light");
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_millis(200));
+    assert!(!result.verified());
+    assert_eq!(result.status(), WriteStatus::AppliedUnverified);
+    assert_eq!(result.reason(), WriteReason::VerificationDisabled);
+    assert!(result.verification_attempts().is_empty());
+    assert!(result.confirmed_at().is_none());
+    assert_eq!(result.observed()["on"]["on"], false);
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn verify_window_records_poll_attempts_and_confirmed_at() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+    ]);
+    let harness = server.harness_with(Duration::from_millis(700), reconnect_policy());
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("light put request", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/light/light-1") == 1
+        });
+        std::thread::sleep(Duration::from_millis(45));
+        state_for_emitter.emit_update(
+            "evt-verify-window",
+            vec![json!({
+                "id": "light-1",
+                "type": "light",
+                "on": {"on": true}
+            })],
+        );
+    });
+    let result = backend
+        .set_light_with_verification(
+            &resource_id("light-1"),
+            &LightState::new().with_on(true),
+            Verification::enabled_with(15, Some(500)),
+        )
+        .expect("set light");
+    emitter.join().expect("join emitter");
+    assert!(result.verified());
+    assert_eq!(result.status(), WriteStatus::AppliedVerified);
+    assert_eq!(result.reason(), WriteReason::Confirmed);
+    assert!(result.confirmed_at().is_some());
+    let attempts = result.verification_attempts();
+    assert!(attempts.len() >= 2, "attempts: {}", attempts.len());
+    assert_eq!(attempts[0].observed()["on"]["on"], false);
+    assert_eq!(attempts.last().expect("last attempt").observed()["on"]["on"], true);
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn verify_window_expiry_reports_attempts_and_unconfirmed_reason() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+    ]);
+    let harness = server.harness_with(Duration::from_millis(700), reconnect_policy());
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let result = backend
+        .set_light_with_verification(
+            &resource_id("light-1"),
+            &LightState::new().with_on(true),
+            Verification::enabled_with(15, Some(60)),
+        )
+        .expect("set light");
+    assert!(!result.verified());
+    assert_eq!(result.status(), WriteStatus::AppliedUnverified);
+    assert_eq!(result.reason(), WriteReason::NoStateEcho);
+    assert!(result.confirmed_at().is_none());
+    let attempts = result.verification_attempts();
+    assert!(attempts.len() >= 2, "attempts: {}", attempts.len());
+    assert_eq!(attempts[0].observed()["on"]["on"], false);
     harness.shutdown().expect("shutdown");
     server.stop();
 }

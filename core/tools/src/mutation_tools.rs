@@ -13,8 +13,10 @@ use crate::arguments::{
     nested_object, object, optional_request_id, reject_unknown_fields, required_field,
 };
 use crate::backend::{
-    BrightnessAdjustment, HueBackend, HueWriteResult, SceneRecallResult, TargetKind,
-    TargetSelector, TargetWrite, TargetWriteResult, WriteStatus,
+    BrightnessAdjustment, DEFAULT_VERIFY_POLL_MS, HueBackend, HueWriteResult, MAX_VERIFY_MAX_MS,
+    MAX_VERIFY_POLL_MS,
+    SceneRecallResult, TargetKind, TargetSelector, TargetWrite, TargetWriteResult, Verification,
+    WriteStatus,
 };
 use crate::outcome::ToolFailure;
 use crate::schema::{
@@ -111,6 +113,15 @@ fn target_result_json(result: &TargetWriteResult, include_state: bool) -> Value 
     if let Some(written_at) = result.written_at() {
         map.insert("written_at".to_owned(), json!(written_at));
     }
+    if !result.skipped() {
+        map.insert(
+            "verification_attempts".to_owned(),
+            json!(result.verification_attempts()),
+        );
+        if let Some(confirmed_at) = result.confirmed_at() {
+            map.insert("confirmed_at".to_owned(), json!(confirmed_at));
+        }
+    }
     if let Some(error) = result.error() {
         map.insert(
             "error".to_owned(),
@@ -173,24 +184,30 @@ pub(crate) fn dispatch(
 
 fn set_light(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
     let map = object(arguments)?;
-    reject_unknown_fields(map, &["id", STATE_ARGUMENT, "request_id"], "")?;
+    reject_unknown_fields(map, &["id", STATE_ARGUMENT, "request_id", "verify"], "")?;
     let id = id_field(map)?;
     let state = parse_light_state(required_field(map, STATE_ARGUMENT, "")?, STATE_ARGUMENT)?;
     let request_id = optional_request_id(map)?;
-    let result = backend.set_light(&id, &state).map_err(ToolFailure::hue)?;
+    let verification = parse_verification(map, state_duration(&state))?;
+    let result = backend
+        .set_light_with_verification(&id, &state, verification)
+        .map_err(ToolFailure::hue)?;
     write_payload(&result, request_id)
 }
 
 fn set_group(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
     let map = object(arguments)?;
-    reject_unknown_fields(map, &["id", STATE_ARGUMENT, "request_id"], "")?;
+    reject_unknown_fields(map, &["id", STATE_ARGUMENT, "request_id", "verify"], "")?;
     let id = id_field(map)?;
     let state = parse_grouped_light_state(
         required_field(map, STATE_ARGUMENT, "")?,
         STATE_ARGUMENT,
     )?;
     let request_id = optional_request_id(map)?;
-    let result = backend.set_group(&id, &state).map_err(ToolFailure::hue)?;
+    let verification = parse_verification(map, grouped_duration(&state))?;
+    let result = backend
+        .set_group_with_verification(&id, &state, verification)
+        .map_err(ToolFailure::hue)?;
     write_payload(&result, request_id)
 }
 
@@ -198,7 +215,7 @@ fn set_targets(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, Too
     let map = object(arguments)?;
     reject_unknown_fields(
         map,
-        &[TARGETS_ARGUMENT, DURATION_ARGUMENT, "request_id"],
+        &[TARGETS_ARGUMENT, DURATION_ARGUMENT, "request_id", "verify"],
         "",
     )?;
     let request_id = optional_request_id(map)?;
@@ -253,7 +270,16 @@ fn set_targets(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, Too
         }
         writes.push(TargetWrite::new(selector, state));
     }
-    let results = backend.set_targets(&writes).map_err(ToolFailure::hue)?;
+    let duration_ms = writes
+        .iter()
+        .filter_map(|write| write.state().dynamics().and_then(|item| item.duration_ms()))
+        .map(u64::from)
+        .max()
+        .unwrap_or(0);
+    let verification = parse_verification(map, duration_ms)?;
+    let results = backend
+        .set_targets_with_verification(&writes, verification)
+        .map_err(ToolFailure::hue)?;
     set_targets_payload(&results, request_id)
 }
 
@@ -268,6 +294,7 @@ fn adjust_brightness(backend: &dyn HueBackend, arguments: &Value) -> Result<Valu
             DURATION_ARGUMENT,
             INCLUDE_OFF_ARGUMENT,
             "request_id",
+            "verify",
         ],
         "",
     )?;
@@ -335,8 +362,15 @@ fn adjust_brightness(backend: &dyn HueBackend, arguments: &Value) -> Result<Valu
         }
         targets.push(selector);
     }
+    let verification = parse_verification(map, u64::from(duration))?;
     let results = backend
-        .adjust_brightness(&targets, adjustment, duration, include_off)
+        .adjust_brightness_with_verification(
+            &targets,
+            adjustment,
+            duration,
+            include_off,
+            verification,
+        )
         .map_err(ToolFailure::hue)?;
     adjust_payload(&results, request_id)
 }
@@ -565,6 +599,14 @@ fn write_payload<S: Serialize>(
     insert_string_list(&mut map, "skipped_light_ids", result.skipped_light_ids());
     if let Some(written_at) = result.written_at() {
         map.insert("written_at".to_owned(), json!(written_at));
+    }
+    map.insert(
+        "verification_attempts".to_owned(),
+        serde_json::to_value(result.verification_attempts())
+            .map_err(|_| ToolFailure::internal("failed to encode tool result"))?,
+    );
+    if let Some(confirmed_at) = result.confirmed_at() {
+        map.insert("confirmed_at".to_owned(), json!(confirmed_at));
     }
     if !result.verified() && !result.diagnostics().is_empty() {
         map.insert("diagnostics".to_owned(), json!(result.diagnostics()));
@@ -921,4 +963,62 @@ fn parse_signaling(value: &Value, path: &str) -> Result<SignalingState, ToolFail
         signaling = signaling.with_colors(colors).map_err(ToolFailure::hue)?;
     }
     Ok(signaling)
+}
+
+fn state_duration(state: &LightState) -> u64 {
+    state
+        .dynamics()
+        .and_then(|item| item.duration_ms())
+        .map(u64::from)
+        .unwrap_or(0)
+}
+
+fn grouped_duration(state: &GroupedLightState) -> u64 {
+    state
+        .dynamics()
+        .and_then(|item| item.duration_ms())
+        .map(u64::from)
+        .unwrap_or(0)
+}
+
+fn parse_verification(
+    map: &Map<String, Value>,
+    duration_ms: u64,
+) -> Result<Verification, ToolFailure> {
+    let verification = match map.get("verify") {
+        None => Verification::default_enabled(),
+        Some(Value::Bool(true)) => Verification::default_enabled(),
+        Some(Value::Bool(false)) => Verification::disabled(),
+        Some(Value::Object(object)) => {
+            reject_unknown_fields(object, &["poll_ms", "max_ms"], "verify")?;
+            let poll_ms = match object.get("poll_ms") {
+                None => DEFAULT_VERIFY_POLL_MS,
+                Some(value) => as_u32(value, "verify.poll_ms")? as u64,
+            };
+            if poll_ms == 0 || poll_ms > MAX_VERIFY_POLL_MS {
+                return Err(ToolFailure::validation(
+                    "argument verify.poll_ms is out of range",
+                ));
+            }
+            let max_ms = match object.get("max_ms") {
+                None => None,
+                Some(value) => {
+                    let parsed = as_u32(value, "verify.max_ms")? as u64;
+                    if parsed == 0 || parsed > MAX_VERIFY_MAX_MS {
+                        return Err(ToolFailure::validation(
+                            "argument verify.max_ms is out of range",
+                        ));
+                    }
+                    Some(parsed)
+                }
+            };
+            Verification::enabled_with(poll_ms, max_ms)
+        }
+        Some(_) => {
+            return Err(ToolFailure::validation(
+                "argument verify must be a boolean or a JSON object",
+            ));
+        }
+    };
+    Ok(verification.with_duration(duration_ms))
 }

@@ -1,12 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use hue_tools::{
     BrightnessAdjustment, HueBackend, HueReadResult, HueReadSource, HueResult, HueWriteResult,
     SceneLightResult, SceneRecallResult, TargetKind, TargetSelector, TargetState, TargetWrite,
-    TargetWriteResult, WritePath, WriteReason, WriteStatus,
+    TargetWriteResult, Verification, VerificationAttempt, WritePath, WriteReason, WriteStatus,
 };
 use libhue::state::{BRIGHTNESS_MAX, BRIGHTNESS_MIN, DimmingState, DynamicsState};
 use libhue::{
@@ -16,7 +15,8 @@ use libhue::{
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-pub(crate) const DEFAULT_WRITE_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(1);
+pub(crate) const DEFAULT_WRITE_CONFIRMATION_TIMEOUT: Duration = Duration::from_millis(5000);
+const MAX_VERIFICATION_ATTEMPTS: usize = 1024;
 const CONFIRMATION_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const NON_STATE_FIELDS: [&str; 5] = ["id", "type", "id_v1", "owner", "metadata"];
 const CONFIRMATION_TRANSIENT_FIELDS: [&str; 3] = ["alert", "dynamics", "signaling"];
@@ -449,6 +449,20 @@ struct WorkingResult {
     affected_light_ids: Vec<String>,
     skipped_light_ids: Vec<String>,
     written_at: Option<String>,
+    verification_attempts: Vec<VerificationAttempt>,
+    confirmed_at: Option<String>,
+    verification_disabled: bool,
+}
+
+fn push_attempt(
+    attempts: &mut Vec<VerificationAttempt>,
+    started: &Instant,
+    observed: Value,
+) {
+    if attempts.len() < MAX_VERIFICATION_ATTEMPTS {
+        let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        attempts.push(VerificationAttempt::new(elapsed, observed));
+    }
 }
 
 fn adjusted_brightness(current: f64, adjustment: BrightnessAdjustment) -> f64 {
@@ -522,10 +536,13 @@ struct WorkingRecallLight {
     error: Option<HueError>,
 }
 
+pub type ConfirmationSleeper = Arc<dyn Fn(Duration) + Send + Sync>;
+
 pub struct HueStoreBackend {
     store: Store,
     service: Arc<HueService>,
     confirmation_timeout: Duration,
+    confirmation_sleeper: ConfirmationSleeper,
     call_metrics: Arc<CallMetricsState>,
 }
 
@@ -534,12 +551,14 @@ impl HueStoreBackend {
         store: Store,
         service: Arc<HueService>,
         confirmation_timeout: Duration,
+        confirmation_sleeper: ConfirmationSleeper,
         call_metrics: Arc<CallMetricsState>,
     ) -> Self {
         Self {
             store,
             service,
             confirmation_timeout,
+            confirmation_sleeper,
             call_metrics,
         }
     }
@@ -549,7 +568,15 @@ impl HueStoreBackend {
     }
 
     fn mark_event(&self) {
-        self.call_metrics.mark_event(self.store.now());
+        self.mark_event_at(self.store.now());
+    }
+
+    fn mark_event_at(&self, at: std::time::SystemTime) {
+        self.call_metrics.mark_event(at);
+    }
+
+    fn sleep(&self, duration: Duration) {
+        (self.confirmation_sleeper)(duration);
     }
 
     fn connected(&self) -> bool {
@@ -661,27 +688,37 @@ impl HueStoreBackend {
         &self,
         key: &ResourceKey,
         requested: &Map<String, Value>,
-    ) -> HueResult<(bool, Value)> {
-        if let Some(observed) = self.matching_observed(key, requested) {
-            return Ok((true, observed));
+        verification: Verification,
+    ) -> HueResult<(bool, Value, Vec<VerificationAttempt>)> {
+        if !verification.is_enabled() {
+            return Ok((false, self.current_observed(key), Vec::new()));
         }
-        if !self.connected() {
-            return self.live_confirm(key, requested);
-        }
+        let base_ms = u64::try_from(self.confirmation_timeout.as_millis()).unwrap_or(u64::MAX);
+        let max = Duration::from_millis(verification.max_ms(base_ms));
+        let poll = Duration::from_millis(verification.poll_ms());
         let started = Instant::now();
+        let mut attempts = Vec::new();
         loop {
-            if let Some(observed) = self.matching_observed(key, requested) {
-                return Ok((true, observed));
+            let current = self.current_observed_map(key);
+            let observed = value_from_map(current.as_ref());
+            let matched = current
+                .as_ref()
+                .is_some_and(|map| matches_requested(map, requested));
+            push_attempt(&mut attempts, &started, observed.clone());
+            if matched {
+                return Ok((true, observed, attempts));
             }
             if !self.connected() {
-                return self.live_confirm(key, requested);
+                let (verified, live_observed) = self.live_confirm(key, requested)?;
+                push_attempt(&mut attempts, &started, live_observed.clone());
+                return Ok((verified, live_observed, attempts));
             }
             let elapsed = started.elapsed();
-            if elapsed >= self.confirmation_timeout {
-                return Ok((false, self.current_observed(key)));
+            if elapsed >= max {
+                return Ok((false, self.current_observed(key), attempts));
             }
-            let remaining = self.confirmation_timeout.saturating_sub(elapsed);
-            thread::sleep(remaining.min(CONFIRMATION_POLL_INTERVAL));
+            let remaining = max.saturating_sub(elapsed);
+            self.sleep(remaining.min(poll));
         }
     }
 
@@ -943,7 +980,7 @@ impl HueStoreBackend {
                     break;
                 }
                 let remaining_time = self.confirmation_timeout.saturating_sub(elapsed);
-                thread::sleep(remaining_time.min(CONFIRMATION_POLL_INTERVAL));
+                self.sleep(remaining_time.min(CONFIRMATION_POLL_INTERVAL));
             }
         }
         results
@@ -993,7 +1030,11 @@ impl HueStoreBackend {
         collected.unwrap_or_default()
     }
 
-    fn execute_plans(&self, plans: Vec<WritePlan>) -> HueResult<Vec<TargetWriteResult>> {
+    fn execute_plans(
+        &self,
+        plans: Vec<WritePlan>,
+        verification: Verification,
+    ) -> HueResult<Vec<TargetWriteResult>> {
         let target_count = plans.len();
         let put_count = plans
             .iter()
@@ -1026,6 +1067,9 @@ impl HueStoreBackend {
                         affected_light_ids: Vec::new(),
                         skipped_light_ids: vec![id.as_str().to_owned()],
                         written_at: None,
+                        verification_attempts: Vec::new(),
+                        confirmed_at: None,
+                        verification_disabled: false,
                     });
                 }
                 WritePlan::Light { id, state } => {
@@ -1061,6 +1105,9 @@ impl HueStoreBackend {
                                 affected_light_ids: affected,
                                 skipped_light_ids: Vec::new(),
                                 written_at: None,
+                        verification_attempts: Vec::new(),
+                        confirmed_at: None,
+                        verification_disabled: false,
                             });
                             pending.push(PendingWrite {
                                 index,
@@ -1091,6 +1138,9 @@ impl HueStoreBackend {
                                 affected_light_ids: Vec::new(),
                                 skipped_light_ids: Vec::new(),
                                 written_at: None,
+                        verification_attempts: Vec::new(),
+                        confirmed_at: None,
+                        verification_disabled: false,
                             });
                         }
                     }
@@ -1138,6 +1188,9 @@ impl HueStoreBackend {
                                 affected_light_ids,
                                 skipped_light_ids,
                                 written_at: None,
+                        verification_attempts: Vec::new(),
+                        confirmed_at: None,
+                        verification_disabled: false,
                             });
                             pending.push(PendingWrite {
                                 index,
@@ -1168,6 +1221,9 @@ impl HueStoreBackend {
                                 affected_light_ids,
                                 skipped_light_ids,
                                 written_at: None,
+                        verification_attempts: Vec::new(),
+                        confirmed_at: None,
+                        verification_disabled: false,
                             });
                         }
                     }
@@ -1185,52 +1241,88 @@ impl HueStoreBackend {
             }
         }
         if !pending.is_empty() {
-            let started = Instant::now();
-            loop {
-                let mut remaining = Vec::new();
+            if !verification.is_enabled() {
                 for item in pending.drain(..) {
-                    if let Some(observed) = self.matching_observed(&item.key, &item.requested) {
-                        let result = &mut results[item.index];
-                        result.verified = true;
-                        result.observed = observed;
-                    } else {
-                        remaining.push(item);
-                    }
+                    let result = &mut results[item.index];
+                    result.verified = false;
+                    result.observed = self.current_observed(&item.key);
+                    result.verification_disabled = true;
+                    result.reason = WriteReason::VerificationDisabled;
                 }
-                pending = remaining;
-                if pending.is_empty() {
-                    break;
-                }
-                if !self.connected() {
+            } else {
+                let base_ms =
+                    u64::try_from(self.confirmation_timeout.as_millis()).unwrap_or(u64::MAX);
+                let max = Duration::from_millis(verification.max_ms(base_ms));
+                let poll = Duration::from_millis(verification.poll_ms());
+                let started = Instant::now();
+                loop {
+                    let mut remaining_items = Vec::new();
                     for item in pending.drain(..) {
-                        let result = &mut results[item.index];
-                        match self.live_confirm(&item.key, &item.requested) {
-                            Ok((verified, observed)) => {
-                                result.verified = verified;
-                                result.observed = observed;
-                            }
-                            Err(error) => {
-                                result.verified = false;
-                                result.observed = self.current_observed(&item.key);
-                                result.error = Some(error);
-                            }
+                        let current = self.current_observed_map(&item.key);
+                        let observed = value_from_map(current.as_ref());
+                        let matched = current
+                            .as_ref()
+                            .is_some_and(|map| matches_requested(map, &item.requested));
+                        push_attempt(
+                            &mut results[item.index].verification_attempts,
+                            &started,
+                            observed.clone(),
+                        );
+                        if matched {
+                            let result = &mut results[item.index];
+                            result.verified = true;
+                            result.observed = observed;
+                        } else {
+                            remaining_items.push(item);
                         }
                     }
-                    break;
-                }
-                let elapsed = started.elapsed();
-                if elapsed >= self.confirmation_timeout {
-                    for item in pending.drain(..) {
-                        let result = &mut results[item.index];
-                        result.verified = false;
-                        result.observed = self.current_observed(&item.key);
+                    pending = remaining_items;
+                    if pending.is_empty() {
+                        break;
                     }
-                    break;
+                    if !self.connected() {
+                        for item in pending.drain(..) {
+                            let result = &mut results[item.index];
+                            match self.live_confirm(&item.key, &item.requested) {
+                                Ok((verified, observed)) => {
+                                    push_attempt(
+                                        &mut result.verification_attempts,
+                                        &started,
+                                        observed.clone(),
+                                    );
+                                    result.verified = verified;
+                                    result.observed = observed;
+                                }
+                                Err(error) => {
+                                    result.verified = false;
+                                    result.observed = self.current_observed(&item.key);
+                                    result.error = Some(error);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    let elapsed = started.elapsed();
+                    if elapsed >= max {
+                        for item in pending.drain(..) {
+                            let result = &mut results[item.index];
+                            result.verified = false;
+                            result.observed = self.current_observed(&item.key);
+                        }
+                        break;
+                    }
+                    let remaining_time = max.saturating_sub(elapsed);
+                    self.sleep(remaining_time.min(poll));
                 }
-                let remaining_time = self.confirmation_timeout.saturating_sub(elapsed);
-                thread::sleep(remaining_time.min(CONFIRMATION_POLL_INTERVAL));
+                let confirmed_at = self.store.now();
+                self.mark_event_at(confirmed_at);
+                let confirmed_at = crate::state_log::format_timestamp(confirmed_at);
+                for result in &mut results {
+                    if !result.skipped && result.verified {
+                        result.confirmed_at = Some(confirmed_at.clone());
+                    }
+                }
             }
-            self.mark_event();
         }
         Ok(results
             .into_iter()
@@ -1244,6 +1336,9 @@ impl HueStoreBackend {
                         let (status, reason) = error_status_reason(error);
                         result.status = status;
                         result.reason = reason;
+                    } else if result.verification_disabled {
+                        result.status = WriteStatus::AppliedUnverified;
+                        result.reason = WriteReason::VerificationDisabled;
                     } else {
                         let (status, reason) = verified_status_reason(result.verified);
                         result.status = status;
@@ -1251,6 +1346,8 @@ impl HueStoreBackend {
                     }
                 }
                 let written_at = result.written_at;
+                let verification_attempts = result.verification_attempts;
+                let confirmed_at = result.confirmed_at;
                 let built = TargetWriteResult::new(
                     result.resource_id,
                     result.resource_type,
@@ -1268,6 +1365,7 @@ impl HueStoreBackend {
                     result.post_state,
                     result.changed_fields,
                 )
+                .with_verification(verification_attempts, confirmed_at)
                 .with_light_ids(result.affected_light_ids, result.skipped_light_ids);
                 let built = if let Some(written_at) = written_at {
                     built.with_written_at(written_at)
@@ -1281,6 +1379,119 @@ impl HueStoreBackend {
                 }
             })
             .collect())
+    }
+    fn write_light(
+        &self,
+        id: &ResourceId,
+        state: &LightState,
+        verification: Verification,
+    ) -> HueResult<HueWriteResult<LightState>> {
+        let key = ResourceKey::new(ResourceType::Light.as_str(), id.clone());
+        let pre_write = self.current_observed_map(&key);
+        let pre_state = value_from_map(pre_write.as_ref());
+        let requested = confirmation_fields(state, pre_write.as_ref())?;
+        let expected = Value::Object(requested.clone());
+        self.call_metrics.set_counts(1, 1);
+        let result = self.service.set_light(id.clone(), state.clone());
+        let accepted_at = self.store.now();
+        let written_at = crate::state_log::format_timestamp(accepted_at);
+        self.call_metrics.mark_accept(accepted_at);
+        let result = result?;
+        let (verified, observed, attempts) = self.confirm_write(&key, &requested, verification)?;
+        let mut confirmed_at = None;
+        if verification.is_enabled() {
+            let event_at = self.store.now();
+            self.mark_event_at(event_at);
+            if verified {
+                confirmed_at = Some(crate::state_log::format_timestamp(event_at));
+            }
+        }
+        let (status, reason) = if verification.is_enabled() {
+            verified_status_reason(verified)
+        } else {
+            (
+                WriteStatus::AppliedUnverified,
+                WriteReason::VerificationDisabled,
+            )
+        };
+        let changed = changed_fields(&pre_state, &observed, &expected);
+        let diagnostics = result.diagnostics().to_vec();
+        let resource_id = result.resource_id().clone();
+        let resource_type = result.resource_type();
+        let applied = result.into_state();
+        Ok(HueWriteResult::new(
+            resource_id,
+            resource_type,
+            applied,
+            verified,
+            observed.clone(),
+            diagnostics,
+        )
+        .with_status_reason(status, reason)
+        .with_states(pre_state, expected, observed, changed)
+        .with_light_ids(vec![id.as_str().to_owned()], Vec::new())
+        .with_written_at(written_at)
+        .with_verification(attempts, confirmed_at))
+    }
+
+    fn write_group(
+        &self,
+        grouped_light_id: &ResourceId,
+        state: &GroupedLightState,
+        verification: Verification,
+    ) -> HueResult<HueWriteResult<GroupedLightState>> {
+        let key = ResourceKey::new(
+            ResourceType::GroupedLight.as_str(),
+            grouped_light_id.clone(),
+        );
+        let pre_write = self.current_observed_map(&key);
+        let pre_state = value_from_map(pre_write.as_ref());
+        let requested = confirmation_fields(state, pre_write.as_ref())?;
+        let expected = Value::Object(requested.clone());
+        self.call_metrics.set_counts(1, 1);
+        let result = self
+            .service
+            .set_group(grouped_light_id.clone(), state.clone());
+        let accepted_at = self.store.now();
+        let written_at = crate::state_log::format_timestamp(accepted_at);
+        self.call_metrics.mark_accept(accepted_at);
+        let result = result?;
+        let (verified, observed, attempts) = self.confirm_write(&key, &requested, verification)?;
+        let mut confirmed_at = None;
+        if verification.is_enabled() {
+            let event_at = self.store.now();
+            self.mark_event_at(event_at);
+            if verified {
+                confirmed_at = Some(crate::state_log::format_timestamp(event_at));
+            }
+        }
+        let (status, reason) = if verification.is_enabled() {
+            verified_status_reason(verified)
+        } else {
+            (
+                WriteStatus::AppliedUnverified,
+                WriteReason::VerificationDisabled,
+            )
+        };
+        let changed = changed_fields(&pre_state, &observed, &expected);
+        let (affected, skipped) = self.grouped_light_members(grouped_light_id);
+        let diagnostics = result.diagnostics().to_vec();
+        let resource_id = result.resource_id().clone();
+        let resource_type = result.resource_type();
+        let applied = result.into_state();
+        Ok(HueWriteResult::new(
+            resource_id,
+            resource_type,
+            applied,
+            verified,
+            observed.clone(),
+            diagnostics,
+        )
+        .with_status_reason(status, reason)
+        .with_states(pre_state, expected, observed, changed)
+        .with_light_ids(affected, skipped)
+        .with_written_at(written_at)
+        .with_verification(attempts, confirmed_at))
     }
 }
 
@@ -1389,38 +1600,16 @@ impl HueBackend for HueStoreBackend {
         id: &ResourceId,
         state: &LightState,
     ) -> HueResult<HueWriteResult<LightState>> {
-        let key = ResourceKey::new(ResourceType::Light.as_str(), id.clone());
-        let pre_write = self.current_observed_map(&key);
-        let pre_state = value_from_map(pre_write.as_ref());
-        let requested = confirmation_fields(state, pre_write.as_ref())?;
-        let expected = Value::Object(requested.clone());
-        self.call_metrics.set_counts(1, 1);
-        let result = self.service.set_light(id.clone(), state.clone());
-        let accepted_at = self.store.now();
-        let written_at = crate::state_log::format_timestamp(accepted_at);
-        self.call_metrics.mark_accept(accepted_at);
-        let result = result?;
-        let confirmation = self.confirm_write(&key, &requested);
-        self.mark_event();
-        let (verified, observed) = confirmation?;
-        let (status, reason) = verified_status_reason(verified);
-        let changed = changed_fields(&pre_state, &observed, &expected);
-        let diagnostics = result.diagnostics().to_vec();
-        let resource_id = result.resource_id().clone();
-        let resource_type = result.resource_type();
-        let applied = result.into_state();
-        Ok(HueWriteResult::new(
-            resource_id,
-            resource_type,
-            applied,
-            verified,
-            observed.clone(),
-            diagnostics,
-        )
-        .with_status_reason(status, reason)
-        .with_states(pre_state, expected, observed, changed)
-        .with_light_ids(vec![id.as_str().to_owned()], Vec::new())
-        .with_written_at(written_at))
+        self.write_light(id, state, Verification::default_enabled())
+    }
+
+    fn set_light_with_verification(
+        &self,
+        id: &ResourceId,
+        state: &LightState,
+        verification: Verification,
+    ) -> HueResult<HueWriteResult<LightState>> {
+        self.write_light(id, state, verification)
     }
 
     fn set_group(
@@ -1428,49 +1617,29 @@ impl HueBackend for HueStoreBackend {
         grouped_light_id: &ResourceId,
         state: &GroupedLightState,
     ) -> HueResult<HueWriteResult<GroupedLightState>> {
-        let key = ResourceKey::new(
-            ResourceType::GroupedLight.as_str(),
-            grouped_light_id.clone(),
-        );
-        let pre_write = self.current_observed_map(&key);
-        let pre_state = value_from_map(pre_write.as_ref());
-        let requested = confirmation_fields(state, pre_write.as_ref())?;
-        let expected = Value::Object(requested.clone());
-        self.call_metrics.set_counts(1, 1);
-        let result = self
-            .service
-            .set_group(grouped_light_id.clone(), state.clone());
-        let accepted_at = self.store.now();
-        let written_at = crate::state_log::format_timestamp(accepted_at);
-        self.call_metrics.mark_accept(accepted_at);
-        let result = result?;
-        let confirmation = self.confirm_write(&key, &requested);
-        self.mark_event();
-        let (verified, observed) = confirmation?;
-        let (status, reason) = verified_status_reason(verified);
-        let changed = changed_fields(&pre_state, &observed, &expected);
-        let (affected, skipped) = self.grouped_light_members(grouped_light_id);
-        let diagnostics = result.diagnostics().to_vec();
-        let resource_id = result.resource_id().clone();
-        let resource_type = result.resource_type();
-        let applied = result.into_state();
-        Ok(HueWriteResult::new(
-            resource_id,
-            resource_type,
-            applied,
-            verified,
-            observed.clone(),
-            diagnostics,
-        )
-        .with_status_reason(status, reason)
-        .with_states(pre_state, expected, observed, changed)
-        .with_light_ids(affected, skipped)
-        .with_written_at(written_at))
+        self.write_group(grouped_light_id, state, Verification::default_enabled())
+    }
+
+    fn set_group_with_verification(
+        &self,
+        grouped_light_id: &ResourceId,
+        state: &GroupedLightState,
+        verification: Verification,
+    ) -> HueResult<HueWriteResult<GroupedLightState>> {
+        self.write_group(grouped_light_id, state, verification)
     }
 
     fn set_targets(&self, targets: &[TargetWrite]) -> HueResult<Vec<TargetWriteResult>> {
+        self.set_targets_with_verification(targets, Verification::default_enabled())
+    }
+
+    fn set_targets_with_verification(
+        &self,
+        targets: &[TargetWrite],
+        verification: Verification,
+    ) -> HueResult<Vec<TargetWriteResult>> {
         let plans = self.build_plans(targets)?;
-        self.execute_plans(plans)
+        self.execute_plans(plans, verification)
     }
 
     fn adjust_brightness(
@@ -1480,8 +1649,25 @@ impl HueBackend for HueStoreBackend {
         duration: u32,
         include_off: bool,
     ) -> HueResult<Vec<TargetWriteResult>> {
+        self.adjust_brightness_with_verification(
+            targets,
+            adjustment,
+            duration,
+            include_off,
+            Verification::default_enabled(),
+        )
+    }
+
+    fn adjust_brightness_with_verification(
+        &self,
+        targets: &[TargetSelector],
+        adjustment: BrightnessAdjustment,
+        duration: u32,
+        include_off: bool,
+        verification: Verification,
+    ) -> HueResult<Vec<TargetWriteResult>> {
         let plans = self.build_adjust_plans(targets, adjustment, duration, include_off)?;
-        self.execute_plans(plans)
+        self.execute_plans(plans, verification)
     }
 
     fn recall_scene(

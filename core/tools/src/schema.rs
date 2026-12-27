@@ -175,6 +175,31 @@ fn id_arguments_schema(description: &str) -> Value {
     })
 }
 
+fn verify_schema() -> Value {
+    json!({
+        "description": "Confirmation polling control. false disables waiting; an object sets poll_ms (default 500) and max_ms (default max of 5000 and duration plus 1000); true or omitted uses defaults.",
+        "oneOf": [
+            {"type": "boolean"},
+            {
+                "type": "object",
+                "properties": {
+                    "poll_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 60000,
+                    },
+                    "max_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 86400000,
+                    },
+                },
+                "additionalProperties": false,
+            },
+        ],
+    })
+}
+
 fn request_id_schema() -> Value {
     json!({
         "type": "string",
@@ -185,11 +210,19 @@ fn request_id_schema() -> Value {
     })
 }
 
-fn mutation_arguments_schema(id_description: &str, field: &str, field_schema: Value) -> Value {
+fn mutation_arguments_schema(
+    id_description: &str,
+    field: &str,
+    field_schema: Value,
+    supports_verify: bool,
+) -> Value {
     let mut properties = Map::new();
     properties.insert("id".to_owned(), id_property(id_description));
     properties.insert(field.to_owned(), field_schema);
     properties.insert("request_id".to_owned(), request_id_schema());
+    if supports_verify {
+        properties.insert("verify".to_owned(), verify_schema());
+    }
     json!({
         "type": "object",
         "properties": Value::Object(properties),
@@ -521,6 +554,7 @@ fn hue_set_arguments_schema() -> Value {
                 "maximum": u32::MAX,
             },
             "request_id": request_id_schema(),
+            "verify": verify_schema(),
         },
         "required": ["targets"],
         "additionalProperties": false,
@@ -558,6 +592,7 @@ fn hue_adjust_arguments_schema() -> Value {
                 "description": "Adjust off lights without turning them on; defaults to false, which skips off lights.",
             },
             "request_id": request_id_schema(),
+            "verify": verify_schema(),
         },
         "required": ["targets"],
         "additionalProperties": false,
@@ -606,7 +641,12 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition::new(
             SET_LIGHT_TOOL,
             "Set writable state on a Hue light by resource ID. Provide at least one state field.",
-            mutation_arguments_schema("The Hue light resource ID.", "state", light_state_schema()),
+            mutation_arguments_schema(
+                "The Hue light resource ID.",
+                "state",
+                light_state_schema(),
+                true,
+            ),
         ),
         ToolDefinition::new(
             LIST_GROUPS_TOOL,
@@ -627,6 +667,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "The Hue grouped-light resource ID.",
                 "state",
                 grouped_light_state_schema(),
+                true,
             ),
         ),
         ToolDefinition::new(
@@ -643,6 +684,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "The Hue scene resource ID.",
                 "recall",
                 scene_recall_schema(),
+                false,
             ),
         ),
         ToolDefinition::new(

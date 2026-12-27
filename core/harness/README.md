@@ -247,8 +247,15 @@ default, accept optional `detail: true` for full resources, and
 `hue_list_lights` accepts an optional `on` boolean filter; row shapes and result
 fields are documented in `core/tools/README.md`.
 
-The write-confirmation timeout defaults to 1 second and can be injected through
-`HarnessOptions::with_write_confirmation_timeout` for tests. A write whose
+Write confirmation is controlled per call by `hue_tools::Verification`: by
+default it polls every 500 ms for a 5000 ms window (extended by
+`VERIFY_DURATION_MARGIN_MS` when the write duration is longer); an explicit
+`max_ms` overrides the window and `verify: false` skips waiting and reports
+`verification_disabled`. Attempts record the observed cache state at each poll
+and verified writes report `confirmed_at`. The base window defaults to 5 seconds
+and can be injected through `HarnessOptions::with_write_confirmation_timeout`
+for tests; tests can also inject a confirmation sleeper through
+`HarnessOptions::with_confirmation_sleeper`. A write whose
 requested fields are already present in the cache confirms immediately. If the
 listener is disconnected after the PUT, the backend performs one live GET and
 reports the fresh observed state. The backend captures the pre-write state, the

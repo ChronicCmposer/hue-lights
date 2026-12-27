@@ -5,8 +5,8 @@ use hue_tools::{
     HUE_SET_TOOL, HueBackend, HueReadResult, HueResult, HueWriteResult, LIST_GROUPS_TOOL,
     LIST_LIGHTS_TOOL, LIST_SCENES_TOOL, MAX_SET_TARGETS, RECALL_SCENE_TOOL, SET_GROUP_TOOL,
     SET_LIGHT_TOOL, SceneLightResult, SceneRecallResult, TargetSelector, TargetState, TargetWrite,
-    TargetWriteResult, ToolDefinition, ToolOutcome, WritePath, execute_tool, execute_tool_json,
-    tool_definitions,
+    TargetWriteResult, ToolDefinition, ToolOutcome, Verification, VerificationAttempt, WritePath,
+    execute_tool, execute_tool_json, tool_definitions,
 };
 use libhue::state::{
     BRIGHTNESS_MAX, BRIGHTNESS_MIN, DimmingState, DynamicsState, GRADIENT_POINTS_MAX,
@@ -69,6 +69,9 @@ struct FakeBackend {
     recall_scene_verified: bool,
     recall_scene_lights: Vec<SceneLightResult>,
     recall_scene_diagnostics: Vec<String>,
+    last_verification: Mutex<Option<Verification>>,
+    set_light_attempts: Vec<VerificationAttempt>,
+    set_light_confirmed_at: Option<String>,
     calls: Mutex<Vec<RecordedCall>>,
 }
 
@@ -91,6 +94,9 @@ impl FakeBackend {
             recall_scene_verified: true,
             recall_scene_lights: Vec::new(),
             recall_scene_diagnostics: Vec::new(),
+            last_verification: Mutex::new(None),
+            set_light_attempts: Vec::new(),
+            set_light_confirmed_at: None,
             calls: Mutex::new(Vec::new()),
         }
     }
@@ -156,6 +162,18 @@ impl HueBackend for FakeBackend {
         ))
     }
 
+    fn set_light_with_verification(
+        &self,
+        id: &ResourceId,
+        state: &LightState,
+        verification: Verification,
+    ) -> HueResult<HueWriteResult<LightState>> {
+        *self.last_verification.lock().expect("verification lock") = Some(verification);
+        let result = self.set_light(id, state)?;
+        Ok(result
+            .with_verification(self.set_light_attempts.clone(), self.set_light_confirmed_at.clone()))
+    }
+
     fn set_group(
         &self,
         grouped_light_id: &ResourceId,
@@ -183,6 +201,16 @@ impl HueBackend for FakeBackend {
         ))
     }
 
+    fn set_group_with_verification(
+        &self,
+        grouped_light_id: &ResourceId,
+        state: &GroupedLightState,
+        verification: Verification,
+    ) -> HueResult<HueWriteResult<GroupedLightState>> {
+        *self.last_verification.lock().expect("verification lock") = Some(verification);
+        self.set_group(grouped_light_id, state)
+    }
+
     fn set_targets(&self, targets: &[TargetWrite]) -> HueResult<Vec<TargetWriteResult>> {
         self.record(RecordedCall::SetTargets {
             targets: targets
@@ -197,6 +225,15 @@ impl HueBackend for FakeBackend {
             return Err(error.clone());
         }
         Ok(self.set_targets_results.clone())
+    }
+
+    fn set_targets_with_verification(
+        &self,
+        targets: &[TargetWrite],
+        verification: Verification,
+    ) -> HueResult<Vec<TargetWriteResult>> {
+        *self.last_verification.lock().expect("verification lock") = Some(verification);
+        self.set_targets(targets)
     }
 
     fn adjust_brightness(
@@ -216,6 +253,18 @@ impl HueBackend for FakeBackend {
             return Err(error.clone());
         }
         Ok(self.adjust_results.clone())
+    }
+
+    fn adjust_brightness_with_verification(
+        &self,
+        targets: &[TargetSelector],
+        adjustment: BrightnessAdjustment,
+        duration: u32,
+        include_off: bool,
+        verification: Verification,
+    ) -> HueResult<Vec<TargetWriteResult>> {
+        *self.last_verification.lock().expect("verification lock") = Some(verification);
+        self.adjust_brightness(targets, adjustment, duration, include_off)
     }
 
     fn recall_scene(
@@ -393,9 +442,14 @@ fn mutation_schemas_require_id_and_payload_object() {
         assert_eq!(parameters["type"], "object");
         assert_eq!(parameters["additionalProperties"], false);
         assert_eq!(parameters["required"], json!(["id", field]));
+        let expected_keys: Vec<&str> = if tool == RECALL_SCENE_TOOL {
+            vec!["id", field, "request_id"]
+        } else {
+            vec!["id", field, "request_id", "verify"]
+        };
         assert_eq!(
             sorted_keys(&parameters["properties"]),
-            sorted(&["id", field, "request_id"])
+            sorted(&expected_keys)
         );
         let id = &parameters["properties"]["id"];
         assert_eq!(id["type"], "string");
@@ -706,6 +760,7 @@ fn set_light_accepts_each_writable_field_and_serializes_only_requested_state() {
                     "resource_type": "light",
                     "state": expected,
                     "verified": true,
+                    "verification_attempts": [],
                     "status": "applied_verified",
                     "reason": "confirmed",
                     "observed": expected,
@@ -1062,6 +1117,7 @@ fn set_group_accepts_grouped_light_state_and_serializes_requested_fields() {
                     "resource_type": "grouped_light",
                     "state": expected,
                     "verified": true,
+                    "verification_attempts": [],
                     "status": "applied_verified",
                     "reason": "confirmed",
                     "observed": expected,
@@ -1540,6 +1596,7 @@ fn execute_tool_json_parses_mutation_arguments_and_rejects_malformed_json() {
                 "resource_type": "light",
                 "state": {"dimming": {"brightness": 12.5}},
                 "verified": true,
+                "verification_attempts": [],
                 "status": "applied_verified",
                 "reason": "confirmed",
                 "observed": {"dimming": {"brightness": 12.5}},
@@ -1756,6 +1813,7 @@ fn accepted_unverified_writes_return_ok_with_status_reason_and_diagnostics() {
                 "resource_type": "light",
                 "state": {"on": {"on": true}, "dimming": {"brightness": 55.0}},
                 "verified": false,
+                "verification_attempts": [],
                 "status": "applied_unverified",
                 "reason": "no_state_echo",
                 "observed": {"on": {"on": false}},
@@ -1790,6 +1848,7 @@ fn accepted_unverified_writes_return_ok_with_status_reason_and_diagnostics() {
                 "resource_type": "grouped_light",
                 "state": {"on": {"on": true}, "dimming": {"brightness": 70.0}},
                 "verified": false,
+                "verification_attempts": [],
                 "status": "applied_unverified",
                 "reason": "no_state_echo",
                 "observed": {"on": {"on": false}},
@@ -1801,6 +1860,151 @@ fn accepted_unverified_writes_return_ok_with_status_reason_and_diagnostics() {
                 "skipped_light_ids": [],
             }
         })
+    );
+}
+
+#[test]
+fn verify_argument_parses_defaults_disable_and_custom_poll_window() {
+    let backend = FakeBackend::new();
+    let outcome = execute_tool(
+        &backend,
+        SET_LIGHT_TOOL,
+        &json!({"id": "light-1", "state": {"on": {"on": true}}}),
+    );
+    assert_success(&outcome);
+    let default = backend.last_verification.lock().expect("verification lock").expect("set");
+    assert!(default.is_enabled());
+    assert_eq!(default.poll_ms(), 500);
+    assert_eq!(default.max_ms(5000), 5000);
+
+    let outcome = execute_tool(
+        &backend,
+        SET_LIGHT_TOOL,
+        &json!({"id": "light-1", "state": {"on": {"on": true}}, "verify": false}),
+    );
+    assert_success(&outcome);
+    let disabled = backend.last_verification.lock().expect("verification lock").expect("set");
+    assert!(!disabled.is_enabled());
+
+    let outcome = execute_tool(
+        &backend,
+        SET_LIGHT_TOOL,
+        &json!({
+            "id": "light-1",
+            "state": {"on": {"on": true}},
+            "verify": {"poll_ms": 100, "max_ms": 2500}
+        }),
+    );
+    assert_success(&outcome);
+    let custom = backend.last_verification.lock().expect("verification lock").expect("set");
+    assert!(custom.is_enabled());
+    assert_eq!(custom.poll_ms(), 100);
+    assert_eq!(custom.max_ms(5000), 2500);
+
+    let outcome = execute_tool(
+        &backend,
+        SET_LIGHT_TOOL,
+        &json!({
+            "id": "light-1",
+            "state": {"on": {"on": true}, "dynamics": {"duration": 2000}}
+        }),
+    );
+    assert_success(&outcome);
+    let scaled = backend.last_verification.lock().expect("verification lock").expect("set");
+    assert_eq!(scaled.max_ms(5000), 5000);
+    assert_eq!(scaled.max_ms(1000), 3000);
+
+    let outcome = execute_tool(
+        &backend,
+        SET_GROUP_TOOL,
+        &json!({"id": "grouped-1", "state": {"on": {"on": true}}, "verify": false}),
+    );
+    assert_success(&outcome);
+    assert!(!backend
+        .last_verification
+        .lock()
+        .expect("verification lock")
+        .expect("set")
+        .is_enabled());
+
+    let outcome = execute_tool(
+        &backend,
+        HUE_SET_TOOL,
+        &json!({
+            "targets": [{
+                "target": {"id": "light-1"},
+                "state": {"on": {"on": true}, "dynamics": {"duration": 1500}}
+            }],
+            "verify": {"poll_ms": 25}
+        }),
+    );
+    assert_success(&outcome);
+    let set_targets_verify = backend
+        .last_verification
+        .lock()
+        .expect("verification lock")
+        .expect("set");
+    assert_eq!(set_targets_verify.poll_ms(), 25);
+    assert_eq!(set_targets_verify.max_ms(0), 2500);
+
+    let outcome = execute_tool(
+        &backend,
+        HUE_ADJUST_TOOL,
+        &json!({
+            "targets": [{"id": "light-1"}],
+            "brightness_delta": 5,
+            "duration": 2000,
+            "verify": {"max_ms": 100}
+        }),
+    );
+    assert_success(&outcome);
+    let adjust_verify = backend
+        .last_verification
+        .lock()
+        .expect("verification lock")
+        .expect("set");
+    assert_eq!(adjust_verify.max_ms(5000), 100);
+
+    for bad in [
+        json!({"id": "light-1", "state": {"on": {"on": true}}, "verify": 5}),
+        json!({"id": "light-1", "state": {"on": {"on": true}}, "verify": {"poll_ms": 0}}),
+        json!({"id": "light-1", "state": {"on": {"on": true}}, "verify": {"poll_ms": 60001}}),
+        json!({"id": "light-1", "state": {"on": {"on": true}}, "verify": {"max_ms": 86400001}}),
+        json!({"id": "light-1", "state": {"on": {"on": true}}, "verify": {"unknown": 1}}),
+    ] {
+        let outcome = execute_tool(&backend, SET_LIGHT_TOOL, &bad);
+        assert_eq!(outcome.error_category(), Some("validation"));
+    }
+}
+
+#[test]
+fn write_payload_includes_verification_attempts_and_confirmed_at() {
+    let mut backend = FakeBackend::new();
+    backend.set_light_attempts = vec![
+        VerificationAttempt::new(0, json!({"on": {"on": false}})),
+        VerificationAttempt::new(20, json!({"on": {"on": true}})),
+    ];
+    backend.set_light_confirmed_at = Some("2020-01-01T12:34:56.789Z".to_owned());
+    let outcome = execute_tool(
+        &backend,
+        SET_LIGHT_TOOL,
+        &json!({
+            "id": "light-1",
+            "state": {"on": {"on": true}},
+            "verify": {"poll_ms": 10}
+        }),
+    );
+    let value = assert_success(&outcome);
+    assert_eq!(
+        value["result"]["verification_attempts"],
+        json!([
+            {"at_ms": 0, "observed": {"on": {"on": false}}},
+            {"at_ms": 20, "observed": {"on": {"on": true}}}
+        ])
+    );
+    assert_eq!(
+        value["result"]["confirmed_at"],
+        json!("2020-01-01T12:34:56.789Z")
     );
 }
 
@@ -1879,7 +2083,7 @@ fn hue_set_schema_defines_targets_selector_duration_and_state() {
     assert_eq!(parameters["required"], json!(["targets"]));
     assert_eq!(
         sorted_keys(&parameters["properties"]),
-        sorted(&["targets", "duration", "request_id"])
+        sorted(&["targets", "duration", "request_id", "verify"])
     );
     let duration = &parameters["properties"]["duration"];
     assert_eq!(duration["type"], "integer");
@@ -2087,6 +2291,7 @@ fn hue_set_returns_per_target_results_with_path_state_verified_and_observed() {
                     "reason": "confirmed",
                     "state": {"on": {"on": true}, "dynamics": {"duration": 0}},
                     "verified": true,
+                    "verification_attempts": [],
                     "observed": {"on": {"on": true}, "dynamics": {"duration": 0}},
                     "pre_state": null,
                     "expected": null,
@@ -2104,6 +2309,7 @@ fn hue_set_returns_per_target_results_with_path_state_verified_and_observed() {
                     "reason": "confirmed",
                     "state": {"dimming": {"brightness": 50.0}},
                     "verified": true,
+                    "verification_attempts": [],
                     "observed": {"dimming": {"brightness": 50.0}},
                     "pre_state": null,
                     "expected": null,
@@ -2461,7 +2667,8 @@ fn hue_adjust_schema_defines_targets_adjustment_duration_and_include_off() {
             "brightness_delta",
             "duration",
             "include_off",
-            "request_id"
+            "request_id",
+            "verify"
         ])
     );
     let targets = &parameters["properties"]["targets"];

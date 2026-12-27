@@ -9,7 +9,9 @@ pub mod schema;
 pub use backend::{
     BrightnessAdjustment, HueBackend, HueReadResult, HueReadSource, HueResult, HueWriteResult,
     SceneLightResult, SceneRecallResult, TargetKind, TargetSelector, TargetState, TargetWrite,
-    TargetWriteResult, WritePath, WriteReason, WriteStatus,
+    TargetWriteResult, Verification, VerificationAttempt, WritePath, WriteReason, WriteStatus,
+    DEFAULT_VERIFY_MAX_MS, DEFAULT_VERIFY_POLL_MS, MAX_VERIFY_MAX_MS, MAX_VERIFY_POLL_MS,
+    VERIFY_DURATION_MARGIN_MS,
 };
 pub use execute::{execute_tool, execute_tool_json};
 pub use outcome::ToolOutcome;

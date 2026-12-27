@@ -10,6 +10,7 @@ implements `HueBackend` over its own cache, live client, and error mapping.
 | Item | Role |
 | --- | --- |
 | `HueBackend`, `HueResult`, `HueWriteResult` | Object-safe synchronous backend trait implemented by the host, plus the write result type with status, reason, pre/expected/post state, changed fields, affected/skipped light IDs, and `written_at` |
+| `Verification`, `VerificationAttempt` | Per-write confirmation polling control (`poll_ms`, `max_ms`, duration scaling) and one observed cache snapshot at each poll |
 | `WriteStatus`, `WriteReason` | Stable per-target write outcomes (`applied_verified`, `applied_unverified`, `partial`, `rejected`, `transport_error`) and reason codes (`confirmed`, `no_state_echo`, `verification_disabled`, `http_error`, `transport_error`) |
 | `SceneRecallResult`, `SceneLightResult` | Event-confirmed scene recall result with per-light verification, status, reason, observations, errors, and advisory diagnostics |
 | `HueReadResult`, `HueReadSource` | Read value plus freshness metadata: `source` (`cache` or `live`) and `as_of` snapshot timestamp |
@@ -57,7 +58,7 @@ failures, `unconfirmed` when a backend call reports that category, and the
 
 Write results carry `verified`, `status`, `reason`, `pre_state`, `expected`,
 `post_state`, `changed_fields`, `affected_light_ids`, `skipped_light_ids`,
-`observed`, and `written_at`. `status` is `applied_verified` when the write was
+`observed`, `written_at`, `verification_attempts`, and `confirmed_at`. `status` is `applied_verified` when the write was
 confirmed, `applied_unverified` when the bridge accepted the PUT but no
 confirming echo arrived, `rejected` when the bridge rejected the PUT,
 `transport_error` when the request failed in transport, and `partial` on a
@@ -68,7 +69,13 @@ the expected keys whose post-write value differs from `pre_state`.
 `affected_light_ids` and `skipped_light_ids` describe member lights for a
 grouped-light write (off members are skipped by the bridge) or the written light
 and skipped off lights for `hue_adjust`. `written_at` is the harness-clock
-accept timestamp formatted as `YYYY-MM-DDTHH:MM:SS.mmmZ`. Write tools also
+accept timestamp formatted as `YYYY-MM-DDTHH:MM:SS.mmmZ`. `verification_attempts`
+lists one `{at_ms, observed}` entry per poll check, with `confirmed_at` set to
+the confirmation timestamp when verified. `verify: false` disables waiting and
+returns `verified: false`, `status: "applied_unverified"`, empty attempts, and
+`reason: "verification_disabled"`; the default polls every 500 ms with a 5000 ms
+window, and a write duration longer than the base window extends it by 1000 ms
+unless `max_ms` is set explicitly (bounded by 86400000 ms). Write tools also
 accept an optional `request_id` (1 to 128 characters of letters, digits,
 underscore, or hyphen) and echo it at the top level of the result or error
 object.
@@ -113,14 +120,14 @@ arguments JSON returns the `validation` message `arguments must be valid JSON`.
 | `hue_bridge_info` | `{}` | `{"bridge": BridgeResource, "source", "as_of"}` | Reads bridge metadata |
 | `hue_list_lights` | `{"on"?: boolean, "detail"?: boolean}` | `{"lights": [CompactLight \| LightResource], "source", "as_of"}` | Lists lights as compact rows by default, optionally filtered by `on` |
 | `hue_get_light` | `{"id": string}` | `{"light": LightResource, "source", "as_of"}` | Gets one full light by resource ID |
-| `hue_set_light` | `{"id": string, "state": LightState, "request_id"?: string}` | `{"resource_id", "resource_type", "state", "verified", "observed"}` | Sends a light state patch and waits for confirmation |
+| `hue_set_light` | `{"id": string, "state": LightState, "request_id"?: string, "verify"?: boolean | VerifyWindow}` | `{"resource_id", "resource_type", "state", "verified", "observed"}` | Sends a light state patch and waits for confirmation |
 | `hue_list_groups` | `{"detail"?: boolean}` | `{"groups": [CompactGroup \| GroupView], "source", "as_of"}` | Lists unified rooms and zones as compact rows by default |
 | `hue_get_group` | `{"id": string}` | `{"group": GroupView, "source", "as_of"}` | Gets one full room or zone by its room/zone resource ID |
-| `hue_set_group` | `{"id": string, "state": GroupedLightState, "request_id"?: string}` | `{"resource_id", "resource_type", "state", "verified", "observed"}` | Sets a grouped light by grouped-light resource ID and waits for confirmation |
+| `hue_set_group` | `{"id": string, "state": GroupedLightState, "request_id"?: string, "verify"?: boolean | VerifyWindow}` | `{"resource_id", "resource_type", "state", "verified", "observed"}` | Sets a grouped light by grouped-light resource ID and waits for confirmation |
 | `hue_list_scenes` | `{"detail"?: boolean}` | `{"scenes": [CompactScene \| SceneResource], "source", "as_of"}` | Lists scenes as compact rows by default |
 | `hue_recall_scene` | `{"id": string, "recall": SceneRecall, "request_id"?: string}` | `{"resource_id", "resource_type", "recall", "verified", "results"}` | Recalls a scene with optional duration and brightness and waits for member-light confirmation |
-| `hue_set` | `{"targets": [{"target": TargetSelector, "state": LightState}], "duration"?: integer, "request_id"?: string}` | `{"results": [{"resource_id", "resource_type", "path", "state", "verified", "observed"}]}` | Resolves targets, applies the group policy, and writes one or more targets |
-| `hue_adjust` | `{"targets": [TargetSelector], "factor"?: number, "brightness_delta"?: number, "duration"?: integer, "include_off"?: boolean, "request_id"?: string}` | `{"results": [AdjustResult]}` | Adjusts each resolved light's brightness relative to its confirmed cached brightness |
+| `hue_set` | `{"targets": [{"target": TargetSelector, "state": LightState}], "duration"?: integer, "request_id"?: string, "verify"?: boolean | VerifyWindow}` | `{"results": [{"resource_id", "resource_type", "path", "state", "verified", "observed"}]}` | Resolves targets, applies the group policy, and writes one or more targets |
+| `hue_adjust` | `{"targets": [TargetSelector], "factor"?: number, "brightness_delta"?: number, "duration"?: integer, "include_off"?: boolean, "request_id"?: string, "verify"?: boolean | VerifyWindow}` | `{"results": [AdjustResult]}` | Adjusts each resolved light's brightness relative to its confirmed cached brightness |
 
 The three list tools return compact rows when `detail` is absent or `false`,
 and the original full resource shape when `detail` is `true`. `hue_get_light`
@@ -271,9 +278,10 @@ callback.
 
 ## Known limitations
 
-- Write confirmation waits up to a fixed 1-second deadline (injectable only in
-  tests) and has no tool argument to extend it. `written_at` comes from the
-  harness clock; the bridge exposes no clock field in the current model. Relative `dimming_delta` is
+- Write confirmation windows are bounded to 86400000 ms (`verify.max_ms` or the
+  default 5000 ms scaled by duration) and poll intervals to 60000 ms. `written_at`
+  comes from the harness clock; the bridge exposes no clock field in the current
+  model. Relative `dimming_delta` is
   confirmed from an absolute expected brightness only for `up`/`down` actions
   with `brightness_delta`; `stop`, omitted `brightness_delta`, `alert`,
   `dynamics`, and `signaling` are transient and do not wait for a state event.

@@ -1,6 +1,6 @@
 ---
 status: in-progress
-phase: 1
+phase: 2
 updated: 2026-12-27
 ---
 
@@ -61,12 +61,12 @@ Git and release rules:
 
 ### Phase F2: Verification switch and poll observations
 
-- [ ] F2.1 Reproduce first (red): add hermetic tests with an injected clock and sleeper that fail on current behavior — write tools reject `verify`, return no `verification_attempts` or `confirmed_at`, and cannot poll at a caller-supplied interval or window.
-- [ ] F2.2 Add the `verify` argument to `hue_set_light`, `hue_set_group`, `hue_set`, and `hue_adjust`: `false` disables waiting, or an object with optional `poll_ms` (positive bounded integer, default 500) and `max_ms` (positive bounded integer, default `max(5000, duration + margin)` when a duration is supplied). Add strict schema validation and `additionalProperties: false`.
-- [ ] F2.3 Replace the fixed confirmation loop in `core/harness/src/backend.rs` with a per-call bounded poll loop using the injected clock and a test sleeper seam: one shared deadline across all targets, bounded attempts, no lock held across waits, and cancellation limited to the call. Return `verification_attempts` (ordered `{at_ms, observed}` entries), `confirmed_at` (injected-clock timestamp or absent), and the `verification_disabled` reason when verification is off. Keep the live-GET fallback for a disconnected listener and the existing transient-field confirmation rules.
-- [ ] F2.4 Add tests for default-on verification, `verify: false`, custom `poll_ms`/`max_ms`, long-duration default `max_ms` scaling, one shared deadline, attempt cap, `confirmed_at`, and timeout when the poll window expires.
-- [ ] F2.5 Update both package READMEs for the `verify` argument, defaults, scaling rule, and response fields.
-- [ ] F2.6 Verify: `bazel build //core/... --jobs=1` and `bazel test //core/tools:mutation_tools_test //core/harness:backend_test //core/harness:store_test //core/harness:e2e_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
+- [x] F2.1 Reproduce first (red): add hermetic tests with an injected clock and sleeper that fail on current behavior — write tools reject `verify`, return no `verification_attempts` or `confirmed_at`, and cannot poll at a caller-supplied interval or window.
+- [x] F2.2 Add the `verify` argument to `hue_set_light`, `hue_set_group`, `hue_set`, and `hue_adjust`: `false` disables waiting, or an object with optional `poll_ms` (positive bounded integer, default 500) and `max_ms` (positive bounded integer, default `max(5000, duration + margin)` when a duration is supplied). Add strict schema validation and `additionalProperties: false`.
+- [x] F2.3 Replace the fixed confirmation loop in `core/harness/src/backend.rs` with a per-call bounded poll loop using the injected clock and a test sleeper seam: one shared deadline across all targets, bounded attempts, no lock held across waits, and cancellation limited to the call. Return `verification_attempts` (ordered `{at_ms, observed}` entries), `confirmed_at` (injected-clock timestamp or absent), and the `verification_disabled` reason when verification is off. Keep the live-GET fallback for a disconnected listener and the existing transient-field confirmation rules.
+- [x] F2.4 Add tests for default-on verification, `verify: false`, custom `poll_ms`/`max_ms`, long-duration default `max_ms` scaling, one shared deadline, attempt cap, `confirmed_at`, and timeout when the poll window expires.
+- [x] F2.5 Update both package READMEs for the `verify` argument, defaults, scaling rule, and response fields.
+- [x] F2.6 Verify: `bazel build //core/... --jobs=1` and `bazel test //core/tools:mutation_tools_test //core/harness:backend_test //core/harness:store_test //core/harness:e2e_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
 - [ ] F2.7 Review and log defects (`F2-NN`); commit locally.
 
 ### Phase F3: Read freshness, advancing `as_of`, and live-read controls
@@ -114,4 +114,5 @@ Git and release rules:
 - Phases run F1 through F6 in sequence; each ends with its verification commands, review, defect log entries (`F<phase>-NN`), and a local commit.
 - Hermetic tests use committed fixtures, loopback mock bridge/model servers, injected clocks, injected sleepers, and injectable timeouts. Opt-in live checks stay excluded from the default gate.
 - Existing tool names and fields are preserved; new fields and arguments are additive except the accepted-but-unverified write envelope rule, which the user approved.
+- Phase F2 gate: passed 2026-12-27. Write tools accept `verify` (boolean or bounded `poll_ms`/`max_ms` window), default to 500 ms polls over a 5000 ms window scaled by write duration, return `verification_attempts` and `confirmed_at`, and use injected-clock-free monotonic boundary timing with an injectable confirmation sleeper. `bazel build //core/... --jobs=1` succeeded; focused tests and comment lints pass. Review found and fixed F2-01 and F2-02; no open Critical or High defect.
 - Phase F1 gate: passed 2026-12-27. Write results carry `status`, `reason`, `pre_state`, `expected`, `post_state`, `changed_fields`, `affected_light_ids`, `skipped_light_ids`, `written_at`, and echoed `request_id`; accepted-but-unverified writes return `ok: true` with `verified: false`, while PUT rejection and transport errors keep `ok: false`. `bazel build //core/... --jobs=1` succeeded; the focused seven-target test and lint command passed 7/7. Review fixed F1-01 and F1-02; no open Critical or High defect.

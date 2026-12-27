@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::thread;
 use std::time::Duration;
 
 use hue_tools::HueBackend;
@@ -6,7 +7,8 @@ use libhue::{BridgeEndpoint, BridgeTrustConfig, HueClient, HueClientOptions, Hue
 
 use crate::actions::StoreAction;
 use crate::backend::{
-    DEFAULT_WRITE_CONFIRMATION_TIMEOUT, HueEffects, HueStoreBackend, map_state_log_error,
+    ConfirmationSleeper, DEFAULT_WRITE_CONFIRMATION_TIMEOUT, HueEffects, HueStoreBackend,
+    map_state_log_error,
 };
 use crate::listener::SseListenerHandle;
 use crate::service::HueService;
@@ -26,6 +28,7 @@ pub struct HarnessOptions {
     logger: Option<Arc<dyn StateUpdateLogger>>,
     clock: Arc<dyn Clock>,
     write_confirmation_timeout: Duration,
+    confirmation_sleeper: ConfirmationSleeper,
     metrics_logger: Option<Arc<dyn ToolMetricsLogger>>,
     metrics_warning: ToolMetricsWarning,
 }
@@ -40,6 +43,7 @@ impl HarnessOptions {
             logger: None,
             clock: Arc::new(SystemClock),
             write_confirmation_timeout: DEFAULT_WRITE_CONFIRMATION_TIMEOUT,
+            confirmation_sleeper: Arc::new(thread::sleep),
             metrics_logger: None,
             metrics_warning: default_tool_metrics_warning(),
         }
@@ -77,6 +81,11 @@ impl HarnessOptions {
 
     pub fn with_write_confirmation_timeout(mut self, timeout: Duration) -> Self {
         self.write_confirmation_timeout = timeout;
+        self
+    }
+
+    pub fn with_confirmation_sleeper(mut self, sleeper: ConfirmationSleeper) -> Self {
+        self.confirmation_sleeper = sleeper;
         self
     }
 }
@@ -143,6 +152,7 @@ impl Harness {
             store.clone(),
             service.clone(),
             options.write_confirmation_timeout,
+            options.confirmation_sleeper,
             call_metrics.clone(),
         ));
         let executor = ToolExecutor::new(

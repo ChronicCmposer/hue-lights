@@ -442,3 +442,23 @@ No other defects found. Checked all changed files for comments in Starlark, Rust
 - Resolution or next step: Fixed by moving the computed member lists into the error result alongside the other state fields.
 
 No other defects found. Checked write status and reason mapping, accepted-unverified `ok: true` behavior, PUT rejection and transport error envelopes, pre/expected/post state capture and changed-field calculation, grouped member affected/skipped IDs, harness-clock `written_at`, `request_id` validation and echo without rejected-value echo, recall per-light status/reason, secret handling, comment-free sources, ownership and modes (`999:992`, files `0660`), focused build and seven-target test/lint run. Review identified F1-01 and F1-02, both fixed; no open Critical or High defect. Phase F1 gate: passed.
+
+## Phase F2 — Built-in verification switch and poll observations — 2026-12-27
+
+### F2-01
+- Severity: Medium
+- Category: Confirmation timing / verification window scaling
+- Status: fixed
+- Evidence: The first F2 implementation applied `duration + 1000` margin even when the write duration was zero, so an injected 700 ms confirmation window became 1000 ms and `set_targets_shares_one_confirmation_deadline_across_targets` observed a late second event as verified instead of returned `unverified`. `Verification::max_ms` now uses the base window unchanged when duration is zero and scales only for nonzero duration; the shared-deadline test passes.
+- Description: Duration scaling enlarged explicit and base confirmation windows for zero-duration writes.
+- Resolution or next step: Fixed in `core/tools/src/backend.rs`; `//core/harness:backend_test` passes.
+
+### F2-02
+- Severity: Medium
+- Category: Schema scope / recall tool contract
+- Status: fixed
+- Evidence: Adding `verify` to the shared mutation argument schema also exposed it on `hue_recall_scene`, which F2 did not change and which has no backend verification-window parameter. `mutation_schemas_require_id_and_payload_object` and the recall schema test exposed the extra property. The shared builder now takes `supports_verify`; only `hue_set_light` and `hue_set_group` include `verify`.
+- Description: `verify` leaked into the recall tool schema through a shared helper.
+- Resolution or next step: Fixed in `core/tools/src/schema.rs`; mutation tool schema tests pass.
+
+No other defects found. Checked `verify` parsing for defaults, boolean disable, custom bounds, invalid values, duration scaling across `set_light`, `set_group`, `hue_set`, and `hue_adjust`; poll attempts and `confirmed_at` payloads; disabled write behavior; shared confirmation deadlines; injected sleeper seam; comment-free sources; ownership and modes (`999:992`, files `0660`); focused builds and tests. Review identified F2-01 and F2-02, both fixed; no open Critical or High defect. Phase F2 gate: passed.
