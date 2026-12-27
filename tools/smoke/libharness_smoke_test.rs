@@ -1,8 +1,13 @@
-use std::ffi::CStr;
-use std::os::raw::c_char;
+use std::ffi::{CStr, c_void};
+use std::os::raw::{c_char, c_int};
 
 unsafe extern "C" {
     fn libharness_build_info() -> *mut c_char;
+    fn libharness_session_run(
+        options: *const c_void,
+        out_exit_code: *mut c_int,
+        out_error_json: *mut *mut c_char,
+    ) -> c_int;
     fn libharness_string_free(text: *mut c_char);
 }
 
@@ -17,14 +22,21 @@ fn build_info_returns_pinned_version_and_commit() {
             .to_owned();
         libharness_string_free(info);
         assert!(
-            text.contains("\"version\":\"0.3.29\""),
+            text.contains("\"version\":\"0.3.30\""),
             "build info missing pinned version: {text}"
         );
         assert!(
-            text.contains("\"commit\":\"e39cd42aa9b0337c08e9e1e0615616a68e9347aa\""),
+            text.contains("\"commit\":\"785cd28656408f4ba590107bbc2d720e41c25641\""),
             "build info missing pinned commit: {text}"
         );
     }
+}
+
+#[test]
+fn session_run_symbol_is_linked() {
+    let symbol: unsafe extern "C" fn(*const c_void, *mut c_int, *mut *mut c_char) -> c_int =
+        libharness_session_run;
+    assert!(symbol as usize != 0);
 }
 
 #[test]

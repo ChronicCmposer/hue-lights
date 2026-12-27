@@ -70,17 +70,19 @@ No overlay or patch files are needed for these crates.
 `third_party/linters` pins the precompiled Starlark and C lint archives, and
 `third_party/workspace-tools` pins the build-provenance and publish binaries.
 `third_party/libharness` pins the stripped `libharness` `linux/aarch64` musl
-release archive `libharness-linux-aarch64-musl-v0.3.29.tar.gz`
-(`d6fbcc2486235c07d04de7ded9ac83b70577a30a26775c430552ac0e089e0f27`) from
-`ChronicCmposer/harness` release tag `v0.3.29` (commit
-`e39cd42aa9b0337c08e9e1e0615616a68e9347aa`), verifies the extracted
+release archive `libharness-linux-aarch64-musl-v0.3.30.tar.gz`
+(`683982b12f002efb016a117f0108f2879b277f7b610ecdf3ade6a9a3e945756f`) from
+`ChronicCmposer/harness` release tag `v0.3.30` (commit
+`785cd28656408f4ba590107bbc2d720e41c25641`), verifies the extracted
 `lib/libharness.a`
-(`5490985f8cc4b115c6f786f9a02b74ca47fc3325f65c2ac507849832164d9335`) and
+(`4bc4448a449b372d8da497ef4a3b3ba855aaaa4a96cb14abcee7a7832d8fdab0`) and
 `include/libharness.h`
-(`cd487163c967cda519b5f4db7dbad9dc9677e0aa17308e28cf168fb6c176cf54`), and
+(`6d2687a914e9a648724635d204de9d2bd5458fff4fa311b5581cef15409ece82`), and
 exposes a `cc_import`/`cc_library` `libharness` target. Its extension uses
 Bazel-native archive extraction and file-URL downloads only, so no host archive
-or hashing tool runs.
+or hashing tool runs. `//tools/smoke:libharness_smoke_test` links the archive,
+checks the pinned build version and commit, and verifies `libharness_session_run`
+from the shared-session C ABI.
 `third_party/starlark-go` source-vendors the `go.starlark.net/syntax` parser
 used by the third-party verifier.
 
