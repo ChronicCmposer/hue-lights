@@ -202,6 +202,12 @@ impl TargetWrite {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BrightnessAdjustment {
+    Factor(f64),
+    Delta(f64),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WritePath {
@@ -243,6 +249,7 @@ pub struct TargetWriteResult {
     observed: Value,
     error: Option<HueError>,
     diagnostics: Vec<String>,
+    skipped: bool,
 }
 
 impl TargetWriteResult {
@@ -266,7 +273,13 @@ impl TargetWriteResult {
             observed,
             error,
             diagnostics,
+            skipped: false,
         }
+    }
+
+    pub fn with_skipped(mut self) -> Self {
+        self.skipped = true;
+        self
     }
 
     pub fn resource_id(&self) -> &ResourceId {
@@ -300,6 +313,10 @@ impl TargetWriteResult {
     pub fn diagnostics(&self) -> &[String] {
         &self.diagnostics
     }
+
+    pub fn skipped(&self) -> bool {
+        self.skipped
+    }
 }
 
 pub trait HueBackend: Send + Sync {
@@ -328,6 +345,14 @@ pub trait HueBackend: Send + Sync {
     ) -> HueResult<HueWriteResult<GroupedLightState>>;
 
     fn set_targets(&self, targets: &[TargetWrite]) -> HueResult<Vec<TargetWriteResult>>;
+
+    fn adjust_brightness(
+        &self,
+        targets: &[TargetSelector],
+        adjustment: BrightnessAdjustment,
+        duration: u32,
+        include_off: bool,
+    ) -> HueResult<Vec<TargetWriteResult>>;
 
     fn recall_scene(
         &self,

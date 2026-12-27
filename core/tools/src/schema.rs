@@ -16,6 +16,7 @@ pub const LIST_GROUPS_TOOL: &str = "hue_list_groups";
 pub const GET_GROUP_TOOL: &str = "hue_get_group";
 pub const SET_GROUP_TOOL: &str = "hue_set_group";
 pub const HUE_SET_TOOL: &str = "hue_set";
+pub const HUE_ADJUST_TOOL: &str = "hue_adjust";
 pub const LIST_SCENES_TOOL: &str = "hue_list_scenes";
 pub const RECALL_SCENE_TOOL: &str = "hue_recall_scene";
 pub const MAX_SET_TARGETS: usize = 32;
@@ -514,6 +515,42 @@ fn hue_set_arguments_schema() -> Value {
     })
 }
 
+fn hue_adjust_arguments_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "targets": {
+                "type": "array",
+                "description": "Lights, rooms, or zones whose brightness to adjust relative to each light's confirmed brightness.",
+                "minItems": 1,
+                "maxItems": MAX_SET_TARGETS,
+                "items": target_selector_schema(),
+            },
+            "factor": {
+                "type": "number",
+                "description": "Multiplier applied to each light's confirmed brightness. Set exactly one of factor or brightness_delta.",
+                "minimum": 0,
+            },
+            "brightness_delta": {
+                "type": "number",
+                "description": "Percentage points added to each light's confirmed brightness. Set exactly one of factor or brightness_delta.",
+            },
+            "duration": {
+                "type": "integer",
+                "description": "Transition duration in milliseconds; defaults to 0.",
+                "minimum": 0,
+                "maximum": u32::MAX,
+            },
+            "include_off": {
+                "type": "boolean",
+                "description": "Adjust off lights without turning them on; defaults to false, which skips off lights.",
+            },
+        },
+        "required": ["targets"],
+        "additionalProperties": false,
+    })
+}
+
 fn scene_recall_schema() -> Value {
     json!({
         "type": "object",
@@ -599,6 +636,11 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             HUE_SET_TOOL,
             "Set state on one or more Hue lights, rooms, or zones by resource ID or exact case-insensitive name. Groups use one grouped-light write unless off members must be affected, then each member light. Duration defaults to 0 ms.",
             hue_set_arguments_schema(),
+        ),
+        ToolDefinition::new(
+            HUE_ADJUST_TOOL,
+            "Adjust brightness on one or more Hue lights, rooms, or zones relative to each light's confirmed brightness by factor or brightness_delta. Results round to the nearest integer and clamp to 0-100. Off lights are skipped unless include_off is true; duration defaults to 0 ms.",
+            hue_adjust_arguments_schema(),
         ),
     ]
 }

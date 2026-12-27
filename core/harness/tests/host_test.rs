@@ -1522,7 +1522,7 @@ fn one_shot_tool_roundtrip_uses_real_hue_tools() {
     let requests = model.requests();
     assert_eq!(requests.len(), 2);
     let first = requests[0].json();
-    assert_eq!(first["tools"].as_array().expect("tools").len(), 10);
+    assert_eq!(first["tools"].as_array().expect("tools").len(), 11);
     let second_messages = requests[1].messages();
     let tool_message = second_messages
         .iter()

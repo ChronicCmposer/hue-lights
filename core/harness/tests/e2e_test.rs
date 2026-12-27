@@ -965,7 +965,7 @@ fn one_shot_tool_roundtrip_mutates_light_and_consumes_results() {
     let requests = model.requests();
     assert_eq!(requests.len(), 3);
     let first = requests[0].json();
-    assert_eq!(first["tools"].as_array().expect("tools").len(), 10);
+    assert_eq!(first["tools"].as_array().expect("tools").len(), 11);
     let first_messages = requests[0].messages();
     assert_eq!(first_messages[0]["content"], SYSTEM_PROMPT);
     assert!(first_messages[1]["content"]

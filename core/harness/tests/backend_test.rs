@@ -6,8 +6,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use hue_harness::{Clock, FixedClock, Harness, HarnessOptions, ListenerStatus, SeedStatus};
 use hue_tools::{
-    HueReadSource, SET_LIGHT_TOOL, TargetKind, TargetSelector, TargetState, TargetWrite,
-    WritePath, execute_tool,
+    BrightnessAdjustment, HueReadSource, SET_LIGHT_TOOL, TargetKind, TargetSelector, TargetState,
+    TargetWrite, WritePath, execute_tool,
 };
 use libhue::state::{
     ColorState, DimmingState, DynamicsState, Effect, EffectsState, GradientPoint, GradientState,
@@ -531,6 +531,21 @@ fn room_with_lights_json(id: &str, name: &str, light_ids: &[&str]) -> Value {
     })
 }
 
+fn zone_with_lights_json(id: &str, name: &str, light_ids: &[&str]) -> Value {
+    let children: Vec<Value> = light_ids
+        .iter()
+        .map(|light_id| json!({"rid": light_id, "rtype": "light"}))
+        .collect();
+    json!({
+        "id": id,
+        "type": "zone",
+        "id_v1": "/zones/1",
+        "children": children,
+        "services": [],
+        "metadata": {"name": name, "archetype": "hallway"}
+    })
+}
+
 fn grouped_light_owned_json(
     id: &str,
     owner_kind: &str,
@@ -554,6 +569,14 @@ fn write_id(id: &str, state: LightState) -> TargetWrite {
 
 fn write_name(name: &str, kind: Option<TargetKind>, state: LightState) -> TargetWrite {
     TargetWrite::new(TargetSelector::from_name(name, kind), state)
+}
+
+fn selector_id(id: &str) -> TargetSelector {
+    TargetSelector::from_id(resource_id(id), None)
+}
+
+fn selector_name(name: &str, kind: Option<TargetKind>) -> TargetSelector {
+    TargetSelector::from_name(name, kind)
 }
 
 fn wait_until(label: &str, timeout: Duration, condition: impl Fn() -> bool) {
@@ -1760,6 +1783,558 @@ fn set_targets_rejects_duplicates_that_resolve_to_the_same_resource() {
     assert_eq!(error.context(), "target 2: duplicate target: light");
     assert!(!error.context().contains("light-1"));
     assert!(!error.context().contains("Desk"));
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        0
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn adjust_brightness_factor_rounds_half_up_and_applies_multiplier() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 20.0),
+        light_json("light-2", "Lamp", true, 33.0),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("factor puts", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/light/light-1") == 1
+                && state_for_emitter.count_requests("PUT", "/clip/v2/resource/light/light-2") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-adjust-factor",
+            vec![
+                json!({"id": "light-1", "type": "light", "dimming": {"brightness": 10.0}}),
+                json!({"id": "light-2", "type": "light", "dimming": {"brightness": 17.0}}),
+            ],
+        );
+    });
+    let results = backend
+        .adjust_brightness(
+            &[selector_id("light-1"), selector_id("light-2")],
+            BrightnessAdjustment::Factor(0.5),
+            0,
+            false,
+        )
+        .expect("adjust factor");
+    emitter.join().expect("join emitter");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].resource_id(), &resource_id("light-1"));
+    assert_eq!(results[0].path(), WritePath::Lights);
+    assert!(!results[0].skipped());
+    assert!(results[0].verified());
+    assert_eq!(results[0].observed()["dimming"]["brightness"], 10.0);
+    assert_eq!(results[1].resource_id(), &resource_id("light-2"));
+    assert!(results[1].verified());
+    assert_eq!(results[1].observed()["dimming"]["brightness"], 17.0);
+    match results[0].state() {
+        TargetState::Light(state) => {
+            assert!(state.on().is_none());
+            assert_eq!(state.dimming().expect("dimming").brightness(), 10.0);
+            assert_eq!(
+                state.dynamics().expect("dynamics").duration_ms(),
+                Some(0)
+            );
+        }
+        other => panic!("unexpected state: {other:?}"),
+    }
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        1
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-2"),
+        1
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn adjust_brightness_factor_clamps_to_brightness_bounds() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-high", "High", true, 70.0),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("factor high put", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/light/light-high") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-adjust-high-clamp",
+            vec![json!({"id": "light-high", "type": "light", "dimming": {"brightness": 100.0}})],
+        );
+    });
+    let high = backend
+        .adjust_brightness(
+            &[selector_id("light-high")],
+            BrightnessAdjustment::Factor(2.0),
+            0,
+            false,
+        )
+        .expect("adjust high");
+    emitter.join().expect("join emitter");
+    assert_eq!(high.len(), 1);
+    assert!(high[0].verified());
+    assert_eq!(high[0].observed()["dimming"]["brightness"], 100.0);
+
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("factor zero put", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/light/light-high") == 2
+        });
+        state_for_emitter.emit_update(
+            "evt-adjust-low-clamp",
+            vec![json!({"id": "light-high", "type": "light", "dimming": {"brightness": 0.0}})],
+        );
+    });
+    let low = backend
+        .adjust_brightness(
+            &[selector_id("light-high")],
+            BrightnessAdjustment::Factor(0.0),
+            0,
+            false,
+        )
+        .expect("adjust low");
+    emitter.join().expect("join emitter");
+    assert_eq!(low.len(), 1);
+    assert!(low[0].verified());
+    assert_eq!(low[0].observed()["dimming"]["brightness"], 0.0);
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn adjust_brightness_delta_math_rounds_and_clamps() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 40.0),
+        light_json("light-2", "Lamp", true, 90.0),
+        light_json("light-3", "Low", true, 20.0),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("delta puts", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/light/light-1") == 1
+                && state_for_emitter.count_requests("PUT", "/clip/v2/resource/light/light-2") == 1
+                && state_for_emitter.count_requests("PUT", "/clip/v2/resource/light/light-3") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-adjust-delta",
+            vec![
+                json!({"id": "light-1", "type": "light", "dimming": {"brightness": 15.0}}),
+                json!({"id": "light-2", "type": "light", "dimming": {"brightness": 65.0}}),
+                json!({"id": "light-3", "type": "light", "dimming": {"brightness": 0.0}}),
+            ],
+        );
+    });
+    let results = backend
+        .adjust_brightness(
+            &[
+                selector_id("light-1"),
+                selector_id("light-2"),
+                selector_id("light-3"),
+            ],
+            BrightnessAdjustment::Delta(-25.5),
+            0,
+            false,
+        )
+        .expect("adjust delta");
+    emitter.join().expect("join emitter");
+    assert_eq!(results.len(), 3);
+    assert!(results.iter().all(|result| result.verified()));
+    assert_eq!(results[0].observed()["dimming"]["brightness"], 15.0);
+    assert_eq!(results[1].observed()["dimming"]["brightness"], 65.0);
+    assert_eq!(results[2].observed()["dimming"]["brightness"], 0.0);
+
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("delta clamp put", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/light/light-1") == 2
+        });
+        state_for_emitter.emit_update(
+            "evt-adjust-delta-high",
+            vec![json!({"id": "light-1", "type": "light", "dimming": {"brightness": 100.0}})],
+        );
+    });
+    let clamped = backend
+        .adjust_brightness(
+            &[selector_id("light-1")],
+            BrightnessAdjustment::Delta(100.0),
+            0,
+            false,
+        )
+        .expect("adjust delta high");
+    emitter.join().expect("join emitter");
+    assert_eq!(clamped.len(), 1);
+    assert!(clamped[0].verified());
+    assert_eq!(clamped[0].observed()["dimming"]["brightness"], 100.0);
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn adjust_brightness_expands_room_and_zone_targets_to_member_lights() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 20.0),
+        light_json("light-2", "Lamp", true, 40.0),
+        light_json("light-3", "Hall Light", true, 60.0),
+        room_with_lights_json("room-1", "Living Room", &["light-1", "light-2"]),
+        grouped_light_owned_json("grouped-1", "room", "room-1", true, 65.0),
+        zone_with_lights_json("zone-1", "Hall", &["light-3"]),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("group expansion puts", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/light/light-1") == 1
+                && state_for_emitter.count_requests("PUT", "/clip/v2/resource/light/light-2") == 1
+                && state_for_emitter.count_requests("PUT", "/clip/v2/resource/light/light-3") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-adjust-groups",
+            vec![
+                json!({"id": "light-1", "type": "light", "dimming": {"brightness": 10.0}}),
+                json!({"id": "light-2", "type": "light", "dimming": {"brightness": 20.0}}),
+                json!({"id": "light-3", "type": "light", "dimming": {"brightness": 30.0}}),
+            ],
+        );
+    });
+    let results = backend
+        .adjust_brightness(
+            &[
+                selector_name("living room", Some(TargetKind::Room)),
+                selector_name("Hall", Some(TargetKind::Zone)),
+            ],
+            BrightnessAdjustment::Factor(0.5),
+            0,
+            false,
+        )
+        .expect("adjust groups");
+    emitter.join().expect("join emitter");
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0].resource_id(), &resource_id("light-1"));
+    assert_eq!(results[1].resource_id(), &resource_id("light-2"));
+    assert_eq!(results[2].resource_id(), &resource_id("light-3"));
+    assert!(results.iter().all(|result| result.verified()));
+    assert!(results
+        .iter()
+        .all(|result| result.path() == WritePath::Lights));
+    assert_eq!(results[0].observed()["dimming"]["brightness"], 10.0);
+    assert_eq!(results[1].observed()["dimming"]["brightness"], 20.0);
+    assert_eq!(results[2].observed()["dimming"]["brightness"], 30.0);
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/grouped_light/grouped-1"),
+        0
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn adjust_brightness_skips_off_lights_by_default_and_reports_skipped() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Off", false, 30.0),
+        light_json("light-2", "On", true, 40.0),
+        room_with_lights_json("room-1", "Living Room", &["light-1", "light-2"]),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("skip adjust put", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/light/light-2") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-adjust-skip",
+            vec![json!({"id": "light-2", "type": "light", "dimming": {"brightness": 20.0}})],
+        );
+    });
+    let results = backend
+        .adjust_brightness(
+            &[selector_name("Living Room", Some(TargetKind::Room))],
+            BrightnessAdjustment::Factor(0.5),
+            0,
+            false,
+        )
+        .expect("adjust skipping off");
+    emitter.join().expect("join emitter");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].resource_id(), &resource_id("light-1"));
+    assert!(results[0].skipped());
+    assert!(!results[0].verified());
+    assert!(results[0].error().is_none());
+    assert_eq!(results[0].observed()["on"]["on"], false);
+    assert_eq!(results[0].observed()["dimming"]["brightness"], 30.0);
+    assert_eq!(results[1].resource_id(), &resource_id("light-2"));
+    assert!(!results[1].skipped());
+    assert!(results[1].verified());
+    assert_eq!(results[1].observed()["dimming"]["brightness"], 20.0);
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        0
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-2"),
+        1
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn adjust_brightness_include_off_adjusts_off_light_without_turning_on() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Off", false, 30.0),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("include off put", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/light/light-1") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-adjust-include-off",
+            vec![json!({"id": "light-1", "type": "light", "dimming": {"brightness": 15.0}})],
+        );
+    });
+    let results = backend
+        .adjust_brightness(
+            &[selector_id("light-1")],
+            BrightnessAdjustment::Factor(0.5),
+            250,
+            true,
+        )
+        .expect("adjust include off");
+    emitter.join().expect("join emitter");
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].skipped());
+    assert!(results[0].verified());
+    assert_eq!(results[0].observed()["dimming"]["brightness"], 15.0);
+    assert_eq!(results[0].observed()["on"]["on"], false);
+    match results[0].state() {
+        TargetState::Light(state) => {
+            assert!(state.on().is_none());
+            assert_eq!(state.dimming().expect("dimming").brightness(), 15.0);
+            assert_eq!(
+                state.dynamics().expect("dynamics").duration_ms(),
+                Some(250)
+            );
+        }
+        other => panic!("unexpected state: {other:?}"),
+    }
+    let light = backend
+        .get_light(&resource_id("light-1"))
+        .expect("light")
+        .into_value();
+    assert!(!light.on().on());
+    assert_eq!(light.dimming().expect("dimming").brightness(), 15.0);
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn adjust_brightness_reads_confirmed_cache_brightness() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 20.0),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    server.state.emit_update(
+        "evt-adjust-cache",
+        vec![json!({"id": "light-1", "type": "light", "dimming": {"brightness": 80.0}})],
+    );
+    wait_until("cache brightness update", Duration::from_secs(2), || {
+        backend
+            .get_light(&resource_id("light-1"))
+            .map(|light| {
+                light
+                    .into_value()
+                    .dimming()
+                    .is_some_and(|dimming| dimming.brightness() == 80.0)
+            })
+            .unwrap_or(false)
+    });
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("cache adjust put", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/light/light-1") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-adjust-cache-result",
+            vec![json!({"id": "light-1", "type": "light", "dimming": {"brightness": 40.0}})],
+        );
+    });
+    let results = backend
+        .adjust_brightness(
+            &[selector_id("light-1")],
+            BrightnessAdjustment::Factor(0.5),
+            0,
+            false,
+        )
+        .expect("adjust cache");
+    emitter.join().expect("join emitter");
+    assert_eq!(results.len(), 1);
+    assert!(results[0].verified());
+    assert_eq!(results[0].observed()["dimming"]["brightness"], 40.0);
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn adjust_brightness_reports_partial_put_failure_and_confirmed_target() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 20.0),
+        light_json("light-2", "Lamp", true, 40.0),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    server.state.fail_next_puts(1);
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("partial adjust put", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/light/light-2") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-adjust-partial",
+            vec![json!({"id": "light-2", "type": "light", "dimming": {"brightness": 20.0}})],
+        );
+    });
+    let results = backend
+        .adjust_brightness(
+            &[selector_id("light-1"), selector_id("light-2")],
+            BrightnessAdjustment::Factor(0.5),
+            0,
+            false,
+        )
+        .expect("adjust partial");
+    emitter.join().expect("join emitter");
+    assert_eq!(results.len(), 2);
+    assert!(!results[0].verified());
+    let error = results[0].error().expect("first target error");
+    assert_eq!(error.category(), ErrorCategory::Http);
+    assert_eq!(error.status_code(), Some(400));
+    assert_eq!(results[0].observed()["dimming"]["brightness"], 20.0);
+    assert!(results[1].verified());
+    assert!(results[1].error().is_none());
+    assert_eq!(results[1].observed()["dimming"]["brightness"], 20.0);
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn adjust_brightness_unconfirmed_target_reports_observed_cache() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 20.0),
+    ]);
+    let harness = server.harness_with(Duration::from_millis(300), reconnect_policy());
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let results = backend
+        .adjust_brightness(
+            &[selector_id("light-1")],
+            BrightnessAdjustment::Factor(0.5),
+            0,
+            false,
+        )
+        .expect("adjust unconfirmed");
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].skipped());
+    assert!(!results[0].verified());
+    assert!(results[0].error().is_none());
+    assert_eq!(results[0].observed()["dimming"]["brightness"], 20.0);
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn adjust_brightness_rejects_missing_brightness_empty_group_and_duplicates() {
+    let mut no_dimming = light_json("light-nodim", "No Dim", true, 0.0);
+    no_dimming
+        .as_object_mut()
+        .expect("light object")
+        .remove("dimming");
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        no_dimming,
+        light_json("light-1", "Desk", true, 20.0),
+        room_with_lights_json("room-1", "Living Room", &["light-1"]),
+        room_with_lights_json("room-empty", "Empty", &[]),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let missing = backend
+        .adjust_brightness(
+            &[selector_id("light-nodim")],
+            BrightnessAdjustment::Factor(0.5),
+            0,
+            false,
+        )
+        .expect_err("missing brightness");
+    assert_eq!(missing.category(), ErrorCategory::Validation);
+    assert_eq!(missing.context(), "target 1: light has no brightness");
+    let empty = backend
+        .adjust_brightness(
+            &[selector_name("Empty", Some(TargetKind::Room))],
+            BrightnessAdjustment::Factor(0.5),
+            0,
+            false,
+        )
+        .expect_err("empty group");
+    assert_eq!(empty.category(), ErrorCategory::Validation);
+    assert_eq!(empty.context(), "target 1: group has no member lights");
+    let duplicate = backend
+        .adjust_brightness(
+            &[
+                selector_id("light-1"),
+                selector_name("Living Room", Some(TargetKind::Room)),
+            ],
+            BrightnessAdjustment::Factor(0.5),
+            0,
+            false,
+        )
+        .expect_err("duplicate expanded target");
+    assert_eq!(duplicate.category(), ErrorCategory::Validation);
+    assert_eq!(duplicate.context(), "target 2: duplicate target: light");
     assert_eq!(
         server
             .state

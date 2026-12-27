@@ -4,9 +4,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use hue_tools::{
-    HueBackend, HueReadResult, HueReadSource, HueResult, HueWriteResult, TargetKind,
-    TargetSelector, TargetState, TargetWrite, TargetWriteResult, WritePath,
+    BrightnessAdjustment, HueBackend, HueReadResult, HueReadSource, HueResult, HueWriteResult,
+    TargetKind, TargetSelector, TargetState, TargetWrite, TargetWriteResult, WritePath,
 };
+use libhue::state::{BRIGHTNESS_MAX, BRIGHTNESS_MIN, DimmingState, DynamicsState};
 use libhue::{
     BridgeResource, GroupKind, GroupView, GroupedLightState, HueError, LightResource, LightState,
     MutationResult, ResourceId, ResourceType, SceneRecall, SceneResource,
@@ -340,6 +341,10 @@ enum WritePlan {
         grouped_light_id: ResourceId,
         state: GroupedLightState,
     },
+    Skipped {
+        id: ResourceId,
+        state: LightState,
+    },
 }
 
 struct PendingWrite {
@@ -357,6 +362,15 @@ struct WorkingResult {
     observed: Value,
     error: Option<HueError>,
     diagnostics: Vec<String>,
+    skipped: bool,
+}
+
+fn adjusted_brightness(current: f64, adjustment: BrightnessAdjustment) -> f64 {
+    let raw = match adjustment {
+        BrightnessAdjustment::Factor(factor) => current * factor,
+        BrightnessAdjustment::Delta(delta) => current + delta,
+    };
+    raw.round().clamp(BRIGHTNESS_MIN, BRIGHTNESS_MAX)
 }
 
 pub struct HueStoreBackend {
@@ -612,11 +626,103 @@ impl HueStoreBackend {
         Ok(plans)
     }
 
+    fn build_adjust_plans(
+        &self,
+        targets: &[TargetSelector],
+        adjustment: BrightnessAdjustment,
+        duration: u32,
+        include_off: bool,
+    ) -> HueResult<Vec<WritePlan>> {
+        if targets.is_empty() {
+            return Err(HueError::validation(
+                "targets must contain at least one target",
+            ));
+        }
+        if !self.connected() {
+            self.refresh_all()?;
+        }
+        let (lights, groups) = self.store.select(
+            |state| -> HueResult<(Vec<LightResource>, Vec<GroupView>)> {
+                let lights = state.lights()?;
+                let groups = state.groups()?;
+                Ok((lights, groups))
+            },
+        )?;
+        let candidates = build_candidates(&lights, &groups);
+        let light_by_id: BTreeMap<ResourceId, LightResource> = lights
+            .into_iter()
+            .map(|light| (light.id().clone(), light))
+            .collect();
+        let mut plans = Vec::new();
+        let mut written_keys = BTreeSet::new();
+        for (index, selector) in targets.iter().enumerate() {
+            let target = resolve_target(&candidates, selector)
+                .map_err(|error| with_target_index(index, error))?;
+            let target_lights: Vec<LightResource> = match target {
+                ResolvedTarget::Light(light) => vec![light],
+                ResolvedTarget::Group(group) => {
+                    let members = group_members(&group, &light_by_id)
+                        .map_err(|error| with_target_index(index, error))?;
+                    if members.is_empty() {
+                        return Err(with_target_index(
+                            index,
+                            HueError::validation("group has no member lights"),
+                        ));
+                    }
+                    members.into_iter().cloned().collect()
+                }
+            };
+            for light in target_lights {
+                let id = light.id().clone();
+                let key = ResourceKey::new(ResourceType::Light.as_str(), id.clone());
+                if !written_keys.insert(key) {
+                    return Err(with_target_index(
+                        index,
+                        HueError::validation("duplicate target: light"),
+                    ));
+                }
+                let brightness = light
+                    .dimming()
+                    .ok_or_else(|| {
+                        with_target_index(index, HueError::validation("light has no brightness"))
+                    })?
+                    .brightness();
+                let adjusted = adjusted_brightness(brightness, adjustment);
+                let dimming = DimmingState::new(adjusted)
+                    .map_err(|error| with_target_index(index, error))?;
+                let state = LightState::new()
+                    .with_dimming(dimming)
+                    .with_dynamics(DynamicsState::new().with_duration(duration));
+                if !include_off && !light.on().on() {
+                    plans.push(WritePlan::Skipped { id, state });
+                } else {
+                    plans.push(WritePlan::Light { id, state });
+                }
+            }
+        }
+        Ok(plans)
+    }
+
     fn execute_plans(&self, plans: Vec<WritePlan>) -> HueResult<Vec<TargetWriteResult>> {
         let mut results = Vec::with_capacity(plans.len());
         let mut pending = Vec::new();
         for plan in plans {
             match plan {
+                WritePlan::Skipped { id, state } => {
+                    let key = ResourceKey::new(ResourceType::Light.as_str(), id.clone());
+                    let observed = self.current_observed(&key);
+                    results.push(WorkingResult {
+                        resource_id: id,
+                        resource_type: ResourceType::Light,
+                        path: WritePath::Lights,
+                        state: TargetState::Light(state),
+                        verified: false,
+                        observed,
+                        error: None,
+                        diagnostics: Vec::new(),
+                        skipped: true,
+                    });
+                }
                 WritePlan::Light { id, state } => {
                     let requested = confirmation_fields(&state)?;
                     let key = ResourceKey::new(ResourceType::Light.as_str(), id.clone());
@@ -636,6 +742,7 @@ impl HueStoreBackend {
                                 observed: Value::Null,
                                 error: None,
                                 diagnostics,
+                                skipped: false,
                             });
                             pending.push(PendingWrite {
                                 index,
@@ -654,6 +761,7 @@ impl HueStoreBackend {
                                 observed,
                                 error: Some(error),
                                 diagnostics: Vec::new(),
+                                skipped: false,
                             });
                         }
                     }
@@ -686,6 +794,7 @@ impl HueStoreBackend {
                                 observed: Value::Null,
                                 error: None,
                                 diagnostics,
+                                skipped: false,
                             });
                             pending.push(PendingWrite {
                                 index,
@@ -704,6 +813,7 @@ impl HueStoreBackend {
                                 observed,
                                 error: Some(error),
                                 diagnostics: Vec::new(),
+                                skipped: false,
                             });
                         }
                     }
@@ -760,7 +870,8 @@ impl HueStoreBackend {
         Ok(results
             .into_iter()
             .map(|result| {
-                TargetWriteResult::new(
+                let skipped = result.skipped;
+                let built = TargetWriteResult::new(
                     result.resource_id,
                     result.resource_type,
                     result.path,
@@ -769,7 +880,12 @@ impl HueStoreBackend {
                     result.observed,
                     result.error,
                     result.diagnostics,
-                )
+                );
+                if skipped {
+                    built.with_skipped()
+                } else {
+                    built
+                }
             })
             .collect())
     }
@@ -928,6 +1044,17 @@ impl HueBackend for HueStoreBackend {
 
     fn set_targets(&self, targets: &[TargetWrite]) -> HueResult<Vec<TargetWriteResult>> {
         let plans = self.build_plans(targets)?;
+        self.execute_plans(plans)
+    }
+
+    fn adjust_brightness(
+        &self,
+        targets: &[TargetSelector],
+        adjustment: BrightnessAdjustment,
+        duration: u32,
+        include_off: bool,
+    ) -> HueResult<Vec<TargetWriteResult>> {
+        let plans = self.build_adjust_plans(targets, adjustment, duration, include_off)?;
         self.execute_plans(plans)
     }
 

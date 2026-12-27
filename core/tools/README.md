@@ -1,6 +1,6 @@
 # core/tools
 
-`hue_tools` defines the ten Hue model tools, their strict JSON Schemas and
+`hue_tools` defines the eleven Hue model tools, their strict JSON Schemas and
 handlers, and the `HueBackend` trait they call. It depends on `libhue` for
 resource and state types and does not depend on the host's state store. A host
 implements `HueBackend` over its own cache, live client, and error mapping.
@@ -11,13 +11,14 @@ implements `HueBackend` over its own cache, live client, and error mapping.
 | --- | --- |
 | `HueBackend`, `HueResult`, `HueWriteResult` | Object-safe synchronous backend trait implemented by the host, plus the confirmed-write result type |
 | `HueReadResult`, `HueReadSource` | Read value plus freshness metadata: `source` (`cache` or `live`) and `as_of` snapshot timestamp |
-| `TargetKind`, `TargetSelector`, `TargetWrite`, `TargetState`, `TargetWriteResult`, `WritePath` | Composite write inputs and per-target results for `set_targets` |
-| `tool_definitions()` | Returns the ten `ToolDefinition` values in tool-table order |
+| `TargetKind`, `TargetSelector`, `TargetWrite`, `TargetState`, `TargetWriteResult`, `WritePath` | Composite write inputs and per-target results for `set_targets` and `adjust_brightness`; results expose `skipped()` |
+| `BrightnessAdjustment` | Relative brightness input for `adjust_brightness`: `Factor(f64)` or `Delta(f64)` |
+| `tool_definitions()` | Returns the eleven `ToolDefinition` values in tool-table order |
 | `ToolDefinition` | `name()`, `description()`, `parameters()`, `to_json()` for OpenAI-style function definitions |
 | `execute_tool(backend, name, arguments)` | Runs one tool with a parsed JSON value |
 | `execute_tool_json(backend, name, arguments_json)` | Runs one tool from a JSON string; empty input means `{}` |
 | `ToolOutcome` | `content()` JSON envelope and `is_error()` flag |
-| Schema constants | `BRIDGE_INFO_TOOL`, `LIST_LIGHTS_TOOL`, `GET_LIGHT_TOOL`, `SET_LIGHT_TOOL`, `LIST_GROUPS_TOOL`, `GET_GROUP_TOOL`, `SET_GROUP_TOOL`, `LIST_SCENES_TOOL`, `RECALL_SCENE_TOOL`, `HUE_SET_TOOL`, `MAX_SET_TARGETS` |
+| Schema constants | `BRIDGE_INFO_TOOL`, `LIST_LIGHTS_TOOL`, `GET_LIGHT_TOOL`, `SET_LIGHT_TOOL`, `LIST_GROUPS_TOOL`, `GET_GROUP_TOOL`, `SET_GROUP_TOOL`, `LIST_SCENES_TOOL`, `RECALL_SCENE_TOOL`, `HUE_SET_TOOL`, `HUE_ADJUST_TOOL`, `MAX_SET_TARGETS` |
 
 `read_tools` re-exports `execute_tool`, `execute_tool_json`, and `ToolOutcome`
 for callers that used the earlier module path. `mutation_tools`, `read_tools`,
@@ -61,6 +62,16 @@ Success `hue_set` results include each target's `state` beside those fields;
 failure results omit `state`. Rejected requested values and secrets are never
 echoed in the failure envelope.
 
+`hue_adjust` returns one result per resolved light. Adjusted results have
+`resource_id`, `resource_type`, `path` (`"lights"`), `skipped: false`,
+`state`, `verified`, and `observed`. Skipped off lights have `resource_id`,
+`resource_type`, `path`, `skipped: true`, and `observed`, with no `state` or
+`verified`. Failure results keep `skipped`; non-skipped entries carry
+`verified`, `observed`, and an optional `error`, and omit `state`. A skipped
+target does not make the call fail; the top-level outcome fails only when a
+non-skipped target is unverified, with the same `unconfirmed` or first-error
+category and shared diagnostics as `hue_set`.
+
 Validation rejects non-object arguments, unknown fields, missing required
 fields, wrong JSON types, out-of-range values, unknown enum values, and
 mutually exclusive field pairs before any backend call. Error messages name the
@@ -81,6 +92,7 @@ arguments JSON returns the `validation` message `arguments must be valid JSON`.
 | `hue_list_scenes` | `{"detail"?: boolean}` | `{"scenes": [CompactScene \| SceneResource], "source", "as_of"}` | Lists scenes as compact rows by default |
 | `hue_recall_scene` | `{"id": string, "recall": SceneRecall}` | `{"resource_id", "resource_type", "recall"}` | Recalls a scene with optional duration and brightness |
 | `hue_set` | `{"targets": [{"target": TargetSelector, "state": LightState}], "duration"?: integer}` | `{"results": [{"resource_id", "resource_type", "path", "state", "verified", "observed"}]}` | Resolves targets, applies the group policy, and writes one or more targets |
+| `hue_adjust` | `{"targets": [TargetSelector], "factor"?: number, "brightness_delta"?: number, "duration"?: integer, "include_off"?: boolean}` | `{"results": [AdjustResult]}` | Adjusts each resolved light's brightness relative to its confirmed cached brightness |
 
 The three list tools return compact rows when `detail` is absent or `false`,
 and the original full resource shape when `detail` is `true`. `hue_get_light`
@@ -137,6 +149,26 @@ confirmations under one shared confirmation deadline. Per-target results are
 best effort: a failed or unconfirmed target does not stop other targets, and
 the top-level outcome succeeds only when every target is verified.
 
+### Relative brightness with `hue_adjust`
+
+`hue_adjust` accepts one to `MAX_SET_TARGETS` (32) `targets` selector objects
+using the same `id`/`name`/`kind` rules as `hue_set`. It requires exactly one
+of `factor` (a non-negative multiplier applied to each light's confirmed
+cached brightness) or `brightness_delta` (signed percentage points added to
+each light's confirmed cached brightness); setting both is a validation error.
+The optional `duration` defaults to 0 ms, and optional `include_off` defaults
+to `false`.
+
+Rooms and zones expand to member lights, and every write is a light PUT with
+`dimming` and `dynamics.duration` only; `hue_adjust` never uses a
+`grouped_light` write. Each new brightness is rounded to the nearest integer
+and clamped to 0–100. Off lights are skipped and reported with
+`skipped: true` by default. With `include_off: true`, off lights are adjusted
+in place without sending `on`, so they stay off. Duplicate resolved lights,
+unknown selectors, missing brightness, and empty groups are validation errors
+before any PUT. Writes reuse the sequential PUT and shared confirmation
+deadline pipeline of `hue_set`.
+
 ## Schemas and validation
 
 All schemas are JSON objects with `additionalProperties: false` and
@@ -165,7 +197,9 @@ mutually exclusive, and `color` and `color_temperature` are mutually exclusive.
 `GroupedLightState` excludes `gradient` and `effects`. `hue_set` validates each
 target state as `LightState` at the tool layer and as a grouped-light state
 once the target resolves to a room or zone; its `duration` property is an
-integer from 0 to `u32::MAX`.
+integer from 0 to `u32::MAX`. `hue_adjust` takes `factor` as a number of at
+least 0 and `brightness_delta` as a number, mutually exclusive with each
+other; its `duration` is an integer from 0 to `u32::MAX`.
 
 `recall` has required `action` (`active`, `dynamic_palette`, `static`), optional
 `duration` from 0 to `u32::MAX` ms, and optional `dimming` with brightness 0 to

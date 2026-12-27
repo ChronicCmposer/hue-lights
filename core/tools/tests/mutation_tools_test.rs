@@ -1,11 +1,11 @@
 use std::sync::Mutex;
 
 use hue_tools::{
-    BRIDGE_INFO_TOOL, GET_GROUP_TOOL, GET_LIGHT_TOOL, HUE_SET_TOOL, HueBackend, HueReadResult,
-    HueResult, HueWriteResult, LIST_GROUPS_TOOL, LIST_LIGHTS_TOOL, LIST_SCENES_TOOL,
-    MAX_SET_TARGETS, RECALL_SCENE_TOOL, SET_GROUP_TOOL, SET_LIGHT_TOOL, TargetSelector,
-    TargetState, TargetWrite, TargetWriteResult, ToolDefinition, ToolOutcome, WritePath,
-    execute_tool, execute_tool_json, tool_definitions,
+    BRIDGE_INFO_TOOL, BrightnessAdjustment, GET_GROUP_TOOL, GET_LIGHT_TOOL, HUE_ADJUST_TOOL,
+    HUE_SET_TOOL, HueBackend, HueReadResult, HueResult, HueWriteResult, LIST_GROUPS_TOOL,
+    LIST_LIGHTS_TOOL, LIST_SCENES_TOOL, MAX_SET_TARGETS, RECALL_SCENE_TOOL, SET_GROUP_TOOL,
+    SET_LIGHT_TOOL, TargetSelector, TargetState, TargetWrite, TargetWriteResult, ToolDefinition,
+    ToolOutcome, WritePath, execute_tool, execute_tool_json, tool_definitions,
 };
 use libhue::state::{
     BRIGHTNESS_MAX, BRIGHTNESS_MIN, DimmingState, DynamicsState, GRADIENT_POINTS_MAX,
@@ -42,6 +42,12 @@ enum RecordedCall {
     SetLight { id: String, state: Value },
     SetGroup { id: String, state: Value },
     SetTargets { targets: Vec<RecordedTarget> },
+    AdjustBrightness {
+        targets: Vec<String>,
+        adjustment: BrightnessAdjustment,
+        duration: u32,
+        include_off: bool,
+    },
     RecallScene { id: String, recall: Value },
 }
 
@@ -49,6 +55,7 @@ struct FakeBackend {
     set_light_error: Option<HueError>,
     set_group_error: Option<HueError>,
     set_targets_error: Option<HueError>,
+    adjust_error: Option<HueError>,
     recall_scene_error: Option<HueError>,
     set_light_verified: bool,
     set_light_observed: Option<Value>,
@@ -57,6 +64,7 @@ struct FakeBackend {
     set_group_observed: Option<Value>,
     set_group_diagnostics: Vec<String>,
     set_targets_results: Vec<TargetWriteResult>,
+    adjust_results: Vec<TargetWriteResult>,
     calls: Mutex<Vec<RecordedCall>>,
 }
 
@@ -66,6 +74,7 @@ impl FakeBackend {
             set_light_error: None,
             set_group_error: None,
             set_targets_error: None,
+            adjust_error: None,
             recall_scene_error: None,
             set_light_verified: true,
             set_light_observed: None,
@@ -74,6 +83,7 @@ impl FakeBackend {
             set_group_observed: None,
             set_group_diagnostics: Vec::new(),
             set_targets_results: Vec::new(),
+            adjust_results: Vec::new(),
             calls: Mutex::new(Vec::new()),
         }
     }
@@ -180,6 +190,25 @@ impl HueBackend for FakeBackend {
             return Err(error.clone());
         }
         Ok(self.set_targets_results.clone())
+    }
+
+    fn adjust_brightness(
+        &self,
+        targets: &[TargetSelector],
+        adjustment: BrightnessAdjustment,
+        duration: u32,
+        include_off: bool,
+    ) -> HueResult<Vec<TargetWriteResult>> {
+        self.record(RecordedCall::AdjustBrightness {
+            targets: targets.iter().map(target_selector_label).collect(),
+            adjustment,
+            duration,
+            include_off,
+        });
+        if let Some(error) = &self.adjust_error {
+            return Err(error.clone());
+        }
+        Ok(self.adjust_results.clone())
     }
 
     fn recall_scene(
@@ -309,7 +338,7 @@ fn assert_dimming_schema(schema: &Value, context: &str) {
 }
 
 #[test]
-fn tool_definitions_expose_ten_tools_in_resource_order() {
+fn tool_definitions_expose_eleven_tools_in_resource_order() {
     let definitions = tool_definitions();
     let names: Vec<&str> = definitions.iter().map(ToolDefinition::name).collect();
     assert_eq!(
@@ -325,6 +354,7 @@ fn tool_definitions_expose_ten_tools_in_resource_order() {
             LIST_SCENES_TOOL,
             RECALL_SCENE_TOOL,
             HUE_SET_TOOL,
+            HUE_ADJUST_TOOL,
         ]
     );
     for definition in &definitions {
@@ -2168,6 +2198,441 @@ fn hue_set_maps_backend_errors_to_stable_envelopes() {
                 selector: "name:light:Missing".to_owned(),
                 state: json!({"on": {"on": true}, "dynamics": {"duration": 0}}),
             }],
+        }]
+    );
+}
+
+fn skipped_write_result(id: &str, state: LightState, observed: Value) -> TargetWriteResult {
+    TargetWriteResult::new(
+        ResourceId::parse(id).expect("resource id"),
+        ResourceType::Light,
+        WritePath::Lights,
+        TargetState::Light(state),
+        false,
+        observed,
+        None,
+        Vec::new(),
+    )
+    .with_skipped()
+}
+
+fn adjusted_state(brightness: f64, duration: u32) -> LightState {
+    LightState::new()
+        .with_dimming(DimmingState::new(brightness).expect("dimming"))
+        .with_dynamics(DynamicsState::new().with_duration(duration))
+}
+
+#[test]
+fn hue_adjust_schema_defines_targets_adjustment_duration_and_include_off() {
+    let parameters = definition(HUE_ADJUST_TOOL).parameters().clone();
+    assert_eq!(parameters["type"], "object");
+    assert_eq!(parameters["additionalProperties"], false);
+    assert_eq!(parameters["required"], json!(["targets"]));
+    assert_eq!(
+        sorted_keys(&parameters["properties"]),
+        sorted(&[
+            "targets",
+            "factor",
+            "brightness_delta",
+            "duration",
+            "include_off"
+        ])
+    );
+    let targets = &parameters["properties"]["targets"];
+    assert_eq!(targets["type"], "array");
+    assert_eq!(targets["minItems"], json!(1));
+    assert_eq!(targets["maxItems"], json!(MAX_SET_TARGETS));
+    let selector = &targets["items"];
+    assert_eq!(selector["type"], "object");
+    assert_eq!(selector["additionalProperties"], false);
+    assert_eq!(
+        sorted_keys(&selector["properties"]),
+        sorted(&["id", "name", "kind"])
+    );
+    assert_eq!(selector["properties"]["id"]["pattern"], "^[A-Za-z0-9_-]+$");
+    assert_eq!(selector["properties"]["name"]["minLength"], json!(1));
+    assert_eq!(
+        selector["properties"]["kind"]["enum"],
+        json!(["light", "room", "zone"])
+    );
+    let factor = &parameters["properties"]["factor"];
+    assert_eq!(factor["type"], "number");
+    assert_eq!(factor["minimum"], json!(0));
+    assert_eq!(
+        parameters["properties"]["brightness_delta"]["type"],
+        "number"
+    );
+    let duration = &parameters["properties"]["duration"];
+    assert_eq!(duration["type"], "integer");
+    assert_eq!(duration["minimum"], json!(0));
+    assert_eq!(duration["maximum"], json!(u32::MAX));
+    assert_eq!(
+        parameters["properties"]["include_off"]["type"],
+        "boolean"
+    );
+}
+
+#[test]
+fn hue_adjust_forwards_selectors_adjustment_and_defaults() {
+    let mut backend = FakeBackend::new();
+    backend.adjust_results = vec![light_write_result("light-1", adjusted_state(50.0, 0))];
+    let outcome = execute_tool(
+        &backend,
+        HUE_ADJUST_TOOL,
+        &json!({
+            "targets": [
+                {"id": "light-1"},
+                {"name": "Living Room", "kind": "room"}
+            ],
+            "factor": 0.5
+        }),
+    );
+    let success = assert_success(&outcome);
+    assert_eq!(
+        success["result"],
+        json!({
+            "results": [{
+                "resource_id": "light-1",
+                "resource_type": "light",
+                "path": "lights",
+                "skipped": false,
+                "state": {"dimming": {"brightness": 50.0}, "dynamics": {"duration": 0}},
+                "verified": true,
+                "observed": {"dimming": {"brightness": 50.0}, "dynamics": {"duration": 0}},
+            }]
+        })
+    );
+
+    backend.adjust_results = vec![skipped_write_result(
+        "light-2",
+        adjusted_state(25.0, 250),
+        json!({"on": {"on": false}, "dimming": {"brightness": 50.0}}),
+    )];
+    let outcome = execute_tool(
+        &backend,
+        HUE_ADJUST_TOOL,
+        &json!({
+            "targets": [{"name": "Desk", "kind": "light"}],
+            "brightness_delta": -25.0,
+            "duration": 250,
+            "include_off": true
+        }),
+    );
+    let success = assert_success(&outcome);
+    assert_eq!(
+        success["result"],
+        json!({
+            "results": [{
+                "resource_id": "light-2",
+                "resource_type": "light",
+                "path": "lights",
+                "skipped": true,
+                "observed": {"on": {"on": false}, "dimming": {"brightness": 50.0}},
+            }]
+        })
+    );
+    assert_eq!(
+        backend.calls(),
+        vec![
+            RecordedCall::AdjustBrightness {
+                targets: vec!["id:light-1".to_owned(), "name:room:Living Room".to_owned()],
+                adjustment: BrightnessAdjustment::Factor(0.5),
+                duration: 0,
+                include_off: false,
+            },
+            RecordedCall::AdjustBrightness {
+                targets: vec!["name:light:Desk".to_owned()],
+                adjustment: BrightnessAdjustment::Delta(-25.0),
+                duration: 250,
+                include_off: true,
+            },
+        ]
+    );
+}
+
+#[test]
+fn hue_adjust_rejects_invalid_arguments_without_calling_backend() {
+    let mut too_many = Vec::new();
+    for index in 0..=MAX_SET_TARGETS {
+        too_many.push(json!({"id": format!("light-{index}")}));
+    }
+    let cases: Vec<(Value, &str)> = vec![
+        (json!({}), "missing required argument: targets"),
+        (json!({"targets": null, "factor": 1.0}), "argument targets must be an array"),
+        (
+            json!({"targets": [], "factor": 1.0}),
+            "targets must contain at least one target",
+        ),
+        (
+            json!({"targets": [null], "factor": 1.0}),
+            "argument targets.0 must be a JSON object",
+        ),
+        (
+            json!({"targets": [{"id": "light-1"}]}),
+            "must set one of factor or brightness_delta",
+        ),
+        (
+            json!({"targets": [{"id": "light-1"}], "factor": 0.5, "brightness_delta": 1.0}),
+            "factor and brightness_delta are mutually exclusive",
+        ),
+        (
+            json!({"targets": [{"id": "light-1"}], "factor": -0.5}),
+            "argument factor must not be negative",
+        ),
+        (
+            json!({"targets": [{"id": "light-1"}], "factor": "0.5"}),
+            "argument factor must be a number",
+        ),
+        (
+            json!({"targets": [{"id": "light-1"}], "brightness_delta": {"value": 1}}),
+            "argument brightness_delta must be a number",
+        ),
+        (
+            json!({"targets": [{"id": "light-1"}], "factor": 0.5, "duration": {"ms": 10}}),
+            "argument duration must be a non-negative integer",
+        ),
+        (
+            json!({"targets": [{"id": "light-1"}], "factor": 0.5, "duration": 4294967296u64}),
+            "argument duration is out of range",
+        ),
+        (
+            json!({"targets": [{"id": "light-1"}], "factor": 0.5, "include_off": "yes"}),
+            "argument include_off must be a boolean",
+        ),
+        (
+            json!({"targets": [{}], "factor": 0.5}),
+            "argument targets.0 must set exactly one of id or name",
+        ),
+        (
+            json!({"targets": [{"id": "light-1", "name": "Desk"}], "factor": 0.5}),
+            "argument targets.0 must set exactly one of id or name",
+        ),
+        (
+            json!({"targets": [{"id": 7}], "factor": 0.5}),
+            "argument targets.0.id must be a string",
+        ),
+        (
+            json!({"targets": [{"id": "bad id!"}], "factor": 0.5}),
+            "invalid argument targets.0.id: resource ID contains invalid characters",
+        ),
+        (
+            json!({"targets": [{"name": ""}], "factor": 0.5}),
+            "argument targets.0.name must not be empty",
+        ),
+        (
+            json!({"targets": [{"name": 7}], "factor": 0.5}),
+            "argument targets.0.name must be a string",
+        ),
+        (
+            json!({"targets": [{"name": "Desk", "kind": "lamp"}], "factor": 0.5}),
+            "argument targets.0.kind must be one of: light, room, zone",
+        ),
+        (
+            json!({"targets": [{"id": "light-1", "model": "x"}], "factor": 0.5}),
+            "unknown argument: targets.0.model",
+        ),
+        (
+            json!({"targets": [
+                {"id": "light-1"},
+                {"id": "light-1"}
+            ], "factor": 0.5}),
+            "duplicate target: targets.1",
+        ),
+        (
+            json!({"targets": [
+                {"name": "Desk", "kind": "light"},
+                {"name": "desk", "kind": "light"}
+            ], "factor": 0.5}),
+            "duplicate target: targets.1",
+        ),
+        (
+            json!({"targets": [{"id": "light-1"}], "factor": 0.5, "mode": "fast"}),
+            "unknown argument: mode",
+        ),
+        (
+            json!({"targets": too_many, "factor": 0.5}),
+            "targets must contain at most 32 targets",
+        ),
+    ];
+    for (arguments, message) in cases {
+        let backend = FakeBackend::new();
+        let outcome = execute_tool(&backend, HUE_ADJUST_TOOL, &arguments);
+        assert_error(&outcome, "validation", message);
+        assert!(backend.calls().is_empty());
+    }
+}
+
+#[test]
+fn hue_adjust_does_not_echo_rejected_values() {
+    let cases = [
+        (
+            json!({"targets": [{"id": "SECRET-ID!"}], "factor": 0.5}),
+            "invalid argument targets.0.id: resource ID contains invalid characters",
+        ),
+        (
+            json!({"targets": [{"name": "SECRET-NAME", "kind": "SECRET-KIND"}], "factor": 0.5}),
+            "argument targets.0.kind must be one of: light, room, zone",
+        ),
+        (
+            json!({"targets": [{"id": "light-1"}], "factor": "SECRET-FACTOR"}),
+            "argument factor must be a number",
+        ),
+        (
+            json!({"targets": [{"id": "light-1"}], "factor": 0.5, "include_off": "SECRET-OFF"}),
+            "argument include_off must be a boolean",
+        ),
+    ];
+    for (arguments, message) in cases {
+        let backend = FakeBackend::new();
+        let outcome = execute_tool(&backend, HUE_ADJUST_TOOL, &arguments);
+        assert_error(&outcome, "validation", message);
+        assert!(!outcome.content().contains("SECRET"));
+        assert!(backend.calls().is_empty());
+    }
+}
+
+#[test]
+fn hue_adjust_unconfirmed_and_partial_failures_return_per_target_results() {
+    let mut backend = FakeBackend::new();
+    backend.adjust_results = vec![
+        skipped_write_result(
+            "light-skip",
+            adjusted_state(25.0, 0),
+            json!({"on": {"on": false}, "dimming": {"brightness": 50.0}}),
+        ),
+        light_write_result("light-ok", adjusted_state(20.0, 0)),
+        TargetWriteResult::new(
+            ResourceId::parse("light-bad").expect("resource id"),
+            ResourceType::Light,
+            WritePath::Lights,
+            TargetState::Light(adjusted_state(60.0, 0)),
+            false,
+            json!({"on": {"on": true}, "dimming": {"brightness": 40.0}}),
+            None,
+            vec!["bridge reported communication issues".to_owned()],
+        ),
+    ];
+    let outcome = execute_tool(
+        &backend,
+        HUE_ADJUST_TOOL,
+        &json!({
+            "targets": [
+                {"id": "light-skip"},
+                {"id": "light-ok"},
+                {"id": "light-bad"}
+            ],
+            "factor": 0.5
+        }),
+    );
+    assert!(outcome.is_error());
+    assert_eq!(
+        outcome_json(&outcome),
+        json!({
+            "ok": false,
+            "error": {
+                "category": "unconfirmed",
+                "message": "hue_adjust write was not confirmed for 1 of 3 targets",
+                "results": [
+                    {
+                        "resource_id": "light-skip",
+                        "resource_type": "light",
+                        "path": "lights",
+                        "skipped": true,
+                        "observed": {"on": {"on": false}, "dimming": {"brightness": 50.0}},
+                    },
+                    {
+                        "resource_id": "light-ok",
+                        "resource_type": "light",
+                        "path": "lights",
+                        "skipped": false,
+                        "verified": true,
+                        "observed": {"dimming": {"brightness": 20.0}, "dynamics": {"duration": 0}},
+                    },
+                    {
+                        "resource_id": "light-bad",
+                        "resource_type": "light",
+                        "path": "lights",
+                        "skipped": false,
+                        "verified": false,
+                        "observed": {"on": {"on": true}, "dimming": {"brightness": 40.0}},
+                    }
+                ],
+                "diagnostics": ["bridge reported communication issues"],
+            }
+        })
+    );
+
+    let mut backend = FakeBackend::new();
+    backend.adjust_results = vec![
+        TargetWriteResult::new(
+            ResourceId::parse("light-1").expect("resource id"),
+            ResourceType::Light,
+            WritePath::Lights,
+            TargetState::Light(adjusted_state(10.0, 0)),
+            false,
+            json!({"on": {"on": true}, "dimming": {"brightness": 20.0}}),
+            Some(HueError::http_status(503, "bridge unavailable")),
+            Vec::new(),
+        ),
+        light_write_result("light-2", adjusted_state(30.0, 0)),
+    ];
+    let outcome = execute_tool(
+        &backend,
+        HUE_ADJUST_TOOL,
+        &json!({"targets": [{"id": "light-1"}, {"id": "light-2"}], "factor": 0.5}),
+    );
+    assert!(outcome.is_error());
+    assert_eq!(
+        outcome_json(&outcome),
+        json!({
+            "ok": false,
+            "error": {
+                "category": "http",
+                "message": "hue_adjust write failed for 1 of 2 targets: bridge unavailable",
+                "results": [
+                    {
+                        "resource_id": "light-1",
+                        "resource_type": "light",
+                        "path": "lights",
+                        "skipped": false,
+                        "verified": false,
+                        "observed": {"on": {"on": true}, "dimming": {"brightness": 20.0}},
+                        "error": {"category": "http", "message": "bridge unavailable"},
+                    },
+                    {
+                        "resource_id": "light-2",
+                        "resource_type": "light",
+                        "path": "lights",
+                        "skipped": false,
+                        "verified": true,
+                        "observed": {"dimming": {"brightness": 30.0}, "dynamics": {"duration": 0}},
+                    }
+                ],
+                "diagnostics": [],
+            }
+        })
+    );
+}
+
+#[test]
+fn hue_adjust_maps_backend_errors_to_stable_envelopes() {
+    let mut backend = FakeBackend::new();
+    backend.adjust_error = Some(HueError::validation(
+        "target 1: light has no brightness",
+    ));
+    let outcome = execute_tool(
+        &backend,
+        HUE_ADJUST_TOOL,
+        &json!({"targets": [{"id": "light-1"}], "factor": 0.5}),
+    );
+    assert_error(&outcome, "validation", "target 1: light has no brightness");
+    assert_eq!(
+        backend.calls(),
+        vec![RecordedCall::AdjustBrightness {
+            targets: vec!["id:light-1".to_owned()],
+            adjustment: BrightnessAdjustment::Factor(0.5),
+            duration: 0,
+            include_off: false,
         }]
     );
 }

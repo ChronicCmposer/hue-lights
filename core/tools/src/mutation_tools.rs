@@ -13,14 +13,14 @@ use crate::arguments::{
     nested_object, object, reject_unknown_fields, required_field,
 };
 use crate::backend::{
-    HueBackend, HueWriteResult, TargetKind, TargetSelector, TargetState, TargetWrite,
-    TargetWriteResult, WritePath,
+    BrightnessAdjustment, HueBackend, HueWriteResult, TargetKind, TargetSelector, TargetState,
+    TargetWrite, TargetWriteResult, WritePath,
 };
 use crate::outcome::{ToolFailure, serialize_payload};
 use crate::schema::{
     ALERT_ACTION_VARIANTS, DELTA_ACTION_VARIANTS, EFFECT_VARIANTS, GRADIENT_MODE_VARIANTS,
-    HUE_SET_TOOL, MAX_SET_TARGETS, RECALL_ACTION_VARIANTS, RECALL_SCENE_TOOL, SET_GROUP_TOOL,
-    SET_LIGHT_TOOL, SIGNAL_VARIANTS, TARGET_KIND_VARIANTS,
+    HUE_ADJUST_TOOL, HUE_SET_TOOL, MAX_SET_TARGETS, RECALL_ACTION_VARIANTS, RECALL_SCENE_TOOL,
+    SET_GROUP_TOOL, SET_LIGHT_TOOL, SIGNAL_VARIANTS, TARGET_KIND_VARIANTS,
 };
 
 const STATE_ARGUMENT: &str = "state";
@@ -28,6 +28,9 @@ const RECALL_ARGUMENT: &str = "recall";
 const TARGETS_ARGUMENT: &str = "targets";
 const TARGET_ARGUMENT: &str = "target";
 const DURATION_ARGUMENT: &str = "duration";
+const FACTOR_ARGUMENT: &str = "factor";
+const BRIGHTNESS_DELTA_ARGUMENT: &str = "brightness_delta";
+const INCLUDE_OFF_ARGUMENT: &str = "include_off";
 
 const LIGHT_STATE_FIELDS: &[&str] = &[
     "on",
@@ -84,6 +87,11 @@ struct SetTargetsPayload<'a> {
     results: Vec<SetTargetResultPayload<'a>>,
 }
 
+#[derive(Serialize)]
+struct AdjustTargetsPayload {
+    results: Vec<Value>,
+}
+
 pub(crate) fn dispatch(
     backend: &dyn HueBackend,
     name: &str,
@@ -94,6 +102,7 @@ pub(crate) fn dispatch(
         SET_GROUP_TOOL => Some(set_group(backend, arguments)),
         RECALL_SCENE_TOOL => Some(recall_scene(backend, arguments)),
         HUE_SET_TOOL => Some(set_targets(backend, arguments)),
+        HUE_ADJUST_TOOL => Some(adjust_brightness(backend, arguments)),
         _ => None,
     }
 }
@@ -175,6 +184,180 @@ fn set_targets(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, Too
     }
     let results = backend.set_targets(&writes).map_err(ToolFailure::hue)?;
     set_targets_payload(&results)
+}
+
+fn adjust_brightness(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
+    let map = object(arguments)?;
+    reject_unknown_fields(
+        map,
+        &[
+            TARGETS_ARGUMENT,
+            FACTOR_ARGUMENT,
+            BRIGHTNESS_DELTA_ARGUMENT,
+            DURATION_ARGUMENT,
+            INCLUDE_OFF_ARGUMENT,
+        ],
+        "",
+    )?;
+    let target_values = as_array(
+        required_field(map, TARGETS_ARGUMENT, "")?,
+        TARGETS_ARGUMENT,
+    )?;
+    if target_values.is_empty() {
+        return Err(ToolFailure::validation(
+            "targets must contain at least one target",
+        ));
+    }
+    if target_values.len() > MAX_SET_TARGETS {
+        return Err(ToolFailure::validation(format!(
+            "targets must contain at most {MAX_SET_TARGETS} targets"
+        )));
+    }
+    let factor = match map.get(FACTOR_ARGUMENT) {
+        Some(item) => Some(as_f64(item, FACTOR_ARGUMENT)?),
+        None => None,
+    };
+    let brightness_delta = match map.get(BRIGHTNESS_DELTA_ARGUMENT) {
+        Some(item) => Some(as_f64(item, BRIGHTNESS_DELTA_ARGUMENT)?),
+        None => None,
+    };
+    let adjustment = match (factor, brightness_delta) {
+        (Some(_), Some(_)) => {
+            return Err(ToolFailure::validation(
+                "factor and brightness_delta are mutually exclusive",
+            ));
+        }
+        (None, None) => {
+            return Err(ToolFailure::validation(
+                "must set one of factor or brightness_delta",
+            ));
+        }
+        (Some(factor), None) => {
+            if factor < 0.0 {
+                return Err(ToolFailure::validation(
+                    "argument factor must not be negative",
+                ));
+            }
+            BrightnessAdjustment::Factor(factor)
+        }
+        (None, Some(delta)) => BrightnessAdjustment::Delta(delta),
+    };
+    let duration = match map.get(DURATION_ARGUMENT) {
+        Some(item) => as_u32(item, DURATION_ARGUMENT)?,
+        None => 0,
+    };
+    let include_off = match map.get(INCLUDE_OFF_ARGUMENT) {
+        Some(item) => as_bool(item, INCLUDE_OFF_ARGUMENT)?,
+        None => false,
+    };
+    let mut seen = BTreeSet::new();
+    let mut targets = Vec::with_capacity(target_values.len());
+    for (index, value) in target_values.iter().enumerate() {
+        let path = format!("{TARGETS_ARGUMENT}.{index}");
+        let selector = parse_target_selector(value, &path)?;
+        if !seen.insert(selector_key(&selector)) {
+            return Err(ToolFailure::validation(format!(
+                "duplicate target: {path}"
+            )));
+        }
+        targets.push(selector);
+    }
+    let results = backend
+        .adjust_brightness(&targets, adjustment, duration, include_off)
+        .map_err(ToolFailure::hue)?;
+    adjust_payload(&results)
+}
+
+fn adjust_payload(results: &[TargetWriteResult]) -> Result<Value, ToolFailure> {
+    let failed = results
+        .iter()
+        .filter(|result| !result.skipped() && !result.verified())
+        .count();
+    if failed == 0 {
+        let entries = results
+            .iter()
+            .map(|result| {
+                if result.skipped() {
+                    json!({
+                        "resource_id": result.resource_id(),
+                        "resource_type": result.resource_type(),
+                        "path": result.path(),
+                        "skipped": true,
+                        "observed": result.observed(),
+                    })
+                } else {
+                    json!({
+                        "resource_id": result.resource_id(),
+                        "resource_type": result.resource_type(),
+                        "path": result.path(),
+                        "skipped": false,
+                        "state": result.state(),
+                        "verified": result.verified(),
+                        "observed": result.observed(),
+                    })
+                }
+            })
+            .collect();
+        return serialize_payload(&AdjustTargetsPayload { results: entries });
+    }
+    let mut failure_results = Vec::with_capacity(results.len());
+    let mut diagnostics = Vec::new();
+    for result in results {
+        let mut value = json!({
+            "resource_id": result.resource_id(),
+            "resource_type": result.resource_type(),
+            "path": result.path().as_str(),
+            "skipped": result.skipped(),
+            "observed": result.observed(),
+        });
+        if !result.skipped() {
+            if let Some(map) = value.as_object_mut() {
+                map.insert("verified".to_owned(), json!(result.verified()));
+            }
+            if let Some(error) = result.error() {
+                if let Some(map) = value.as_object_mut() {
+                    map.insert(
+                        "error".to_owned(),
+                        json!({
+                            "category": error.category().as_str(),
+                            "message": error.context(),
+                        }),
+                    );
+                }
+            }
+            if !result.verified() {
+                diagnostics.extend(result.diagnostics().iter().cloned());
+            }
+        }
+        failure_results.push(value);
+    }
+    let first_error = results
+        .iter()
+        .filter(|result| !result.skipped())
+        .find_map(|result| result.error());
+    let (category, message) = match first_error {
+        Some(error) => (
+            error.category().as_str(),
+            format!(
+                "hue_adjust write failed for {failed} of {} targets: {}",
+                results.len(),
+                error.context()
+            ),
+        ),
+        None => (
+            "unconfirmed",
+            format!(
+                "hue_adjust write was not confirmed for {failed} of {} targets",
+                results.len()
+            ),
+        ),
+    };
+    Err(ToolFailure::with_results(
+        category,
+        message,
+        failure_results,
+        diagnostics,
+    ))
 }
 
 fn selector_key(selector: &TargetSelector) -> String {

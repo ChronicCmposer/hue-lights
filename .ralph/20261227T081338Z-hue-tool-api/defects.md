@@ -4,7 +4,7 @@ Format: `T<phase>-NN` entries for Hue tool API phases, with severity (`Critical`
 
 The implementing phase owns implementation verification, review, defect classification, and defect logging for its scope. Append entries; never rewrite historical entries. Mirror entries to `/root/dev/hue-lights-hue-tool-api/docs/defects/2026-12-26-hue-lights.md`. Write `No defects found.` plus what was checked when a phase finds none.
 
-Completed phases: T1, T2, T3, T4.
+Completed phases: T1, T2, T3, T4, T5.
 
 ## Phase T1 — Event-confirmed light and group writes with advisory bridge errors — 2026-12-27
 
@@ -62,3 +62,7 @@ No other defects found. Checked strict list schemas and rejection of `fresh_with
 - Resolution or next step: Fixed in `HueStoreBackend::build_plans` with a target-index prefix and no identifier echo; regression test added.
 
 No other defects found. Checked selector resolution, candidate-listing ambiguity and unknown-name errors without requested-name echo, per-resolved-kind state validation, duration injection and conflict, duplicate rejection, grouped-versus-fan-out decisions including off membership and `on: true`, missing grouped-light fallback, sequential PUTs with one shared confirmation deadline, partial PUT failures and unconfirmed targets, per-target result fields and path reporting, bounded loops, secret and rejected-value handling, comment-free sources, ownership and modes, focused build, tests and lints, and synchronized plan copies. No open Critical or High defect. Phase T4 gate: passed.
+
+## Phase T5 — `hue_adjust` relative brightness writer — 2026-12-27
+
+No defects found. Checked `factor` multiplication and signed `brightness_delta` addition with round-to-nearest and 0–100 clamping, mutually exclusive adjustment validation, selector and duplicate rejection without value echo, room and zone expansion to member lights, off-light skip reporting and `include_off` behavior without `on`, confirmed-cache brightness reads, duration default 0, reuse of the sequential PUT and shared confirmation deadline pipeline, partial PUT failure and unconfirmed results, skipped result payload fields, bounded target counts, comment-free sources, ownership and modes (`999:992`, files `0660`), focused build, seven-target test/lint run, and synchronized plan copies. No open Critical or High defect. Phase T5 gate: passed.

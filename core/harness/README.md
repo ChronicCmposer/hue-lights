@@ -197,6 +197,7 @@ single-threaded `HueService` that owns the async Hue client runtime.
 | `get_group` | Uses the cache when connected and present; otherwise refreshes all resources and reads the group |
 | `set_light`, `set_group` | Sends the Hue mutation without an optimistic cache update, then waits for the cache to match the requested fields from a confirming event, cached no-op match, or disconnected-listener live GET; returns `verified`, `observed`, and advisory diagnostics |
 | `set_targets` | Resolves target selectors by explicit ID or case-insensitive exact name with optional kind; chooses one `grouped_light` PUT or member-light fan-out; sends sequential PUTs and waits for all confirmations under one shared deadline; returns per-target best-effort results with their `path` |
+| `adjust_brightness` | Resolves selectors, expands rooms and zones to member lights, reads each light's confirmed cached brightness, computes `factor` multiplication or signed `brightness_delta` addition, rounds to the nearest integer, clamps to 0–100, skips off lights unless `include_off` is set, and sends member-light PUTs through the sequential PUT and shared confirmation pipeline |
 | `recall_scene` | Sends the Hue mutation and returns the result without changing the cache |
 
 Every read method returns `hue_tools::HueReadResult` with the value, a `source`
@@ -232,6 +233,18 @@ confirmation deadline. Failures are reported per target with `verified`,
 `observed`, an optional `error`, and the `path` (`grouped_light` or `lights`)
 that was used; the tools layer reports partial failure as an error envelope
 while keeping every target result.
+
+`adjust_brightness` always writes individual member lights, never a
+`grouped_light`; each PUT contains only the computed `dimming` and
+`dynamics.duration` (default 0 ms when the caller omits duration), so it does
+not turn a light on or off. Brightness arithmetic uses the confirmed cached
+state after a live refresh when the listener is disconnected. Off lights are
+returned as skipped results without a PUT by default; `include_off: true`
+adjusts their stored brightness and leaves them off. Missing light brightness,
+empty groups, unknown selectors, and duplicate resolved lights are validation
+errors before any PUT. Skipped results have `skipped: true`, and partial PUT
+failures or unconfirmed targets are reported per target under the shared
+confirmation deadline.
 
 The listener reseeds the store after a reconnect so cache contents match the
 bridge again.
