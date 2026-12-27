@@ -241,6 +241,20 @@ not echo the requested unknown name or ID. The tool registry and backend are
 synchronous and `Send + Sync`, so a host can call them from its tool executor
 callback.
 
+## Known limitations
+
+- Write confirmation waits up to a fixed 1-second deadline (injectable only in
+  tests) and has no tool argument to extend it. A literal `hue_set_light` or
+  `hue_set_group` request that relies on relative `dimming_delta` or transient
+  `alert` or `signaling` fields can return `unconfirmed` because cached state
+  exposes only persisted fields; `dynamics` is ignored during confirmation.
+- Read `as_of` is conservative: for a filtered `hue_list_lights` result it is
+  the oldest timestamp among all cached lights before filtering, and for groups
+  it spans room, zone, grouped_light, and light snapshots, so it can be older
+  than the returned rows.
+- The host-side cache treats an incoming empty object `{}` in an update event as
+  absent, matching `null`; see `core/harness/README.md` for the merge rules.
+
 ## Verification
 
 ```sh

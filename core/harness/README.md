@@ -459,4 +459,16 @@ symbol. The full repository gate is `bazel run //tools:verify`.
   context.
 - Grouped-light state excludes `gradient` and `effects`, and grouped-light
   `dynamics` accepts `duration` only.
+- Write confirmation matches requested persisted fields against cached state and
+  ignores `dynamics`. A literal `hue_set_light` or `hue_set_group` write that
+  requests relative `dimming_delta` or transient `alert` or `signaling` fields
+  can time out with `unconfirmed` even when the bridge accepted the PUT; absolute
+  writes, `hue_set`, `hue_adjust`, and scene recall are unaffected. The
+  confirmation timeout defaults to 1 second and has no user-facing override.
+- `update` events treat an empty object `{}` as absent, matching `null`, so a
+  future state field whose legitimate value is `{}` cannot be stored or cleared
+  through an update event.
+- Read `as_of` is conservative: it is the oldest snapshot timestamp across the
+  resource types read for the result, and for a filtered light list it covers
+  all cached lights before filtering, so it can be older than the returned rows.
 - The `libharness` release pin targets `linux/aarch64` musl only.

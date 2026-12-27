@@ -4,7 +4,7 @@ Format: `T<phase>-NN` entries for Hue tool API phases, with severity (`Critical`
 
 The implementing phase owns implementation verification, review, defect classification, and defect logging for its scope. Append entries; never rewrite historical entries. Mirror entries to `/root/dev/hue-lights-hue-tool-api/docs/defects/2026-12-26-hue-lights.md`. Write `No defects found.` plus what was checked when a phase finds none.
 
-Completed phases: T1, T2, T3, T4, T5, T6, T7.
+Completed phases: T1, T2, T3, T4, T5, T6, T7, T8.
 
 ## Phase T1 — Event-confirmed light and group writes with advisory bridge errors — 2026-12-27
 
@@ -82,3 +82,23 @@ No other defects found. Checked expected member-light state from scene `on`, `di
 ## Phase T7 — Per-tool-call metrics JSONL — 2026-12-27
 
 No defects found. Checked append-only `tool-metrics.jsonl` resolution beside the state-update log and create-append-open behavior; one flushed record per tool call in call order with exact fields `tool`, `target_count`, `put_count`, `accept_ms`, `event_ms`, `total_ms`, and `outcome`; known-tool mapping and `unknown` for unrecognized names; injected-clock determinism for single writes, composite writes, skipped adjust targets, scene recalls, cache reads, and live-fetch reads; PUT and target counts, zero phases for reads and skipped targets, validation and unknown-tool outcomes, and bounded `u64` conversion; secret and rejected-value absence from records and warnings; open failure warning without startup failure, write failure warning without changing the tool result, and redacted host warnings; file append after existing content; comment-free sources; ownership and modes (`999:992`, files `0660`); focused build and six-target test/lint run (`6/6`); full `//tools:verify` run; and synchronized plan copies. No open Critical or High defect. Phase T7 gate: passed.
+
+## Phase T8 — Documentation, final audit, and completion — 2026-12-27
+
+### T8-01
+- Severity: Low
+- Category: Repository hygiene / file ownership and modes
+- Status: fixed
+- Evidence: Final audit of the changed paths since plan commit `ba99134` found ten tracked files at mode `0600` and worktree directories at mode `0700` instead of the required `0660` and `0770` (`core/harness/BUILD.bazel`, `core/harness/src/actions.rs`, `core/harness/src/harness.rs`, `core/harness/src/lib.rs`, `core/harness/src/host/mod.rs`, `core/harness/src/host/state_path.rs`, `core/libhue/README.md`, `core/libhue/src/error.rs`, `core/libhue/src/mutations.rs`, `core/libhue/tests/mutation_test.rs`). After normalizing repository files to `0660` and directories to `0770` under owner:group `999:992`, the worktree reports 440 files at `0660` and 131 directories at `0770`, with every changed tracked path at `999:992 0660`.
+- Description: Changed files and worktree directories did not consistently match the repository rule (`999:992`, directories `0770`, files `0660`).
+- Resolution or next step: Fixed by applying `chmod 0660` to repository files and `chmod 0770` to repository directories; no content changed and no regression test applies to filesystem metadata.
+
+### T8-02
+- Severity: Low
+- Category: Documentation / known limitations completeness
+- Status: fixed
+- Evidence: Final documentation review found that `core/harness/README.md` and `core/tools/README.md` documented the implemented contracts but their known-limitations coverage omitted the deferred confirmation, empty-object merge, and conservative `as_of` limitations recorded as T1-01, T2-01, and T3-01. Both READMEs now list those limitations, including the literal-writer `dimming_delta`/`alert`/`signaling` confirmation caveat, ignored `dynamics`, empty-object merge semantics, conservative read timestamps, and the fixed 1-second confirmation deadline. `bazel build //... --jobs=1`, the 118-test full suite with `--nocache_test_results`, and `bazel run //tools:verify` all pass.
+- Description: Final user-facing documentation did not consolidate the known behavioral limitations from earlier phases.
+- Resolution or next step: Fixed in `core/harness/README.md` Known limitations and a new `core/tools/README.md` Known limitations section; plan copies synchronized.
+
+No other defects found. Checked all changed files for comments in Starlark, Rust, Go, C, and header sources (comment lints pass), absence of `WORKSPACE`, no secret literals, no unrelated edits, synchronized package READMEs and plan copies, ownership/modes (`999:992`, directories `0770`, files `0660`), final `bazel build //... --jobs=1`, `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors` (118/118), and `bazel run //tools:verify`; opt-in live tests are environment-blocked (`.env` absent and all `HUE_LIVE_*` and trust variables unset). No open Critical or High defect. Phase T8 gate: passed.
