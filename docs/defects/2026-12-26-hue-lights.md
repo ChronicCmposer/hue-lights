@@ -335,3 +335,16 @@ No defects found. Checked final documentation synchronization (`core/harness/REA
 - Resolution or next step: Fixed in `core/harness/src/backend.rs` with the regression test above.
 
 Verification note (not a code defect): opt-in live bridge checks for whether a no-op write emits an event and for the exact error-array envelope were environment-blocked. The repository-root `.env` is absent, and `HUE_LIVE_BRIDGE`, `HUE_LIVE_MUTATE`, `HUE_BRIDGE_CERT_SHA256`, `HUE_APPLICATION_KEY`, and `HUE_BRIDGE_HOST` are unset. Hermetic loopback tests cover no-op immediate confirmation, advisory HTTP 2xx errors with and without a confirming event, and live-GET fallback. No open Critical or High defect remains.
+
+
+## Phase T2 — Cache merge safety for partial events — 2026-12-27
+
+### T2-01
+- Severity: Info
+- Category: Cache merge / empty-object semantics
+- Status: deferred
+- Evidence: `merge_value` in `core/harness/src/state.rs` treats every incoming empty object `{}` as absent, matching `null`. `//core/harness:store_test` `event_update_with_empty_objects_preserves_cached_state_and_adds_nothing` shows `on: {}`, `dimming: {}`, `color_temperature: {}`, `color: {"xy": {}, "gamut": {}}`, and an absent `dynamics: {}` leave the cached snapshot unchanged. `event_update_replaces_arrays_and_scalars_while_merging_objects` shows arrays, including an empty array, replace the cached value while nested objects merge, and `event_update_with_null_gamut_preserves_cached_color_fields` covers the `gamut: null` reproduction. Recursion depth is bounded by the JSON nesting limit applied when seed and event bodies are parsed into `serde_json::Value`.
+- Description: A future CLIP v2 field whose legitimate value is an empty object cannot be stored or cleared through an `update` event, because `{}` is interpreted as absent by the settled merge rule (design decision Q11).
+- Resolution or next step: Deferred by design; revisit only if a concrete state field needs an empty object as a meaningful value, and keep the rule documented in `core/harness/README.md`.
+
+No other defects found. Checked recursive nested-object merge and immutable `id`/`type` handling, `null` and empty-object skipping, array and scalar replacement, add/update/delete and wholesale-replacement paths, bounded recursion, comment-free Rust sources, ownership/modes (`999:992`, files `0660`), focused `//core/harness` build and tests, and synchronized plan copies. No open Critical or High defect. Phase T2 gate: passed.

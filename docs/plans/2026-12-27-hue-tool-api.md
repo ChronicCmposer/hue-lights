@@ -1,6 +1,6 @@
 ---
 status: in-progress
-phase: 1
+phase: 2
 updated: 2026-12-27
 ---
 
@@ -81,11 +81,11 @@ All decisions come from the design grilling of 2026-12-27; the existing plan `do
 
 ### Phase T2: Cache merge safety for partial events
 
-- [ ] T2.1 Change `ResourceSnapshot::merged` to merge nested objects recursively, skip `null` and empty `{}` incoming values, keep `id`/`type` immutable, and replace scalars and arrays when present. Keep seed, live fetch, and `ResourcesStored` wholesale replacement, and keep `Add` events replacing the snapshot.
-- [ ] T2.2 Add hermetic regression tests for the `gamut: null` reproduction, empty-object events, nested partial updates preserving untouched fields, array and scalar replacement, and add/delete/update behavior; update any existing merge expectations.
-- [ ] T2.3 Update `core/harness/README.md` for the merge rules.
-- [ ] T2.4 Verify: `bazel test //core/harness:store_test //core/harness:backend_test //core/harness:e2e_test --jobs=1 --nocache_test_results --test_output=errors` and `bazel build //core/harness/... --jobs=1`.
-- [ ] T2.5 Review and log defects: review merge edge cases (empty object as legitimate value, arrays, deep nesting), bounded behavior, comment-free sources, ownership and modes; log `T2-NN`; commit locally.
+- [x] T2.1 Change `ResourceSnapshot::merged` to merge nested objects recursively, skip `null` and empty `{}` incoming values, keep `id`/`type` immutable, and replace scalars and arrays when present. Keep seed, live fetch, and `ResourcesStored` wholesale replacement, and keep `Add` events replacing the snapshot.
+- [x] T2.2 Add hermetic regression tests for the `gamut: null` reproduction, empty-object events, nested partial updates preserving untouched fields, array and scalar replacement, and add/delete/update behavior; update any existing merge expectations.
+- [x] T2.3 Update `core/harness/README.md` for the merge rules.
+- [x] T2.4 Verify: `bazel test //core/harness:store_test //core/harness:backend_test //core/harness:e2e_test --jobs=1 --nocache_test_results --test_output=errors` and `bazel build //core/harness/... --jobs=1`.
+- [x] T2.5 Review and log defects: review merge edge cases (empty object as legitimate value, arrays, deep nesting), bounded behavior, comment-free sources, ownership and modes; log `T2-NN`; commit locally.
 
 ### Phase T3: Compact read output and read freshness metadata
 
@@ -150,3 +150,4 @@ All decisions come from the design grilling of 2026-12-27; the existing plan `do
 - Hermetic tests must stay deterministic: use the loopback e2e mock bridge for SSE events and PUT responses, the injected clock for timestamps and timings, and injected short confirmation timeouts for timeout tests.
 - All sources stay comment-free, and all new or changed files use owner `999:992`, directories `0770`, files `0660`.
 - Phase T1 gate: passed 2026-12-27. Red regression tests proved the optimistic echo and advisory-error false failure; `SetApplied` was removed, writes confirm from cache/event/live GET under an injectable 1 s default timeout, HTTP 2xx bridge errors are diagnostics, and tools return `verified`/`observed` or an `unconfirmed` envelope. `bazel build //core/... --jobs=1` succeeded; the T1.7 eight-target test/lint command passed 8/8; `bazel test //core/harness:e2e_test --jobs=1 --nocache_test_results --test_output=errors` passed 1/1. Opt-in live bridge checks were environment-blocked: `.env` is absent in the repository root and `HUE_LIVE_BRIDGE`, `HUE_LIVE_MUTATE`, `HUE_BRIDGE_CERT_SHA256`, `HUE_APPLICATION_KEY`, and `HUE_BRIDGE_HOST` are unset. Review found no open Critical or High defect; T1-01 is Medium deferred, and T1-02 was fixed during review.
+- Phase T2 gate: passed 2026-12-27. `ResourceSnapshot::merged` now merges nested objects recursively, skips incoming `null` and empty `{}` values, keeps `id`/`type` immutable, and replaces arrays and scalars through `merge_value`; seed, live-fetch, and `ResourcesStored` wholesale replacement and `add` event replacement are unchanged. `//core/harness:store_test` adds regression coverage for `gamut: null`, empty-object updates, nested partial merges, array and scalar replacement including an empty array, and add/update/delete behavior. `bazel build //core/harness/... --jobs=1` succeeded; `bazel test //core/harness:store_test //core/harness:backend_test //core/harness:e2e_test --jobs=1 --nocache_test_results --test_output=errors` passed 3/3. Review found no open Critical or High defect; T2-01 is Info deferred for the intentional empty-object-as-absent interpretation.

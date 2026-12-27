@@ -113,12 +113,41 @@ impl ResourceSnapshot {
             if name == "id" || name == "type" {
                 continue;
             }
-            merged.insert(name.clone(), value.clone());
+            let next = merge_value(merged.get(name), value);
+            if let Some(next) = next {
+                merged.insert(name.clone(), next);
+            }
         }
         Self {
             key: self.key.clone(),
             fields: merged,
         }
+    }
+}
+
+fn merge_value(existing: Option<&Value>, incoming: &Value) -> Option<Value> {
+    match incoming {
+        Value::Null => None,
+        Value::Object(incoming_map) if incoming_map.is_empty() => None,
+        Value::Object(incoming_map) => {
+            let existing_map = match existing {
+                Some(Value::Object(map)) => Some(map),
+                _ => None,
+            };
+            let mut merged = existing_map.cloned().unwrap_or_default();
+            for (name, value) in incoming_map {
+                let next = merge_value(merged.get(name), value);
+                if let Some(next) = next {
+                    merged.insert(name.clone(), next);
+                }
+            }
+            if merged.is_empty() && existing_map.is_none() {
+                None
+            } else {
+                Some(Value::Object(merged))
+            }
+        }
+        other => Some(other.clone()),
     }
 }
 

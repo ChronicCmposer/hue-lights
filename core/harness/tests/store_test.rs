@@ -671,6 +671,269 @@ fn event_update_merges_changed_fields_and_preserves_others() {
 }
 
 #[test]
+fn event_update_with_null_gamut_preserves_cached_color_fields() {
+    let mut seeded_light = light_json("light-1", "device-1", "Desk", true, 42.5);
+    seeded_light["color"]["gamut"] = json!({
+        "red": {"x": 0.7, "y": 0.3},
+        "green": {"x": 0.17, "y": 0.7},
+        "blue": {"x": 0.15, "y": 0.06}
+    });
+    let store = seeded(vec![seeded_light]);
+
+    apply(&store, StoreAction::EventReceived {
+        messages: vec![event_message(
+            "update",
+            vec![json!({
+                "id": "light-1",
+                "type": "light",
+                "color": {"xy": {"x": 0.5, "y": 0.5}, "gamut": null}
+            })],
+        )],
+    });
+
+    let state = store.state();
+    let raw = state
+        .resource(&resource_key("light", "light-1"))
+        .expect("cached light")
+        .field("color")
+        .cloned();
+    assert_eq!(
+        raw,
+        Some(json!({
+            "xy": {"x": 0.5, "y": 0.5},
+            "gamut": {
+                "red": {"x": 0.7, "y": 0.3},
+                "green": {"x": 0.17, "y": 0.7},
+                "blue": {"x": 0.15, "y": 0.06}
+            },
+            "gamut_type": "C"
+        }))
+    );
+    let light = state.light(&resource_id("light-1")).expect("decoded light");
+    let color = light.color().expect("color");
+    assert_eq!(color.xy().x(), 0.5);
+    assert_eq!(color.xy().y(), 0.5);
+    assert!(color.gamut().is_some());
+    assert_eq!(color.gamut_type(), Some("C"));
+}
+
+#[test]
+fn event_update_with_empty_objects_preserves_cached_state_and_adds_nothing() {
+    let store = seeded(vec![light_json("light-1", "device-1", "Desk", true, 42.5)]);
+
+    apply(&store, StoreAction::EventReceived {
+        messages: vec![event_message(
+            "update",
+            vec![json!({
+                "id": "light-1",
+                "type": "light",
+                "on": {},
+                "dimming": {},
+                "color_temperature": {},
+                "color": {"xy": {}, "gamut": {}},
+                "dynamics": {}
+            })],
+        )],
+    });
+
+    let state = store.state();
+    let snapshot = state
+        .resource(&resource_key("light", "light-1"))
+        .expect("cached light");
+    assert_eq!(snapshot.field("on"), Some(&json!({"on": true})));
+    assert_eq!(
+        snapshot.field("dimming"),
+        Some(&json!({"brightness": 42.5, "min_dim_level": 1.0}))
+    );
+    assert_eq!(
+        snapshot.field("color"),
+        Some(&json!({
+            "xy": {"x": 0.3, "y": 0.4},
+            "gamut_type": "C"
+        }))
+    );
+    assert_eq!(
+        snapshot.field("color_temperature"),
+        Some(&json!({
+            "mirek": 300,
+            "mirek_valid": true,
+            "mirek_schema": {"mirek_minimum": 153, "mirek_maximum": 500}
+        }))
+    );
+    assert_eq!(snapshot.field("dynamics"), None);
+    let light = state.light(&resource_id("light-1")).expect("decoded light");
+    assert!(light.on().on());
+    assert_eq!(light.dimming().expect("dimming").brightness(), 42.5);
+    assert_eq!(
+        light
+            .color_temperature()
+            .expect("color temperature")
+            .mirek(),
+        Some(300)
+    );
+    assert_eq!(light.color().expect("color").xy().x(), 0.3);
+}
+
+#[test]
+fn event_update_merges_nested_objects_preserving_untouched_fields() {
+    let store = seeded(vec![light_json("light-1", "device-1", "Desk", true, 42.5)]);
+
+    apply(&store, StoreAction::EventReceived {
+        messages: vec![event_message(
+            "update",
+            vec![json!({
+                "id": "light-1",
+                "type": "light",
+                "metadata": {"name": "Reading"},
+                "color": {"xy": {"x": 0.6}}
+            })],
+        )],
+    });
+
+    let state = store.state();
+    let snapshot = state
+        .resource(&resource_key("light", "light-1"))
+        .expect("cached light");
+    assert_eq!(
+        snapshot.field("metadata"),
+        Some(&json!({"name": "Reading", "archetype": "desk_lamp"}))
+    );
+    assert_eq!(
+        snapshot.field("color"),
+        Some(&json!({
+            "xy": {"x": 0.6, "y": 0.4},
+            "gamut_type": "C"
+        }))
+    );
+    let light = state.light(&resource_id("light-1")).expect("decoded light");
+    assert_eq!(light.metadata().name(), "Reading");
+    assert_eq!(light.color().expect("color").xy().x(), 0.6);
+    assert_eq!(light.color().expect("color").xy().y(), 0.4);
+    assert_eq!(light.color().expect("color").gamut_type(), Some("C"));
+}
+
+#[test]
+fn event_update_replaces_arrays_and_scalars_while_merging_objects() {
+    let store = seeded(vec![room_json(
+        "room-1",
+        "Living Room",
+        json!([
+            {"rid": "light-1", "rtype": "light"},
+            {"rid": "light-2", "rtype": "light"}
+        ]),
+    )]);
+
+    apply(&store, StoreAction::EventReceived {
+        messages: vec![event_message(
+            "update",
+            vec![json!({
+                "id": "room-1",
+                "type": "room",
+                "id_v1": "/groups/9",
+                "children": [{"rid": "light-3", "rtype": "light"}],
+                "metadata": {"name": "Den"}
+            })],
+        )],
+    });
+
+    let state = store.state();
+    let snapshot = state
+        .resource(&resource_key("room", "room-1"))
+        .expect("cached room");
+    assert_eq!(snapshot.field("id_v1"), Some(&json!("/groups/9")));
+    assert_eq!(
+        snapshot.field("children"),
+        Some(&json!([{"rid": "light-3", "rtype": "light"}]))
+    );
+    assert_eq!(
+        snapshot.field("metadata"),
+        Some(&json!({"name": "Den", "archetype": "living_room"}))
+    );
+
+    apply(&store, StoreAction::EventReceived {
+        messages: vec![event_message(
+            "update",
+            vec![json!({
+                "id": "room-1",
+                "type": "room",
+                "children": []
+            })],
+        )],
+    });
+    let cleared = store
+        .state()
+        .resource(&resource_key("room", "room-1"))
+        .expect("cached room")
+        .field("children")
+        .cloned();
+    assert_eq!(cleared, Some(json!([])));
+}
+
+#[test]
+fn event_add_replaces_snapshot_and_delete_removes_it_while_update_merges() {
+    let store = seeded(vec![light_json("light-1", "device-1", "Desk", true, 42.5)]);
+
+    apply(&store, StoreAction::EventReceived {
+        messages: vec![event_message(
+            "add",
+            vec![json!({
+                "id": "light-1",
+                "type": "light",
+                "id_v1": "/lights/1",
+                "owner": {"rid": "device-1", "rtype": "device"},
+                "metadata": {"name": "Replaced", "archetype": "desk_lamp"},
+                "on": {"on": false}
+            })],
+        )],
+    });
+    let state = store.state();
+    let after_add = state
+        .resource(&resource_key("light", "light-1"))
+        .expect("added light");
+    assert_eq!(
+        after_add.field("metadata"),
+        Some(&json!({"name": "Replaced", "archetype": "desk_lamp"}))
+    );
+    assert_eq!(after_add.field("dimming"), None);
+    assert_eq!(after_add.field("color"), None);
+    assert_eq!(after_add.field("color_temperature"), None);
+
+    apply(&store, StoreAction::EventReceived {
+        messages: vec![event_message(
+            "update",
+            vec![json!({
+                "id": "light-1",
+                "type": "light",
+                "dimming": {"brightness": 77.0}
+            })],
+        )],
+    });
+    let after_update = store.state();
+    let updated = after_update
+        .resource(&resource_key("light", "light-1"))
+        .expect("updated light");
+    assert_eq!(
+        updated.field("metadata"),
+        Some(&json!({"name": "Replaced", "archetype": "desk_lamp"}))
+    );
+    assert_eq!(
+        updated.field("dimming"),
+        Some(&json!({"brightness": 77.0}))
+    );
+    let updated_json = updated.to_json();
+    assert_eq!(updated_json["id"], json!("light-1"));
+    assert_eq!(updated_json["type"], json!("light"));
+
+    apply(&store, StoreAction::EventReceived {
+        messages: vec![event_message(
+            "delete",
+            vec![json!({"id": "light-1", "type": "light"})],
+        )],
+    });
+    assert_eq!(store.state().resource_count(), 0);
+}
+
+#[test]
 fn event_update_for_missing_resource_is_ignored() {
     let store = seeded(vec![light_json("light-1", "device-1", "Desk", true, 42.5)]);
     let missing_key = resource_key("light", "light-9");

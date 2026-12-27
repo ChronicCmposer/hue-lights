@@ -128,6 +128,13 @@ pending fetch are ignored. `StoreState` selectors decode snapshots into
 `BridgeResource`, lights, unified groups, and scenes, and return `not_found` for
 missing entries.
 
+`update` events merge snapshot fields recursively. Nested JSON objects merge
+key by key, incoming `null` values and empty `{}` objects mean absent and leave
+cached fields unchanged, `id` and `type` stay immutable, and incoming arrays and
+scalars replace the cached value. Seed results, live fetches, and
+`ResourcesStored` replace snapshots wholesale, and `add` events replace an
+existing snapshot instead of merging it.
+
 ## State-update JSONL log
 
 The host resolves the log path with `resolve_state_log_path`:
