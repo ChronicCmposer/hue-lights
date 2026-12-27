@@ -1,7 +1,15 @@
+load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
 load("@rules_rs//rs:rust_library.bzl", "rust_library")
 load("@rules_rs//rs:rust_test.bzl", "rust_test")
+load("//rules:build_info.bzl", "build_info")
 
 package(default_visibility = ["//visibility:public"])
+
+build_info(
+    name = "build_info_rs",
+    out = "build_info.rs",
+    mode = "rust",
+)
 
 rust_library(
     name = "harness_lib",
@@ -87,5 +95,105 @@ rust_test(
     deps = [
         ":harness_lib",
         "//third_party/tokio:tokio",
+    ],
+)
+
+rust_library(
+    name = "host",
+    srcs = [
+        "src/host/args.rs",
+        "src/host/ffi.rs",
+        "src/host/mod.rs",
+        "src/host/output.rs",
+        "src/host/snapshot.rs",
+        "src/host/state_path.rs",
+    ],
+    compile_data = [":build_info_rs"],
+    crate_name = "hue_host",
+    crate_root = "src/host/mod.rs",
+    edition = "2024",
+    link_deps = [
+        "//third_party/libharness:libharness",
+    ],
+    rustc_env = {
+        "HOST_BUILD_INFO_RS": "$(execpath :build_info_rs)",
+    },
+    deps = [
+        ":harness_lib",
+        "//core/libhue:libhue",
+        "//core/tools:tools",
+        "//third_party/serde_json:serde_json",
+        "//third_party/tokio:tokio",
+    ],
+)
+
+rust_binary(
+    name = "harness",
+    srcs = ["src/main.rs"],
+    crate_name = "hue_harness_bin",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    rustc_flags = [
+        "-Cstrip=symbols",
+        "-Clink-arg=-Wl,--allow-multiple-definition",
+    ],
+    deps = [":host"],
+)
+
+rust_test(
+    name = "host_test",
+    srcs = ["tests/host_test.rs"],
+    compile_data = [
+        ":build_info_rs",
+        "tests/fixtures/tls/ca-cert.der",
+        "tests/fixtures/tls/localhost-cert.der",
+        "tests/fixtures/tls/localhost-key.pkcs8.der",
+    ],
+    crate_name = "host_test",
+    crate_root = "tests/host_test.rs",
+    edition = "2024",
+    rustc_env = {
+        "HOST_BUILD_INFO_RS": "$(execpath :build_info_rs)",
+    },
+    rustc_flags = ["-Clink-arg=-Wl,--allow-multiple-definition"],
+    deps = [
+        ":harness_lib",
+        ":host",
+        "//core/libhue:libhue",
+        "//core/tools:tools",
+        "//third_party/ring:ring",
+        "//third_party/rustls:rustls",
+        "//third_party/serde_json:serde_json",
+        "//third_party/tokio:tokio",
+        "//third_party/tokio_rustls:tokio_rustls",
+    ],
+)
+
+rust_test(
+    name = "host_binary_test",
+    srcs = ["tests/host_binary_test.rs"],
+    compile_data = [
+        ":build_info_rs",
+        "tests/fixtures/tls/ca-cert.der",
+        "tests/fixtures/tls/localhost-cert.der",
+        "tests/fixtures/tls/localhost-key.pkcs8.der",
+    ],
+    crate_name = "host_binary_test",
+    crate_root = "tests/host_binary_test.rs",
+    data = [":harness"],
+    edition = "2024",
+    env = {
+        "HARNESS_BIN": "$(rootpath :harness)",
+    },
+    rustc_env = {
+        "HOST_BUILD_INFO_RS": "$(execpath :build_info_rs)",
+    },
+    deps = [
+        "//core/libhue:libhue",
+        "//third_party/ring:ring",
+        "//third_party/rustls:rustls",
+        "//third_party/serde_json:serde_json",
+        "//third_party/tokio:tokio",
+        "//third_party/tokio_rustls:tokio_rustls",
     ],
 )
