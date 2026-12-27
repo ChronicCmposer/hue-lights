@@ -1,6 +1,6 @@
 ---
-status: in-progress
-phase: 3
+status: blocked
+phase: 5
 updated: 2026-12-27
 ---
 
@@ -104,11 +104,19 @@ Settled by design grilling on 2026-12-27 (Q1–Q13), then confirmed by the user.
 
 ### Phase S5: libharness v0.3.31 release and provenance
 
-- [ ] S5.1 Confirm release preconditions: clean tree on `main`, remotes synced at HEAD, and the user's release approval recorded in this plan. If a precondition fails, stop with a blocked defect.
+- [x] S5.1 Confirm release preconditions: clean tree on `main`, remotes synced at HEAD, and the user's release approval recorded in this plan. If a precondition fails, stop with a blocked defect.
 - [ ] S5.2 Follow the `harness-release-workflow` skill: commit, `bazel run //:bump_version -- patch` (or the `harness_bump_patch` tool) to v0.3.31, `bazel build --config=release --jobs=1 //:libharness_linux_aarch64_musl` (and the full release build required by the workflow), and `bazel run --config=release --jobs=1 //:publish`. Do not bypass preflight.
 - [ ] S5.3 Upload `libharness-linux-aarch64-musl-v0.3.31.tar.gz` to the GitHub `v0.3.31` release (approved for this phase) and verify the uploaded asset matches the local archive; record archive SHA-256, `lib/libharness.a` SHA-256, `include/libharness.h` SHA-256, tag commit, asset URL, and publication time.
 - [ ] S5.4 Update harness provenance docs (`README.md`, `AGENTS.md`) from `v0.3.30` to `v0.3.31` and commit locally; record provenance for Phase U1 in the handoff.
-- [ ] S5.5 Review and log defects (`S5-NN`, or `No defects found.`); commit locally.
+- [x] S5.5 Review and log defects (`S5-NN`, or `No defects found.`); commit locally.
+
+#### Phase S5 blocked outcome (2026-12-27)
+
+- S5.1 precondition check failed on 2026-12-27 at 19:48Z:
+  - Tree/branch: clean `main` at `29353eabec0750aba76fcb59f387a7efb7aaa40d`; both remotes (`origin`, `github`) point `main` to ancestor `a3464cdfbb3b6db5e3a8a9584a2bc4d72a8e5625` (three local commits S1-S3 not pushed).
+  - Version conflict: annotated tag `v0.3.31` (`ca5c4e9e728dd773f2463f5b702847729ca8e3a3`) already exists on both remotes at commit `a3464cdfbb3b6db5e3a8a9584a2bc4d72a8e5625` (`Remove DeepSeek deployment archive from release targets`, 2026-12-27 19:14:15Z; tag created 19:14:25Z). `gh release view v0.3.31` reports `release not found`; local `/root/Downloads/libharness-linux-aarch64-musl-v0.3.31.tar.gz` (16,989,748 bytes, SHA-256 `2d49e942382a3965ee1c8f43fe124f15afdd2b0ecde9fdc2e84402ef63a4c7ab`) contains `BUILD-INFO.txt` `GIT_TAG=v0.3.31` and `GIT_COMMIT=a3464cdfbb3b6db5e3a8a9584a2bc4d72a8e5625`.
+  - Dependency: Phase S4 checkboxes remain unchecked and no S4 defect entry or commit exists; the stage-04 background `bazel build //... --jobs=1` (PIDs 18178/18182) was still running.
+- Action: stopped at S5.1 as instructed. No commit, bump, tag, push, stamped build, publish, GitHub release upload, or provenance documentation change was made; S5.2-S5.4 were not run. Defect log: `S5-01` High `Release / precondition` status `blocked`; `S5-02` High `Process / phase dependency` status `blocked`. Phase S5 gate: blocked. Phase U1 must not start until Phase S4 is completed and the user resolves the release-version/tag conflict.
 
 ## Hue-lights phases
 
@@ -146,3 +154,5 @@ Settled by design grilling on 2026-12-27 (Q1–Q13), then confirmed by the user.
 - 2026-12-27: Phase S2 completed and passed its phase gate. Extended `libharness_session_options` with `build_info_json` and `config_path`, always registered the reserved `build_info` tool in `libharness_session_run` (collision returns `LIBHARNESS_STATUS_CONFIG`), added `libharness_config_resolve_path` with panic containment and owned structured output, updated both framework READMEs and archive symbol checks, and added resolver/session C ABI tests. Verified `bazel build //core/framework:libharness --jobs=1` (success) and `bazel test //core/framework:c_api_test //tools/libharness_archive:archive_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` (4/4 pass); also `//core/framework:build_info_test` and `//core/framework:session_test` passed. Review logged and fixed `S2-01`; no open defects.
 
 - 2026-12-27: Phase S3 completed and passed its phase gate. Removed the host-local `BuildInfoTool` from `core/harness_cli/src/host.rs`, wired the shared framework `build_info` input from `harness_cli_core::{VERSION, COMMIT}` plus the resolved config path when available, updated `session_test` and `e2e_test` for the shared tool definition, generic description, nested `libharness` object, and with/without config-path cases (adding a direct `//core/framework:framework` dep to `session_test`), and refreshed `core/harness_cli/README.md`. Verified `bazel build //core/harness_cli:harness_cli_core --jobs=1` (success), `bazel test //core/harness_cli:cli_test //core/harness_cli:config_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` (4/4 pass), `bazel test //core/harness_cli:session_test --jobs=1 --nocache_test_results --test_output=errors` (1/1 pass), and `bazel test //core/harness_cli:e2e_test --jobs=1 --nocache_test_results --test_output=errors` (1/1 pass). Review found no defects.
+
+- 2026-12-27: Phase S5 blocked at S5.1. Annotated tag `v0.3.31` already exists on both remotes at commit `a3464cdfbb3b6db5e3a8a9584a2bc4d72a8e5625` (created 19:14:25Z, before the build_info commits `52754d2`, `656460f`, `29353ea`), and a local `v0.3.31` archive exists from that earlier commit; the approved `v0.3.31` release cannot be created at HEAD without rewriting published history (forbidden), while a normal patch bump would produce `v0.3.32`. Phase S4 is also incomplete (all checkboxes unchecked, no S4 defect entry or commit, background `bazel build //... --jobs=1` still running). Logged `S5-01` and `S5-02` (both High, blocked); no release action, provenance update, or Phase U1 work occurred.
