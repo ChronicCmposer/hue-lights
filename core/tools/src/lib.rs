@@ -7,12 +7,13 @@ pub mod read_tools;
 pub mod schema;
 
 pub use backend::{
-    HueBackend, HueReadResult, HueReadSource, HueResult, HueWriteResult,
+    HueBackend, HueReadResult, HueReadSource, HueResult, HueWriteResult, TargetKind,
+    TargetSelector, TargetState, TargetWrite, TargetWriteResult, WritePath,
 };
 pub use execute::{execute_tool, execute_tool_json};
 pub use outcome::ToolOutcome;
 pub use schema::{
-    BRIDGE_INFO_TOOL, GET_GROUP_TOOL, GET_LIGHT_TOOL, LIST_GROUPS_TOOL, LIST_LIGHTS_TOOL,
-    LIST_SCENES_TOOL, RECALL_SCENE_TOOL, SET_GROUP_TOOL, SET_LIGHT_TOOL, ToolDefinition,
-    tool_definitions,
+    BRIDGE_INFO_TOOL, GET_GROUP_TOOL, GET_LIGHT_TOOL, HUE_SET_TOOL, LIST_GROUPS_TOOL,
+    LIST_LIGHTS_TOOL, LIST_SCENES_TOOL, MAX_SET_TARGETS, RECALL_SCENE_TOOL, SET_GROUP_TOOL,
+    SET_LIGHT_TOOL, ToolDefinition, tool_definitions,
 };

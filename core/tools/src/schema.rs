@@ -6,6 +6,8 @@ use libhue::state::{
 };
 use serde_json::{Map, Value, json};
 
+use crate::backend::TargetKind;
+
 pub const BRIDGE_INFO_TOOL: &str = "hue_bridge_info";
 pub const LIST_LIGHTS_TOOL: &str = "hue_list_lights";
 pub const GET_LIGHT_TOOL: &str = "hue_get_light";
@@ -13,8 +15,16 @@ pub const SET_LIGHT_TOOL: &str = "hue_set_light";
 pub const LIST_GROUPS_TOOL: &str = "hue_list_groups";
 pub const GET_GROUP_TOOL: &str = "hue_get_group";
 pub const SET_GROUP_TOOL: &str = "hue_set_group";
+pub const HUE_SET_TOOL: &str = "hue_set";
 pub const LIST_SCENES_TOOL: &str = "hue_list_scenes";
 pub const RECALL_SCENE_TOOL: &str = "hue_recall_scene";
+pub const MAX_SET_TARGETS: usize = 32;
+
+pub(crate) const TARGET_KIND_VARIANTS: &[(&str, TargetKind)] = &[
+    ("light", TargetKind::Light),
+    ("room", TargetKind::Room),
+    ("zone", TargetKind::Zone),
+];
 
 pub(crate) const DELTA_ACTION_VARIANTS: &[(&str, DeltaAction)] = &[
     ("up", DeltaAction::Up),
@@ -400,10 +410,10 @@ fn signaling_schema() -> Value {
     })
 }
 
-fn light_state_schema() -> Value {
+fn light_state_schema_with_description(description: &str) -> Value {
     json!({
         "type": "object",
-        "description": "Writable light state. Set at least one field; omitted fields stay unchanged. dimming and dimming_delta are mutually exclusive; color and color_temperature are mutually exclusive.",
+        "description": description,
         "properties": {
             "on": on_state_schema(),
             "dimming": dimming_state_schema(),
@@ -421,6 +431,18 @@ fn light_state_schema() -> Value {
     })
 }
 
+fn light_state_schema() -> Value {
+    light_state_schema_with_description(
+        "Writable light state. Set at least one field; omitted fields stay unchanged. dimming and dimming_delta are mutually exclusive; color and color_temperature are mutually exclusive.",
+    )
+}
+
+fn target_state_schema() -> Value {
+    light_state_schema_with_description(
+        "Writable light or group state. Set at least one field; omitted fields stay unchanged. dimming and dimming_delta are mutually exclusive; color and color_temperature are mutually exclusive. Group targets reject gradient, effects, and dynamics speed.",
+    )
+}
+
 fn grouped_light_state_schema() -> Value {
     json!({
         "type": "object",
@@ -436,6 +458,58 @@ fn grouped_light_state_schema() -> Value {
             "signaling": signaling_schema(),
         },
         "minProperties": 1,
+        "additionalProperties": false,
+    })
+}
+
+fn target_selector_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Target selector. Set exactly one of id or name. Names match case-insensitively and exactly; optional kind restricts matches to light, room, or zone.",
+        "properties": {
+            "id": id_property("The Hue light, room, or zone resource ID."),
+            "name": {
+                "type": "string",
+                "description": "Exact Hue light, room, or zone name, matched case-insensitively.",
+                "minLength": 1,
+            },
+            "kind": {
+                "type": "string",
+                "description": "Resource kind filter.",
+                "enum": variant_names(TARGET_KIND_VARIANTS),
+            },
+        },
+        "additionalProperties": false,
+    })
+}
+
+fn hue_set_arguments_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "targets": {
+                "type": "array",
+                "description": "Lights, rooms, or zones to update, with one state patch each.",
+                "minItems": 1,
+                "maxItems": MAX_SET_TARGETS,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "target": target_selector_schema(),
+                        "state": target_state_schema(),
+                    },
+                    "required": ["target", "state"],
+                    "additionalProperties": false,
+                },
+            },
+            "duration": {
+                "type": "integer",
+                "description": "Transition duration in milliseconds; defaults to 0. Do not combine with state.dynamics.",
+                "minimum": 0,
+                "maximum": u32::MAX,
+            },
+        },
+        "required": ["targets"],
         "additionalProperties": false,
     })
 }
@@ -520,6 +594,11 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "recall",
                 scene_recall_schema(),
             ),
+        ),
+        ToolDefinition::new(
+            HUE_SET_TOOL,
+            "Set state on one or more Hue lights, rooms, or zones by resource ID or exact case-insensitive name. Groups use one grouped-light write unless off members must be affected, then each member light. Duration defaults to 0 ms.",
+            hue_set_arguments_schema(),
         ),
     ]
 }

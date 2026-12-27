@@ -55,8 +55,17 @@ impl ToolFailure {
         results: Vec<Value>,
         diagnostics: Vec<String>,
     ) -> Self {
+        Self::with_results("unconfirmed", message, results, diagnostics)
+    }
+
+    pub(crate) fn with_results(
+        category: &'static str,
+        message: impl Into<String>,
+        results: Vec<Value>,
+        diagnostics: Vec<String>,
+    ) -> Self {
         Self {
-            category: "unconfirmed",
+            category,
             message: message.into(),
             results: Some(results),
             diagnostics: Some(diagnostics),

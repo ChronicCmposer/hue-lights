@@ -5,11 +5,17 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use hue_harness::{Clock, FixedClock, Harness, HarnessOptions, ListenerStatus, SeedStatus};
-use hue_tools::{HueReadSource, SET_LIGHT_TOOL, execute_tool};
-use libhue::state::DimmingState;
+use hue_tools::{
+    HueReadSource, SET_LIGHT_TOOL, TargetKind, TargetSelector, TargetState, TargetWrite,
+    WritePath, execute_tool,
+};
+use libhue::state::{
+    ColorState, DimmingState, DynamicsState, Effect, EffectsState, GradientPoint, GradientState,
+    XyColor,
+};
 use libhue::{
     BridgeEndpoint, BridgeTrustConfig, ErrorCategory, HueClientOptions, HttpTimeouts, LightState,
-    ResourceId, RetryPolicy,
+    ResourceId, ResourceType, RetryPolicy,
 };
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -508,6 +514,46 @@ fn scene_json() -> Value {
 
 fn resource_id(id: &str) -> ResourceId {
     ResourceId::parse(id).expect("resource id")
+}
+
+fn room_with_lights_json(id: &str, name: &str, light_ids: &[&str]) -> Value {
+    let children: Vec<Value> = light_ids
+        .iter()
+        .map(|light_id| json!({"rid": light_id, "rtype": "light"}))
+        .collect();
+    json!({
+        "id": id,
+        "type": "room",
+        "id_v1": "/groups/1",
+        "children": children,
+        "services": [],
+        "metadata": {"name": name, "archetype": "living_room"}
+    })
+}
+
+fn grouped_light_owned_json(
+    id: &str,
+    owner_kind: &str,
+    owner_id: &str,
+    on: bool,
+    brightness: f64,
+) -> Value {
+    json!({
+        "id": id,
+        "type": "grouped_light",
+        "id_v1": "/groups/1/grouped_light",
+        "owner": {"rid": owner_id, "rtype": owner_kind},
+        "on": {"on": on},
+        "dimming": {"brightness": brightness}
+    })
+}
+
+fn write_id(id: &str, state: LightState) -> TargetWrite {
+    TargetWrite::new(TargetSelector::from_id(resource_id(id), None), state)
+}
+
+fn write_name(name: &str, kind: Option<TargetKind>, state: LightState) -> TargetWrite {
+    TargetWrite::new(TargetSelector::from_name(name, kind), state)
 }
 
 fn wait_until(label: &str, timeout: Duration, condition: impl Fn() -> bool) {
@@ -1150,5 +1196,576 @@ fn shutdown_cancels_listener_and_joins_without_stream_leak() {
     });
     std::thread::sleep(Duration::from_millis(150));
     assert_eq!(server.state.stream_connects(), 1);
+    server.stop();
+}
+
+#[test]
+fn set_targets_resolves_explicit_ids_and_case_insensitive_names() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 20.0),
+        light_json("light-2", "Floor Lamp", true, 80.0),
+        room_with_lights_json("room-1", "Den", &["light-1"]),
+        grouped_light_owned_json("grouped-1", "room", "room-1", true, 65.0),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let results = backend
+        .set_targets(&[
+            write_name(
+                "floor lamp",
+                Some(TargetKind::Light),
+                LightState::new().with_dimming(DimmingState::new(80.0).expect("dimming")),
+            ),
+            write_id("light-1", LightState::new().with_on(true)),
+        ])
+        .expect("set targets");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].resource_id(), &resource_id("light-2"));
+    assert_eq!(results[0].resource_type(), ResourceType::Light);
+    assert_eq!(results[0].path(), WritePath::Lights);
+    assert!(results[0].verified());
+    assert_eq!(results[1].resource_id(), &resource_id("light-1"));
+    assert_eq!(results[1].resource_type(), ResourceType::Light);
+    assert_eq!(results[1].path(), WritePath::Lights);
+    assert!(results[1].verified());
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        1
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-2"),
+        1
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/grouped_light/grouped-1"),
+        0
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn set_targets_reports_selector_errors_with_candidates_without_echoing_values() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 20.0),
+        light_json("light-2", "Lamp", true, 80.0),
+        room_with_lights_json("room-1", "Desk", &["light-1"]),
+        grouped_light_owned_json("grouped-1", "room", "room-1", true, 65.0),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let ambiguous = backend
+        .set_targets(&[write_name(
+            "desk",
+            None,
+            LightState::new().with_on(true),
+        )])
+        .expect_err("ambiguous name");
+    assert_eq!(ambiguous.category(), ErrorCategory::Validation);
+    assert_eq!(
+        ambiguous.context(),
+        "target 1: target name matched multiple resources: light/light-1 \"Desk\", room/room-1 \"Desk\""
+    );
+    let unknown = backend
+        .set_targets(&[write_name(
+            "SECRET-NAME",
+            Some(TargetKind::Room),
+            LightState::new().with_on(true),
+        )])
+        .expect_err("unknown name");
+    assert_eq!(unknown.category(), ErrorCategory::Validation);
+    assert_eq!(
+        unknown.context(),
+        "target 1: target name was not found; candidates: room/room-1 \"Desk\""
+    );
+    assert!(!unknown.context().contains("SECRET-NAME"));
+    let unknown_id = backend
+        .set_targets(&[write_id(
+            "SECRET-ID",
+            LightState::new().with_on(true),
+        )])
+        .expect_err("unknown id");
+    assert_eq!(unknown_id.category(), ErrorCategory::Validation);
+    assert_eq!(unknown_id.context(), "target 1: target id was not found");
+    assert!(!unknown_id.context().contains("SECRET-ID"));
+    let unknown_kind = backend
+        .set_targets(&[write_name(
+            "desk",
+            Some(TargetKind::Zone),
+            LightState::new().with_on(true),
+        )])
+        .expect_err("unknown kind");
+    assert_eq!(
+        unknown_kind.context(),
+        "target 1: target name was not found; candidates: none"
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        0
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-2"),
+        0
+    );
+    let resolved = backend
+        .set_targets(&[write_name(
+            "DESK",
+            Some(TargetKind::Light),
+            LightState::new().with_on(true),
+        )])
+        .expect("kind narrows name");
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].resource_id(), &resource_id("light-1"));
+    assert!(resolved[0].verified());
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        1
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/grouped_light/grouped-1"),
+        0
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn set_targets_uses_grouped_light_when_off_members_do_not_need_changes() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+        light_json("light-2", "Lamp", true, 80.0),
+        room_with_lights_json("room-1", "Living Room", &["light-1", "light-2"]),
+        grouped_light_owned_json("grouped-1", "room", "room-1", true, 65.0),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("grouped put request", Duration::from_secs(2), || {
+            state_for_emitter.count_requests(
+                "PUT",
+                "/clip/v2/resource/grouped_light/grouped-1",
+            ) == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-grouped-dim",
+            vec![json!({
+                "id": "grouped-1",
+                "type": "grouped_light",
+                "on": {"on": true},
+                "dimming": {"brightness": 40.0}
+            })],
+        );
+    });
+    let results = backend
+        .set_targets(&[write_name(
+            "living room",
+            Some(TargetKind::Room),
+            LightState::new().with_dimming(DimmingState::new(40.0).expect("dimming")),
+        )])
+        .expect("set group");
+    emitter.join().expect("join emitter");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].resource_id(), &resource_id("grouped-1"));
+    assert_eq!(results[0].resource_type(), ResourceType::GroupedLight);
+    assert_eq!(results[0].path(), WritePath::GroupedLight);
+    assert!(results[0].verified());
+    assert_eq!(results[0].observed()["dimming"]["brightness"], 40.0);
+    assert!(matches!(results[0].state(), TargetState::Grouped(_)));
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/grouped_light/grouped-1"),
+        1
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        0
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-2"),
+        0
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn set_targets_fans_out_to_member_lights_when_off_members_turn_on() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+        light_json("light-2", "Lamp", true, 80.0),
+        room_with_lights_json("room-1", "Living Room", &["light-1", "light-2"]),
+        grouped_light_owned_json("grouped-1", "room", "room-1", true, 65.0),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("member put requests", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/light/light-1") == 1
+                && state_for_emitter.count_requests("PUT", "/clip/v2/resource/light/light-2")
+                    == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-fanout-on",
+            vec![
+                json!({"id": "light-1", "type": "light", "on": {"on": true}}),
+                json!({"id": "light-2", "type": "light", "on": {"on": true}}),
+            ],
+        );
+    });
+    let results = backend
+        .set_targets(&[write_name(
+            "Living Room",
+            Some(TargetKind::Room),
+            LightState::new()
+                .with_on(true)
+                .with_dynamics(DynamicsState::new().with_duration(250)),
+        )])
+        .expect("fan out");
+    emitter.join().expect("join emitter");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].resource_id(), &resource_id("light-1"));
+    assert_eq!(results[0].resource_type(), ResourceType::Light);
+    assert_eq!(results[0].path(), WritePath::Lights);
+    assert!(results[0].verified());
+    assert!(matches!(results[0].state(), TargetState::Light(_)));
+    assert_eq!(results[1].resource_id(), &resource_id("light-2"));
+    assert_eq!(results[1].resource_type(), ResourceType::Light);
+    assert_eq!(results[1].path(), WritePath::Lights);
+    assert!(results[1].verified());
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        1
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-2"),
+        1
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/grouped_light/grouped-1"),
+        0
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn set_targets_uses_grouped_light_when_no_members_are_off() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 20.0),
+        light_json("light-2", "Lamp", true, 80.0),
+        room_with_lights_json("room-1", "Living Room", &["light-1", "light-2"]),
+        grouped_light_owned_json("grouped-1", "room", "room-1", true, 65.0),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let results = backend
+        .set_targets(&[write_name(
+            "Living Room",
+            Some(TargetKind::Room),
+            LightState::new().with_on(true),
+        )])
+        .expect("grouped on");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].resource_id(), &resource_id("grouped-1"));
+    assert_eq!(results[0].resource_type(), ResourceType::GroupedLight);
+    assert_eq!(results[0].path(), WritePath::GroupedLight);
+    assert!(results[0].verified());
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/grouped_light/grouped-1"),
+        1
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        0
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-2"),
+        0
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn set_targets_fans_out_when_group_has_no_grouped_light() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 20.0),
+        light_json("light-2", "Lamp", true, 80.0),
+        room_with_lights_json("room-1", "Living Room", &["light-1", "light-2"]),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let results = backend
+        .set_targets(&[write_name(
+            "Living Room",
+            Some(TargetKind::Room),
+            LightState::new().with_on(true),
+        )])
+        .expect("fan out without grouped light");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].resource_id(), &resource_id("light-1"));
+    assert_eq!(results[1].resource_id(), &resource_id("light-2"));
+    assert_eq!(results[0].path(), WritePath::Lights);
+    assert_eq!(results[1].path(), WritePath::Lights);
+    assert!(results[0].verified());
+    assert!(results[1].verified());
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        1
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-2"),
+        1
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn set_targets_rejects_light_only_state_for_group_targets() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 20.0),
+        room_with_lights_json("room-1", "Living Room", &["light-1"]),
+        grouped_light_owned_json("grouped-1", "room", "room-1", true, 65.0),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let gradient = GradientState::new(vec![
+        GradientPoint::new(ColorState::new(XyColor::new(0.3, 0.4).expect("xy"))),
+        GradientPoint::new(ColorState::new(XyColor::new(0.5, 0.6).expect("xy"))),
+    ])
+    .expect("gradient");
+    let cases = [
+        (
+            LightState::new().with_gradient(gradient),
+            "target 1: grouped light state does not support gradient",
+        ),
+        (
+            LightState::new().with_effects(EffectsState::new(Effect::Prism)),
+            "target 1: grouped light state does not support effects",
+        ),
+        (
+            LightState::new().with_dynamics(DynamicsState::new().with_speed(0.5).expect("speed")),
+            "target 1: grouped light dynamics supports duration only",
+        ),
+    ];
+    for (state, message) in cases {
+        let error = backend
+            .set_targets(&[write_name("Living Room", Some(TargetKind::Room), state)])
+            .expect_err("light-only group state");
+        assert_eq!(error.category(), ErrorCategory::Validation);
+        assert_eq!(error.context(), message);
+    }
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/grouped_light/grouped-1"),
+        0
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        0
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn set_targets_shares_one_confirmation_deadline_across_targets() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+        light_json("light-2", "Lamp", false, 30.0),
+    ]);
+    let harness = server.harness_with(Duration::from_millis(700), reconnect_policy());
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("shared deadline puts", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/light/light-1") == 1
+                && state_for_emitter.count_requests("PUT", "/clip/v2/resource/light/light-2")
+                    == 1
+        });
+        std::thread::sleep(Duration::from_millis(450));
+        state_for_emitter.emit_update(
+            "evt-shared-first",
+            vec![json!({
+                "id": "light-1",
+                "type": "light",
+                "on": {"on": true}
+            })],
+        );
+        std::thread::sleep(Duration::from_millis(550));
+        state_for_emitter.emit_update(
+            "evt-shared-second",
+            vec![json!({
+                "id": "light-2",
+                "type": "light",
+                "on": {"on": true}
+            })],
+        );
+    });
+    let started = Instant::now();
+    let results = backend
+        .set_targets(&[
+            write_id("light-1", LightState::new().with_on(true)),
+            write_id("light-2", LightState::new().with_on(true)),
+        ])
+        .expect("set targets");
+    let elapsed = started.elapsed();
+    emitter.join().expect("join emitter");
+    assert_eq!(results.len(), 2);
+    assert!(results[0].verified());
+    assert!(!results[1].verified());
+    assert!(elapsed < Duration::from_millis(950));
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn set_targets_reports_partial_put_failure_and_confirmed_target() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+        light_json("light-2", "Lamp", false, 30.0),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    server.state.fail_next_puts(1);
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("second light put", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/light/light-2") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-partial-second",
+            vec![json!({
+                "id": "light-2",
+                "type": "light",
+                "on": {"on": true}
+            })],
+        );
+    });
+    let results = backend
+        .set_targets(&[
+            write_id("light-1", LightState::new().with_on(true)),
+            write_id("light-2", LightState::new().with_on(true)),
+        ])
+        .expect("partial results");
+    emitter.join().expect("join emitter");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].resource_id(), &resource_id("light-1"));
+    assert_eq!(results[0].path(), WritePath::Lights);
+    assert!(!results[0].verified());
+    let error = results[0].error().expect("first target error");
+    assert_eq!(error.category(), ErrorCategory::Http);
+    assert_eq!(error.status_code(), Some(400));
+    assert_eq!(results[0].observed()["on"]["on"], false);
+    assert_eq!(results[1].resource_id(), &resource_id("light-2"));
+    assert_eq!(results[1].path(), WritePath::Lights);
+    assert!(results[1].verified());
+    assert!(results[1].error().is_none());
+    assert_eq!(results[1].observed()["on"]["on"], true);
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        1
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-2"),
+        1
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn set_targets_rejects_duplicates_that_resolve_to_the_same_resource() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 20.0),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let error = backend
+        .set_targets(&[
+            write_id("light-1", LightState::new().with_on(true)),
+            write_name(
+                "Desk",
+                Some(TargetKind::Light),
+                LightState::new().with_on(true),
+            ),
+        ])
+        .expect_err("resolved duplicate");
+    assert_eq!(error.category(), ErrorCategory::Validation);
+    assert_eq!(error.context(), "target 2: duplicate target: light");
+    assert!(!error.context().contains("light-1"));
+    assert!(!error.context().contains("Desk"));
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        0
+    );
+    harness.shutdown().expect("shutdown");
     server.stop();
 }

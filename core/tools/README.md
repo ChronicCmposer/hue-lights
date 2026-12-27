@@ -1,6 +1,6 @@
 # core/tools
 
-`hue_tools` defines the nine Hue model tools, their strict JSON Schemas and
+`hue_tools` defines the ten Hue model tools, their strict JSON Schemas and
 handlers, and the `HueBackend` trait they call. It depends on `libhue` for
 resource and state types and does not depend on the host's state store. A host
 implements `HueBackend` over its own cache, live client, and error mapping.
@@ -11,12 +11,13 @@ implements `HueBackend` over its own cache, live client, and error mapping.
 | --- | --- |
 | `HueBackend`, `HueResult`, `HueWriteResult` | Object-safe synchronous backend trait implemented by the host, plus the confirmed-write result type |
 | `HueReadResult`, `HueReadSource` | Read value plus freshness metadata: `source` (`cache` or `live`) and `as_of` snapshot timestamp |
-| `tool_definitions()` | Returns the nine `ToolDefinition` values in tool-table order |
+| `TargetKind`, `TargetSelector`, `TargetWrite`, `TargetState`, `TargetWriteResult`, `WritePath` | Composite write inputs and per-target results for `set_targets` |
+| `tool_definitions()` | Returns the ten `ToolDefinition` values in tool-table order |
 | `ToolDefinition` | `name()`, `description()`, `parameters()`, `to_json()` for OpenAI-style function definitions |
 | `execute_tool(backend, name, arguments)` | Runs one tool with a parsed JSON value |
 | `execute_tool_json(backend, name, arguments_json)` | Runs one tool from a JSON string; empty input means `{}` |
 | `ToolOutcome` | `content()` JSON envelope and `is_error()` flag |
-| Schema constants | `BRIDGE_INFO_TOOL`, `LIST_LIGHTS_TOOL`, `GET_LIGHT_TOOL`, `SET_LIGHT_TOOL`, `LIST_GROUPS_TOOL`, `GET_GROUP_TOOL`, `SET_GROUP_TOOL`, `LIST_SCENES_TOOL`, `RECALL_SCENE_TOOL` |
+| Schema constants | `BRIDGE_INFO_TOOL`, `LIST_LIGHTS_TOOL`, `GET_LIGHT_TOOL`, `SET_LIGHT_TOOL`, `LIST_GROUPS_TOOL`, `GET_GROUP_TOOL`, `SET_GROUP_TOOL`, `LIST_SCENES_TOOL`, `RECALL_SCENE_TOOL`, `HUE_SET_TOOL`, `MAX_SET_TARGETS` |
 
 `read_tools` re-exports `execute_tool`, `execute_tool_json`, and `ToolOutcome`
 for callers that used the earlier module path. `mutation_tools`, `read_tools`,
@@ -29,9 +30,10 @@ Every outcome is a JSON string in one of two shapes:
 - Success: `{"ok":true,"result":{...}}` with `is_error() == false`.
 - Failure: `{"ok":false,"error":{"category":"<category>","message":"<message>"}}`
   with `is_error() == true`.
-- Unconfirmed write failure:
-  `{"ok":false,"error":{"category":"unconfirmed","message":"...","results":[{...}],"diagnostics":["..."]}}`
-  with `is_error() == true`.
+- Per-target write failure:
+  `{"ok":false,"error":{"category":"<category>","message":"...","results":[{...}],"diagnostics":["..."]}}`
+  with `is_error() == true`. The category is `unconfirmed` when no target had
+  an error or the first failed target's error category when one did.
 
 Every read success `result` also carries `source` and `as_of` beside its
 payload. `source` is `"cache"` when the host served the read from its cache and
@@ -48,10 +50,16 @@ failures, `unconfirmed` when a write times out awaiting confirmation, and the
 `libhue::ErrorCategory` strings `config`, `tls`, `timeout`, `http`,
 `discovery`, `protocol`, and `not_found` when a backend call fails.
 
-For an `unconfirmed` write, `results` carries one per-target object with
-`resource_id`, `resource_type`, `verified: false`, and the currently `observed`
-state; `diagnostics` carries redacted advisory bridge messages. Rejected
-requested values and secrets are never echoed in the failure envelope.
+`hue_set_light` and `hue_set_group` return one result with `resource_id`,
+`resource_type`, `verified: false`, and the currently `observed` state when
+confirmation fails. `hue_set` returns one result per target: each has
+`resource_id`, `resource_type`, `path` (`"grouped_light"` or `"lights"`),
+`verified`, and `observed`, and a target whose PUT failed also has
+`error: {"category": "...", "message": "..."}`. The top-level `diagnostics`
+array carries redacted advisory bridge messages from unverified targets.
+Success `hue_set` results include each target's `state` beside those fields;
+failure results omit `state`. Rejected requested values and secrets are never
+echoed in the failure envelope.
 
 Validation rejects non-object arguments, unknown fields, missing required
 fields, wrong JSON types, out-of-range values, unknown enum values, and
@@ -72,6 +80,7 @@ arguments JSON returns the `validation` message `arguments must be valid JSON`.
 | `hue_set_group` | `{"id": string, "state": GroupedLightState}` | `{"resource_id", "resource_type", "state", "verified", "observed"}` | Sets a grouped light by grouped-light resource ID and waits for confirmation |
 | `hue_list_scenes` | `{"detail"?: boolean}` | `{"scenes": [CompactScene \| SceneResource], "source", "as_of"}` | Lists scenes as compact rows by default |
 | `hue_recall_scene` | `{"id": string, "recall": SceneRecall}` | `{"resource_id", "resource_type", "recall"}` | Recalls a scene with optional duration and brightness |
+| `hue_set` | `{"targets": [{"target": TargetSelector, "state": LightState}], "duration"?: integer}` | `{"results": [{"resource_id", "resource_type", "path", "state", "verified", "observed"}]}` | Resolves targets, applies the group policy, and writes one or more targets |
 
 The three list tools return compact rows when `detail` is absent or `false`,
 and the original full resource shape when `detail` is `true`. `hue_get_light`
@@ -92,7 +101,41 @@ grouped-light resource reported in `grouped_light` of `hue_list_groups` or
 `hue_get_group`. `hue_recall_scene` returns `recall` instead of `state`.
 Successful light and group state writes report `verified: true` and the fresh
 `observed` state alongside `state`; advisory bridge diagnostics are returned
-only in the `unconfirmed` failure envelope.
+only in failure envelopes.
+
+### Declarative writes with `hue_set`
+
+`hue_set` accepts one to `MAX_SET_TARGETS` (32) `targets` entries. Each entry
+has a `target` selector object and a `state` patch.
+
+A selector sets exactly one of `id` or `name`, plus an optional `kind`
+(`light`, `room`, or `zone`). An explicit `id` matches the resolved resource
+anywhere in the cache, optionally narrowed by `kind`. A `name` matches
+case-insensitively and exactly, optionally narrowed by `kind`; an unknown or
+ambiguous name is a `validation` error whose message lists candidate resources
+with their kind, ID, and name. Unknown IDs are `validation` errors. Duplicate
+selectors are rejected before the backend call; selectors that resolve to the
+same resource are rejected by the backend as a validation error.
+
+The top-level optional `duration` defaults to 0 ms. It is injected as
+`dynamics.duration` for any target state that does not set `dynamics`. Setting
+`duration` together with any target's `state.dynamics` is a validation error.
+`hue_set_light` and `hue_set_group` stay literal one-PUT writers: they accept
+only IDs, perform no name resolution or fan-out, and pass caller state without
+injecting a default duration.
+
+When a target resolves to a room or zone, the state is validated as a
+grouped-light state: `gradient` and `effects` are rejected, and `dynamics`
+accepts `duration` only. The backend uses one `grouped_light` PUT when that is
+equivalent to the request. It fans out to individual member-light PUTs when
+the group has an off member and the state requests `on: true`, or when the
+group has no grouped-light resource; it confirms per light in that case. Every
+result reports its `path`: `"grouped_light"` or `"lights"`.
+
+Composite writes send their PUTs sequentially and then wait for all pending
+confirmations under one shared confirmation deadline. Per-target results are
+best effort: a failed or unconfirmed target does not stop other targets, and
+the top-level outcome succeeds only when every target is verified.
 
 ## Schemas and validation
 
@@ -119,7 +162,10 @@ Shared state schemas import their numeric bounds and enum tables from
 
 A `state` object must set at least one field. `dimming` and `dimming_delta` are
 mutually exclusive, and `color` and `color_temperature` are mutually exclusive.
-`GroupedLightState` excludes `gradient` and `effects`.
+`GroupedLightState` excludes `gradient` and `effects`. `hue_set` validates each
+target state as `LightState` at the tool layer and as a grouped-light state
+once the target resolves to a room or zone; its `duration` property is an
+integer from 0 to `u32::MAX`.
 
 `recall` has required `action` (`active`, `dynamic_palette`, `static`), optional
 `duration` from 0 to `u32::MAX` ms, and optional `dimming` with brightness 0 to
@@ -135,8 +181,10 @@ or `fresh_within_ms` argument; read freshness is returned through `source` and
 
 Handlers pass only the requested fields to the backend, map backend failures to
 the stable envelope without adding credentials, and never echo rejected values
-or the application key. The tool registry and backend are synchronous and
-`Send + Sync`, so a host can call them from its tool executor callback.
+or the application key. Selector errors list cached candidate resources but do
+not echo the requested unknown name or ID. The tool registry and backend are
+synchronous and `Send + Sync`, so a host can call them from its tool executor
+callback.
 
 ## Verification
 

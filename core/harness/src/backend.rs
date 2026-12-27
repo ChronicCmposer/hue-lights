@@ -1,12 +1,14 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use hue_tools::{
-    HueBackend, HueReadResult, HueReadSource, HueResult, HueWriteResult,
+    HueBackend, HueReadResult, HueReadSource, HueResult, HueWriteResult, TargetKind,
+    TargetSelector, TargetState, TargetWrite, TargetWriteResult, WritePath,
 };
 use libhue::{
-    BridgeResource, GroupView, GroupedLightState, HueError, LightResource, LightState,
+    BridgeResource, GroupKind, GroupView, GroupedLightState, HueError, LightResource, LightState,
     MutationResult, ResourceId, ResourceType, SceneRecall, SceneResource,
 };
 use serde::Serialize;
@@ -15,6 +17,7 @@ use serde_json::{Map, Value};
 pub(crate) const DEFAULT_WRITE_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(1);
 const CONFIRMATION_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const NON_STATE_FIELDS: [&str; 5] = ["id", "type", "id_v1", "owner", "metadata"];
+const CONFIRMATION_IGNORED_FIELDS: [&str; 1] = ["dynamics"];
 
 use crate::actions::StoreAction;
 use crate::effects::StoreEffects;
@@ -145,6 +148,215 @@ fn matches_requested(observed: &Map<String, Value>, requested: &Map<String, Valu
             .get(name)
             .is_some_and(|actual| values_match(actual, expected))
     })
+}
+
+fn confirmation_fields<T: Serialize>(state: &T) -> Result<Map<String, Value>, HueError> {
+    let mut fields = state_fields(state)?;
+    for name in CONFIRMATION_IGNORED_FIELDS {
+        fields.remove(name);
+    }
+    Ok(fields)
+}
+
+fn grouped_state_from_light(state: &LightState) -> Result<GroupedLightState, HueError> {
+    state.validate()?;
+    if state.gradient().is_some() {
+        return Err(HueError::validation(
+            "grouped light state does not support gradient",
+        ));
+    }
+    if state.effects().is_some() {
+        return Err(HueError::validation(
+            "grouped light state does not support effects",
+        ));
+    }
+    let mut grouped = GroupedLightState::new();
+    if let Some(on) = state.on() {
+        grouped = grouped.with_on(on.on());
+    }
+    if let Some(dimming) = state.dimming() {
+        grouped = grouped.with_dimming(*dimming);
+    }
+    if let Some(dimming_delta) = state.dimming_delta() {
+        grouped = grouped.with_dimming_delta(*dimming_delta);
+    }
+    if let Some(color) = state.color() {
+        grouped = grouped.with_color(*color);
+    }
+    if let Some(color_temperature) = state.color_temperature() {
+        grouped = grouped.with_color_temperature(*color_temperature);
+    }
+    if let Some(alert) = state.alert() {
+        grouped = grouped.with_alert(*alert);
+    }
+    if let Some(dynamics) = state.dynamics() {
+        grouped = grouped.with_dynamics(*dynamics);
+    }
+    if let Some(signaling) = state.signaling() {
+        grouped = grouped.with_signaling(signaling.clone());
+    }
+    grouped.validate()?;
+    Ok(grouped)
+}
+
+fn target_kind_for_group(kind: GroupKind) -> TargetKind {
+    match kind {
+        GroupKind::Room => TargetKind::Room,
+        GroupKind::Zone => TargetKind::Zone,
+    }
+}
+
+#[derive(Clone)]
+enum ResolvedTarget {
+    Light(LightResource),
+    Group(GroupView),
+}
+
+#[derive(Clone)]
+struct TargetCandidate {
+    kind: TargetKind,
+    id: ResourceId,
+    name: String,
+    target: ResolvedTarget,
+}
+
+fn build_candidates(lights: &[LightResource], groups: &[GroupView]) -> Vec<TargetCandidate> {
+    let mut candidates = Vec::with_capacity(lights.len() + groups.len());
+    for light in lights {
+        candidates.push(TargetCandidate {
+            kind: TargetKind::Light,
+            id: light.id().clone(),
+            name: light.metadata().name().to_owned(),
+            target: ResolvedTarget::Light(light.clone()),
+        });
+    }
+    for group in groups {
+        candidates.push(TargetCandidate {
+            kind: target_kind_for_group(group.kind()),
+            id: group.id().clone(),
+            name: group.name().to_owned(),
+            target: ResolvedTarget::Group(group.clone()),
+        });
+    }
+    candidates.sort_by(|left, right| {
+        left.kind
+            .cmp(&right.kind)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    candidates
+}
+
+fn format_candidates(candidates: &[&TargetCandidate]) -> String {
+    if candidates.is_empty() {
+        return "none".to_owned();
+    }
+    candidates
+        .iter()
+        .map(|candidate| {
+            format!(
+                "{}/{} \"{}\"",
+                candidate.kind.as_str(),
+                candidate.id.as_str(),
+                candidate.name
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn with_target_index(index: usize, error: HueError) -> HueError {
+    HueError::new(
+        error.category(),
+        format!("target {}: {}", index + 1, error.context()),
+    )
+}
+
+fn resolve_target(
+    candidates: &[TargetCandidate],
+    selector: &TargetSelector,
+) -> Result<ResolvedTarget, HueError> {
+    let filtered: Vec<&TargetCandidate> = candidates
+        .iter()
+        .filter(|candidate| selector.kind().is_none_or(|kind| candidate.kind == kind))
+        .collect();
+    if let Some(id) = selector.id() {
+        let matches: Vec<&TargetCandidate> = filtered
+            .into_iter()
+            .filter(|candidate| candidate.id == *id)
+            .collect();
+        return match matches.as_slice() {
+            [single] => Ok(single.target.clone()),
+            [] => Err(HueError::validation("target id was not found")),
+            _ => Err(HueError::validation(format!(
+                "target id matched multiple resources: {}",
+                format_candidates(&matches)
+            ))),
+        };
+    }
+    let Some(requested_name) = selector.name() else {
+        return Err(HueError::validation(
+            "target selector must set id or name",
+        ));
+    };
+    let requested_name = requested_name.to_lowercase();
+    let matches: Vec<&TargetCandidate> = filtered
+        .iter()
+        .copied()
+        .filter(|candidate| candidate.name.to_lowercase() == requested_name)
+        .collect();
+    match matches.as_slice() {
+        [single] => Ok(single.target.clone()),
+        [] => Err(HueError::validation(format!(
+            "target name was not found; candidates: {}",
+            format_candidates(&filtered)
+        ))),
+        _ => Err(HueError::validation(format!(
+            "target name matched multiple resources: {}",
+            format_candidates(&matches)
+        ))),
+    }
+}
+
+fn group_members<'a>(
+    group: &GroupView,
+    light_by_id: &'a BTreeMap<ResourceId, LightResource>,
+) -> Result<Vec<&'a LightResource>, HueError> {
+    let mut members = Vec::with_capacity(group.child_light_ids().len());
+    for id in group.child_light_ids() {
+        let light = light_by_id
+            .get(id)
+            .ok_or_else(|| HueError::validation("group member light was not found"))?;
+        members.push(light);
+    }
+    Ok(members)
+}
+
+enum WritePlan {
+    Light {
+        id: ResourceId,
+        state: LightState,
+    },
+    Grouped {
+        grouped_light_id: ResourceId,
+        state: GroupedLightState,
+    },
+}
+
+struct PendingWrite {
+    index: usize,
+    key: ResourceKey,
+    requested: Map<String, Value>,
+}
+
+struct WorkingResult {
+    resource_id: ResourceId,
+    resource_type: ResourceType,
+    path: WritePath,
+    state: TargetState,
+    verified: bool,
+    observed: Value,
+    error: Option<HueError>,
+    diagnostics: Vec<String>,
 }
 
 pub struct HueStoreBackend {
@@ -297,6 +509,270 @@ impl HueStoreBackend {
             thread::sleep(remaining.min(CONFIRMATION_POLL_INTERVAL));
         }
     }
+
+    fn build_plans(&self, writes: &[TargetWrite]) -> HueResult<Vec<WritePlan>> {
+        if writes.is_empty() {
+            return Err(HueError::validation(
+                "targets must contain at least one target",
+            ));
+        }
+        if !self.connected() {
+            self.refresh_all()?;
+        }
+        let (lights, groups) = self.store.select(
+            |state| -> HueResult<(Vec<LightResource>, Vec<GroupView>)> {
+                let lights = state.lights()?;
+                let groups = state.groups()?;
+                Ok((lights, groups))
+            },
+        )?;
+        let candidates = build_candidates(&lights, &groups);
+        let light_by_id: BTreeMap<ResourceId, LightResource> = lights
+            .into_iter()
+            .map(|light| (light.id().clone(), light))
+            .collect();
+        let mut plans = Vec::new();
+        let mut written_keys = BTreeSet::new();
+        for (index, write) in writes.iter().enumerate() {
+            let target = resolve_target(&candidates, write.selector())
+                .map_err(|error| with_target_index(index, error))?;
+            let state = write.state();
+            match target {
+                ResolvedTarget::Light(light) => {
+                    state
+                        .validate()
+                        .map_err(|error| with_target_index(index, error))?;
+                    let id = light.id().clone();
+                    let key = ResourceKey::new(ResourceType::Light.as_str(), id.clone());
+                    if !written_keys.insert(key) {
+                        return Err(with_target_index(
+                            index,
+                            HueError::validation("duplicate target: light"),
+                        ));
+                    }
+                    plans.push(WritePlan::Light {
+                        id,
+                        state: state.clone(),
+                    });
+                }
+                ResolvedTarget::Group(group) => {
+                    let grouped_state = grouped_state_from_light(state)
+                        .map_err(|error| with_target_index(index, error))?;
+                    let members = group_members(&group, &light_by_id)
+                        .map_err(|error| with_target_index(index, error))?;
+                    let has_off_member = members.iter().any(|light| !light.on().on());
+                    let requests_on = state.on().is_some_and(|on| on.on());
+                    let grouped_target = if has_off_member && requests_on {
+                        None
+                    } else {
+                        group.grouped_light()
+                    };
+                    if let Some(grouped_light) = grouped_target {
+                        let id = grouped_light.id().clone();
+                        let key =
+                            ResourceKey::new(ResourceType::GroupedLight.as_str(), id.clone());
+                        if !written_keys.insert(key) {
+                            return Err(with_target_index(
+                                index,
+                                HueError::validation("duplicate target: grouped_light"),
+                            ));
+                        }
+                        plans.push(WritePlan::Grouped {
+                            grouped_light_id: id,
+                            state: grouped_state,
+                        });
+                    } else {
+                        if members.is_empty() {
+                            return Err(with_target_index(
+                                index,
+                                HueError::validation(
+                                    "group has no grouped light or member lights",
+                                ),
+                            ));
+                        }
+                        for member in members {
+                            let id = member.id().clone();
+                            let key =
+                                ResourceKey::new(ResourceType::Light.as_str(), id.clone());
+                            if !written_keys.insert(key) {
+                                return Err(with_target_index(
+                                    index,
+                                    HueError::validation("duplicate target: light"),
+                                ));
+                            }
+                            plans.push(WritePlan::Light {
+                                id,
+                                state: state.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(plans)
+    }
+
+    fn execute_plans(&self, plans: Vec<WritePlan>) -> HueResult<Vec<TargetWriteResult>> {
+        let mut results = Vec::with_capacity(plans.len());
+        let mut pending = Vec::new();
+        for plan in plans {
+            match plan {
+                WritePlan::Light { id, state } => {
+                    let requested = confirmation_fields(&state)?;
+                    let key = ResourceKey::new(ResourceType::Light.as_str(), id.clone());
+                    match self.service.set_light(id.clone(), state.clone()) {
+                        Ok(result) => {
+                            let diagnostics = result.diagnostics().to_vec();
+                            let resource_id = result.resource_id().clone();
+                            let resource_type = result.resource_type();
+                            let applied = result.into_state();
+                            let index = results.len();
+                            results.push(WorkingResult {
+                                resource_id,
+                                resource_type,
+                                path: WritePath::Lights,
+                                state: TargetState::Light(applied),
+                                verified: false,
+                                observed: Value::Null,
+                                error: None,
+                                diagnostics,
+                            });
+                            pending.push(PendingWrite {
+                                index,
+                                key,
+                                requested,
+                            });
+                        }
+                        Err(error) => {
+                            let observed = self.current_observed(&key);
+                            results.push(WorkingResult {
+                                resource_id: id,
+                                resource_type: ResourceType::Light,
+                                path: WritePath::Lights,
+                                state: TargetState::Light(state),
+                                verified: false,
+                                observed,
+                                error: Some(error),
+                                diagnostics: Vec::new(),
+                            });
+                        }
+                    }
+                }
+                WritePlan::Grouped {
+                    grouped_light_id,
+                    state,
+                } => {
+                    let requested = confirmation_fields(&state)?;
+                    let key = ResourceKey::new(
+                        ResourceType::GroupedLight.as_str(),
+                        grouped_light_id.clone(),
+                    );
+                    match self
+                        .service
+                        .set_group(grouped_light_id.clone(), state.clone())
+                    {
+                        Ok(result) => {
+                            let diagnostics = result.diagnostics().to_vec();
+                            let resource_id = result.resource_id().clone();
+                            let resource_type = result.resource_type();
+                            let applied = result.into_state();
+                            let index = results.len();
+                            results.push(WorkingResult {
+                                resource_id,
+                                resource_type,
+                                path: WritePath::GroupedLight,
+                                state: TargetState::Grouped(applied),
+                                verified: false,
+                                observed: Value::Null,
+                                error: None,
+                                diagnostics,
+                            });
+                            pending.push(PendingWrite {
+                                index,
+                                key,
+                                requested,
+                            });
+                        }
+                        Err(error) => {
+                            let observed = self.current_observed(&key);
+                            results.push(WorkingResult {
+                                resource_id: grouped_light_id,
+                                resource_type: ResourceType::GroupedLight,
+                                path: WritePath::GroupedLight,
+                                state: TargetState::Grouped(state),
+                                verified: false,
+                                observed,
+                                error: Some(error),
+                                diagnostics: Vec::new(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if !pending.is_empty() {
+            let started = Instant::now();
+            loop {
+                let mut remaining = Vec::new();
+                for item in pending.drain(..) {
+                    if let Some(observed) = self.matching_observed(&item.key, &item.requested) {
+                        let result = &mut results[item.index];
+                        result.verified = true;
+                        result.observed = observed;
+                    } else {
+                        remaining.push(item);
+                    }
+                }
+                pending = remaining;
+                if pending.is_empty() {
+                    break;
+                }
+                if !self.connected() {
+                    for item in pending.drain(..) {
+                        let result = &mut results[item.index];
+                        match self.live_confirm(&item.key, &item.requested) {
+                            Ok((verified, observed)) => {
+                                result.verified = verified;
+                                result.observed = observed;
+                            }
+                            Err(error) => {
+                                result.verified = false;
+                                result.observed = self.current_observed(&item.key);
+                                result.error = Some(error);
+                            }
+                        }
+                    }
+                    break;
+                }
+                let elapsed = started.elapsed();
+                if elapsed >= self.confirmation_timeout {
+                    for item in pending.drain(..) {
+                        let result = &mut results[item.index];
+                        result.verified = false;
+                        result.observed = self.current_observed(&item.key);
+                    }
+                    break;
+                }
+                let remaining_time = self.confirmation_timeout.saturating_sub(elapsed);
+                thread::sleep(remaining_time.min(CONFIRMATION_POLL_INTERVAL));
+            }
+        }
+        Ok(results
+            .into_iter()
+            .map(|result| {
+                TargetWriteResult::new(
+                    result.resource_id,
+                    result.resource_type,
+                    result.path,
+                    result.state,
+                    result.verified,
+                    result.observed,
+                    result.error,
+                    result.diagnostics,
+                )
+            })
+            .collect())
+    }
 }
 
 impl HueBackend for HueStoreBackend {
@@ -448,6 +924,11 @@ impl HueBackend for HueStoreBackend {
             observed,
             diagnostics,
         ))
+    }
+
+    fn set_targets(&self, targets: &[TargetWrite]) -> HueResult<Vec<TargetWriteResult>> {
+        let plans = self.build_plans(targets)?;
+        self.execute_plans(plans)
     }
 
     fn recall_scene(

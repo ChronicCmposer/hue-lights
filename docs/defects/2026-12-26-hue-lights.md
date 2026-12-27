@@ -360,3 +360,15 @@ No other defects found. Checked recursive nested-object merge and immutable `id`
 - Resolution or next step: Deferred; if per-row or per-group timestamps become necessary, extend the read result or backend read API to carry metadata per snapshot and recompute after filtering.
 
 No other defects found. Checked strict list schemas and rejection of `fresh_within_ms` and wrong-type/unknown arguments, compact null-free rows for lights/groups/scenes, `on` filter behavior for compact and detailed output, full-shape `detail` parity, `get_light`/`get_group` full output with metadata, injected-clock timestamp determinism in store and backend tests, cache/live source reporting, absence of secrets in new metadata and logs, comment-free changed Rust sources, ownership/modes (`999:992`, files `0660`), focused `//core/tools` and `//core/harness` build and tests, and synchronized plan copies. No open Critical or High defect. Phase T3 gate: passed.
+
+## Phase T4 — `hue_set` declarative and batch writer — 2026-12-27
+
+### T4-01
+- Severity: Low
+- Category: Error handling / rejected-value echo
+- Status: fixed
+- Evidence: Review of `core/harness/src/backend.rs` found resolved duplicate-target errors constructed as `duplicate target: light {id}` and `duplicate target: grouped_light {id}`, echoing a requested ID or resolved identifier. The messages now report only the target index and resource kind; `//core/harness:backend_test` `set_targets_rejects_duplicates_that_resolve_to_the_same_resource` asserts `target 2: duplicate target: light`, rejects both `light-1` and `Desk` from the message, and confirms no PUT. Tool-level duplicate selectors reject before the backend call with only the argument path.
+- Description: Duplicate resolved target diagnostics could echo an input resource ID, contrary to the fail-without-echo rule.
+- Resolution or next step: Fixed in `HueStoreBackend::build_plans` with a target-index prefix and no identifier echo; regression test added.
+
+No other defects found. Checked selector resolution, candidate-listing ambiguity and unknown-name errors without requested-name echo, per-resolved-kind state validation, duration injection and conflict, duplicate rejection, grouped-versus-fan-out decisions including off membership and `on: true`, missing grouped-light fallback, sequential PUTs with one shared confirmation deadline, partial PUT failures and unconfirmed targets, per-target result fields and path reporting, bounded loops, secret and rejected-value handling, comment-free sources, ownership and modes, focused build, tests and lints, and synchronized plan copies. No open Critical or High defect. Phase T4 gate: passed.

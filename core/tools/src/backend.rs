@@ -119,6 +119,189 @@ impl<S> HueWriteResult<S> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TargetKind {
+    Light,
+    Room,
+    Zone,
+}
+
+impl TargetKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Room => "room",
+            Self::Zone => "zone",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TargetSelectorValue {
+    Id(ResourceId),
+    Name(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetSelector {
+    kind: Option<TargetKind>,
+    value: TargetSelectorValue,
+}
+
+impl TargetSelector {
+    pub fn from_id(id: ResourceId, kind: Option<TargetKind>) -> Self {
+        Self {
+            kind,
+            value: TargetSelectorValue::Id(id),
+        }
+    }
+
+    pub fn from_name(name: impl Into<String>, kind: Option<TargetKind>) -> Self {
+        Self {
+            kind,
+            value: TargetSelectorValue::Name(name.into()),
+        }
+    }
+
+    pub fn kind(&self) -> Option<TargetKind> {
+        self.kind
+    }
+
+    pub fn id(&self) -> Option<&ResourceId> {
+        match &self.value {
+            TargetSelectorValue::Id(id) => Some(id),
+            TargetSelectorValue::Name(_) => None,
+        }
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        match &self.value {
+            TargetSelectorValue::Id(_) => None,
+            TargetSelectorValue::Name(name) => Some(name),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TargetWrite {
+    selector: TargetSelector,
+    state: LightState,
+}
+
+impl TargetWrite {
+    pub fn new(selector: TargetSelector, state: LightState) -> Self {
+        Self { selector, state }
+    }
+
+    pub fn selector(&self) -> &TargetSelector {
+        &self.selector
+    }
+
+    pub fn state(&self) -> &LightState {
+        &self.state
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WritePath {
+    GroupedLight,
+    Lights,
+}
+
+impl WritePath {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GroupedLight => "grouped_light",
+            Self::Lights => "lights",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TargetState {
+    Light(LightState),
+    Grouped(GroupedLightState),
+}
+
+impl Serialize for TargetState {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Light(state) => state.serialize(serializer),
+            Self::Grouped(state) => state.serialize(serializer),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TargetWriteResult {
+    resource_id: ResourceId,
+    resource_type: ResourceType,
+    path: WritePath,
+    state: TargetState,
+    verified: bool,
+    observed: Value,
+    error: Option<HueError>,
+    diagnostics: Vec<String>,
+}
+
+impl TargetWriteResult {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        resource_id: ResourceId,
+        resource_type: ResourceType,
+        path: WritePath,
+        state: TargetState,
+        verified: bool,
+        observed: Value,
+        error: Option<HueError>,
+        diagnostics: Vec<String>,
+    ) -> Self {
+        Self {
+            resource_id,
+            resource_type,
+            path,
+            state,
+            verified,
+            observed,
+            error,
+            diagnostics,
+        }
+    }
+
+    pub fn resource_id(&self) -> &ResourceId {
+        &self.resource_id
+    }
+
+    pub fn resource_type(&self) -> ResourceType {
+        self.resource_type
+    }
+
+    pub fn path(&self) -> WritePath {
+        self.path
+    }
+
+    pub fn state(&self) -> &TargetState {
+        &self.state
+    }
+
+    pub fn verified(&self) -> bool {
+        self.verified
+    }
+
+    pub fn observed(&self) -> &Value {
+        &self.observed
+    }
+
+    pub fn error(&self) -> Option<&HueError> {
+        self.error.as_ref()
+    }
+
+    pub fn diagnostics(&self) -> &[String] {
+        &self.diagnostics
+    }
+}
+
 pub trait HueBackend: Send + Sync {
     fn bridge_info(&self) -> HueResult<HueReadResult<BridgeResource>>;
 
@@ -143,6 +326,8 @@ pub trait HueBackend: Send + Sync {
         grouped_light_id: &ResourceId,
         state: &GroupedLightState,
     ) -> HueResult<HueWriteResult<GroupedLightState>>;
+
+    fn set_targets(&self, targets: &[TargetWrite]) -> HueResult<Vec<TargetWriteResult>>;
 
     fn recall_scene(
         &self,

@@ -3,7 +3,8 @@ use std::sync::Mutex;
 use hue_tools::{
     BRIDGE_INFO_TOOL, GET_GROUP_TOOL, GET_LIGHT_TOOL, LIST_GROUPS_TOOL, LIST_LIGHTS_TOOL,
     LIST_SCENES_TOOL, HueBackend, HueReadResult, HueReadSource, HueResult, HueWriteResult,
-    ToolDefinition, ToolOutcome, execute_tool, execute_tool_json, tool_definitions,
+    TargetWrite, TargetWriteResult, ToolDefinition, ToolOutcome, execute_tool, execute_tool_json,
+    tool_definitions,
 };
 use libhue::{
     BridgeResource, GroupView, GroupedLightState, HueError, LightResource, LightState,
@@ -101,6 +102,13 @@ impl HueBackend for FakeBackend {
         _state: &GroupedLightState,
     ) -> HueResult<HueWriteResult<GroupedLightState>> {
         self.record(format!("set_group:{}", grouped_light_id.as_str()));
+        Err(HueError::validation(
+            "mutation tools are not implemented in this phase",
+        ))
+    }
+
+    fn set_targets(&self, _targets: &[TargetWrite]) -> HueResult<Vec<TargetWriteResult>> {
+        self.record("set_targets");
         Err(HueError::validation(
             "mutation tools are not implemented in this phase",
         ))

@@ -196,6 +196,7 @@ single-threaded `HueService` that owns the async Hue client runtime.
 | `get_light` | Uses the cache when connected and present; otherwise starts a live fetch and returns the fetched light or the fetch error |
 | `get_group` | Uses the cache when connected and present; otherwise refreshes all resources and reads the group |
 | `set_light`, `set_group` | Sends the Hue mutation without an optimistic cache update, then waits for the cache to match the requested fields from a confirming event, cached no-op match, or disconnected-listener live GET; returns `verified`, `observed`, and advisory diagnostics |
+| `set_targets` | Resolves target selectors by explicit ID or case-insensitive exact name with optional kind; chooses one `grouped_light` PUT or member-light fan-out; sends sequential PUTs and waits for all confirmations under one shared deadline; returns per-target best-effort results with their `path` |
 | `recall_scene` | Sends the Hue mutation and returns the result without changing the cache |
 
 Every read method returns `hue_tools::HueReadResult` with the value, a `source`
@@ -219,6 +220,18 @@ backend returns `verified: false` with the current cached observed state and any
 redacted advisory bridge diagnostics; the tools layer converts that result to
 an `unconfirmed` error envelope. HTTP 2xx mutation responses that carry an
 `errors` array remain advisory successes instead of hard failures.
+
+`set_targets` resolves explicit IDs anywhere or exact names case-insensitively
+with an optional light, room, or zone kind filter; unknown names and ambiguity
+return validation errors listing candidates. A room or zone target is written
+with one `grouped_light` PUT when equivalent; the backend fans out to member
+light PUTs when the group has an off member and the state requests `on: true`,
+or when the group has no grouped-light resource. Resolution errors abort before
+any PUT. All PUTs run sequentially, then every pending confirmation shares one
+confirmation deadline. Failures are reported per target with `verified`,
+`observed`, an optional `error`, and the `path` (`grouped_light` or `lights`)
+that was used; the tools layer reports partial failure as an error envelope
+while keeping every target result.
 
 The listener reseeds the store after a reconnect so cache contents match the
 bridge again.
