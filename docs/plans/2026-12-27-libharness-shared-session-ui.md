@@ -1,6 +1,6 @@
 ---
 status: planned
-phase: 4
+phase: 5
 updated: 2026-12-27
 ---
 
@@ -105,11 +105,11 @@ The previous Hue-lights plan is complete and pinned `libharness` `v0.3.27`. This
 
 ### Phase S5: Shared shutdown and signal handling
 
-- [ ] S5.1 Move `signal.rs` into `framework_session`, preserving graceful then forced shutdown state transitions, SIGINT/SIGTERM installation, global signal tracking, cancellation token propagation, shutdown monitor stop/join, terminal restoration, and exit code behavior.
-- [ ] S5.2 Update `core/harness_cli` session wiring and tests to use the framework signal module. Keep signal handling generic and independent of host config; the shutdown notice text uses the shared program label passed at session start.
-- [ ] S5.3 Add deterministic tests for shutdown state transitions, graceful/force request behavior, monitor cancellation, monitor stop/join, and terminal restoration calls using injected state/fakes where global signal state would otherwise be racy.
-- [ ] S5.4 Verify: `bazel test //core/framework:signal_test //core/framework:session_test //core/framework:editor_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` (create or rename the focused signal/session target as needed) and `bazel build //core/harness_cli:harness_cli_core --jobs=1`.
-- [ ] S5.5 Review and log defects: review cancellation and thread joins, lock scope, signal test determinism, restored terminal state, comment-free sources, ownership and modes; log `S5-NN`; commit locally.
+- [x] S5.1 Move `signal.rs` into `framework_session`, preserving graceful then forced shutdown state transitions, SIGINT/SIGTERM installation, global signal tracking, cancellation token propagation, shutdown monitor stop/join, terminal restoration, and exit code behavior.
+- [x] S5.2 Update `core/harness_cli` session wiring and tests to use the framework signal module. Keep signal handling generic and independent of host config; the shutdown notice text uses the shared program label passed at session start.
+- [x] S5.3 Add deterministic tests for shutdown state transitions, graceful/force request behavior, monitor cancellation, monitor stop/join, and terminal restoration calls using injected state/fakes where global signal state would otherwise be racy.
+- [x] S5.4 Verify: `bazel test //core/framework:signal_test //core/framework:session_test //core/framework:editor_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` (create or rename the focused signal/session target as needed) and `bazel build //core/harness_cli:harness_cli_core --jobs=1`.
+- [x] S5.5 Review and log defects: review cancellation and thread joins, lock scope, signal test determinism, restored terminal state, comment-free sources, ownership and modes; log `S5-NN`; commit locally.
 
 ### Phase S6: Shared native Rust session runtime
 
@@ -199,3 +199,4 @@ The previous Hue-lights plan is complete and pinned `libharness` `v0.3.27`. This
 - 2026-12-27: Phase S2 completed and passed its phase gate (all S2 tasks verified, reviewed, and logged with no open defects).
 - 2026-12-27: Phase S3 completed and passed its phase gate (all S3 tasks verified, reviewed, and logged with no open defects).
 - 2026-12-27: Phase S4 completed and passed its phase gate (all S4 tasks verified, reviewed, and logged with no open defects).
+- 2026-12-27: Phase S5 completed and passed its phase gate (all S5 tasks verified, reviewed, and logged with no open defects).
