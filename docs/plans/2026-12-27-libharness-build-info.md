@@ -1,6 +1,6 @@
 ---
 status: in-progress
-phase: 1
+phase: 2
 updated: 2026-12-27
 ---
 
@@ -79,13 +79,13 @@ Settled by design grilling on 2026-12-27 (Q1–Q13), then confirmed by the user.
 
 ### Phase S2: C ABI session options, reserved tool registration, and config-path resolver
 
-- [ ] S2.1 Extend `core/framework/include/libharness.h`: append `const char *build_info_json;` and `const char *config_path;` to `libharness_session_options`; declare `libharness_status libharness_config_resolve_path(const char *app_dir, const char *config_path, char **out_path, char **out_error_json);` and document the optional fields, reserved keys, `configPath`-only rule, and resolver semantics (no existence check, no canonicalization). Keep the agent API declarations and struct unchanged.
-- [ ] S2.2 Implement the fields in `core/framework/src/c_api.rs`: map them from the C struct, parse and validate `build_info_json` (INVALID_ARGUMENT on invalid JSON, non-object, missing/empty `version`/`commit`, reserved keys; errors redacted), parse `config_path`, pass both to the session request, and return a CONFIG error when `tools_json` defines `build_info` (matching duplicate-tool-name behavior). Leave `libharness_agent_*` unchanged.
-- [ ] S2.3 Implement `libharness_config_resolve_path` with panic containment, structured error JSON, `out_path` owned by `libharness_string_free`, reusing `config_file::config_path_with_override` and the XDG/HOME rules.
-- [ ] S2.4 Add C ABI tests in `core/framework/tests/c_api_test.rs`: session without `build_info_json` returns nested `libharness` only; valid input returns `version`, `commit`, optional `configPath`, nested `libharness`, and extras with string/number/boolean/array/object values; invalid JSON, missing/empty version/commit, and reserved keys fail session startup; `tools_json` with `build_info` fails startup; `config_path` present/absent; resolver with an explicit override and with `XDG_CONFIG_HOME`/`HOME`; string ownership; existing tests still pass.
-- [ ] S2.5 Update `core/framework/README.md` and `core/framework/libharness/README.md` with the new options, tool contract, reserved name, and resolver declaration.
-- [ ] S2.6 Verify: `bazel build //core/framework:libharness --jobs=1`, `bazel test //core/framework:c_api_test //tools/libharness_archive:archive_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`, and inspect that the static archive exports `libharness_config_resolve_path` while remaining stripped.
-- [ ] S2.7 Review and log defects: review ABI layout/additive compatibility, null and error paths, string ownership, panic containment, redaction of errors, collision status, comment-free sources, ownership and modes; log `S2-NN`; commit locally.
+- [x] S2.1 Extend `core/framework/include/libharness.h`: append `const char *build_info_json;` and `const char *config_path;` to `libharness_session_options`; declare `libharness_status libharness_config_resolve_path(const char *app_dir, const char *config_path, char **out_path, char **out_error_json);` and document the optional fields, reserved keys, `configPath`-only rule, and resolver semantics (no existence check, no canonicalization). Keep the agent API declarations and struct unchanged.
+- [x] S2.2 Implement the fields in `core/framework/src/c_api.rs`: map them from the C struct, parse and validate `build_info_json` (INVALID_ARGUMENT on invalid JSON, non-object, missing/empty `version`/`commit`, reserved keys; errors redacted), parse `config_path`, pass both to the session request, and return a CONFIG error when `tools_json` defines `build_info` (matching duplicate-tool-name behavior). Leave `libharness_agent_*` unchanged.
+- [x] S2.3 Implement `libharness_config_resolve_path` with panic containment, structured error JSON, `out_path` owned by `libharness_string_free`, reusing `config_file::config_path_with_override` and the XDG/HOME rules.
+- [x] S2.4 Add C ABI tests in `core/framework/tests/c_api_test.rs`: session without `build_info_json` returns nested `libharness` only; valid input returns `version`, `commit`, optional `configPath`, nested `libharness`, and extras with string/number/boolean/array/object values; invalid JSON, missing/empty version/commit, and reserved keys fail session startup; `tools_json` with `build_info` fails startup; `config_path` present/absent; resolver with an explicit override and with `XDG_CONFIG_HOME`/`HOME`; string ownership; existing tests still pass.
+- [x] S2.5 Update `core/framework/README.md` and `core/framework/libharness/README.md` with the new options, tool contract, reserved name, and resolver declaration.
+- [x] S2.6 Verify: `bazel build //core/framework:libharness --jobs=1`, `bazel test //core/framework:c_api_test //tools/libharness_archive:archive_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`, and inspect that the static archive exports `libharness_config_resolve_path` while remaining stripped.
+- [x] S2.7 Review and log defects: review ABI layout/additive compatibility, null and error paths, string ownership, panic containment, redaction of errors, collision status, comment-free sources, ownership and modes; log `S2-NN`; commit locally.
 
 ### Phase S3: `harness_cli` migration to the shared tool
 
@@ -142,3 +142,5 @@ Settled by design grilling on 2026-12-27 (Q1–Q13), then confirmed by the user.
 ## Notes
 
 - 2026-12-27: Phase S1 completed and passed its phase gate. Added `core/framework/src/build_info.rs` (`BuildInfo`, `BuildInfoTool`, libharness stamp), `SessionRequest::with_build_info` duplicate-safe registration, `//core/framework:build_info_test`, and framework README documentation. Verified `bazel build //core/framework:framework_core //core/framework:framework_session --jobs=1` and `bazel test //core/framework:build_info_test //core/framework:session_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` (4/4 pass). Review fixed `S1-01`; no open defects.
+
+- 2026-12-27: Phase S2 completed and passed its phase gate. Extended `libharness_session_options` with `build_info_json` and `config_path`, always registered the reserved `build_info` tool in `libharness_session_run` (collision returns `LIBHARNESS_STATUS_CONFIG`), added `libharness_config_resolve_path` with panic containment and owned structured output, updated both framework READMEs and archive symbol checks, and added resolver/session C ABI tests. Verified `bazel build //core/framework:libharness --jobs=1` (success) and `bazel test //core/framework:c_api_test //tools/libharness_archive:archive_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` (4/4 pass); also `//core/framework:build_info_test` and `//core/framework:session_test` passed. Review logged and fixed `S2-01`; no open defects.
