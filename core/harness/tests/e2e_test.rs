@@ -1,0 +1,1327 @@
+use std::io::{Read, Write};
+use std::net::{Shutdown as SocketShutdown, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use libhue::BridgeEndpoint;
+use rustls::ServerConfig;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener as TokioTcpListener, TcpStream as TokioTcpStream};
+use tokio_rustls::TlsAcceptor;
+
+const SERVER_CERT_DER: &[u8] = include_bytes!("fixtures/tls/localhost-cert.der");
+const SERVER_KEY_PKCS8_DER: &[u8] = include_bytes!("fixtures/tls/localhost-key.pkcs8.der");
+const APP_KEY: &str = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEF";
+const MODEL_TOKEN: &str = "e2e-model-token-value";
+const SYSTEM_PROMPT: &str = "E2E_SYSTEM_PROMPT";
+
+static NEXT_TEMP_ID: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "hue-e2e-test-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn binary_path() -> PathBuf {
+    PathBuf::from(std::env::var("HARNESS_BIN").expect("HARNESS_BIN environment variable"))
+}
+
+fn cert_fingerprint(der: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, der);
+    digest
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn run_binary(args: &[String], input: Option<&str>, envs: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(binary_path());
+    command.args(args);
+    command.env_clear();
+    command.stdout(Stdio::piped());
+    command.stderr(Stdio::piped());
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    } else {
+        command.stdin(Stdio::null());
+    }
+    for (name, value) in envs {
+        command.env(name, value);
+    }
+    let mut child = command.spawn().expect("spawn harness binary");
+    if let Some(input) = input {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(input.as_bytes());
+        }
+    }
+    child.wait_with_output().expect("wait for harness binary")
+}
+
+fn stdout_text(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr_text(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn assert_no_secret(label: &str, text: &str, secret: &str) {
+    assert!(
+        !text.contains(secret),
+        "{label} leaked secret {secret:?}: {text}"
+    );
+}
+
+fn wait_until(label: &str, timeout: Duration, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if condition() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    panic!("timed out waiting for {label}");
+}
+
+fn wait_for_log_contains(path: &Path, needle: &str, timeout: Duration) {
+    wait_until(
+        &format!("state log to contain {needle}"),
+        timeout,
+        || {
+            std::fs::read_to_string(path)
+                .map(|text| text.contains(needle))
+                .unwrap_or(false)
+        },
+    );
+}
+
+fn write_config(dir: &TempDir, base_url: &str) -> PathBuf {
+    let path = dir.path().join("config.json");
+    let document = json!({
+        "apiToken": MODEL_TOKEN,
+        "baseUrl": format!("{base_url}/v1"),
+        "model": "deepseek-v4.1-flash",
+        "systemPrompt": SYSTEM_PROMPT,
+        "contextWindowTokens": 100000,
+        "reservedOutputTokens": 1000,
+        "safetyMarginTokens": 64,
+        "maxToolOutputBytes": 16384,
+        "maxToolRounds": 6
+    });
+    std::fs::write(&path, document.to_string()).expect("write config");
+    path
+}
+
+fn bridge_env<'a>(fingerprint: &'a str, log_path: &'a str) -> Vec<(&'a str, &'a str)> {
+    vec![
+        ("HUE_BRIDGE_CERT_SHA256", fingerprint),
+        ("HUE_APPLICATION_KEY", APP_KEY),
+        ("HUE_STATE_LOG", log_path),
+    ]
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn content_length(head: &str) -> usize {
+    for line in head.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            return value.trim().parse().unwrap_or(0);
+        }
+    }
+    0
+}
+
+fn read_request(stream: &mut TcpStream) -> CapturedRequest {
+    let mut buffer = Vec::new();
+    let mut temp = [0u8; 1024];
+    loop {
+        if let Some(position) = find_bytes(&buffer, b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buffer[..position]).to_string();
+            let expected = content_length(&head);
+            let mut body = buffer[position + 4..].to_vec();
+            while body.len() < expected {
+                match stream.read(&mut temp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => body.extend_from_slice(&temp[..read]),
+                }
+            }
+            body.truncate(expected);
+            return CapturedRequest { body };
+        }
+        match stream.read(&mut temp) {
+            Ok(0) | Err(_) => {
+                return CapturedRequest {
+                    body: Vec::new(),
+                };
+            }
+            Ok(read) => buffer.extend_from_slice(&temp[..read]),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CapturedRequest {
+    body: Vec<u8>,
+}
+
+impl CapturedRequest {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).expect("request JSON")
+    }
+
+    fn messages(&self) -> Vec<Value> {
+        self.json()["messages"]
+            .as_array()
+            .cloned()
+            .expect("messages array")
+    }
+}
+
+fn tool_envelopes(request: &CapturedRequest) -> Vec<Value> {
+    request
+        .messages()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| {
+            serde_json::from_str::<Value>(
+                message["content"].as_str().expect("tool content"),
+            )
+            .expect("tool envelope JSON")
+        })
+        .collect()
+}
+
+struct ResponseSpec {
+    status: &'static str,
+    content_type: Option<&'static str>,
+    body: Vec<u8>,
+}
+
+impl ResponseSpec {
+    fn sse(events: Vec<Value>) -> Self {
+        let mut body = String::new();
+        for event in &events {
+            body.push_str(&format!("data: {event}\n\n"));
+        }
+        body.push_str("data: [DONE]\n\n");
+        Self {
+            status: "200 OK",
+            content_type: Some("text/event-stream"),
+            body: body.into_bytes(),
+        }
+    }
+
+    fn write(&self, stream: &mut TcpStream) {
+        let mut head = format!(
+            "HTTP/1.1 {}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            self.status,
+            self.body.len()
+        );
+        if let Some(content_type) = self.content_type {
+            head.push_str(&format!("Content-Type: {content_type}\r\n"));
+        }
+        head.push_str("\r\n");
+        if stream.write_all(head.as_bytes()).is_err() {
+            return;
+        }
+        let _ = stream.write_all(&self.body);
+        let _ = stream.flush();
+    }
+}
+
+struct MockModel {
+    base_url: String,
+    captured: Arc<Mutex<Vec<CapturedRequest>>>,
+}
+
+impl MockModel {
+    fn start<H>(mut handler: H) -> Self
+    where
+        H: FnMut(usize, &CapturedRequest) -> ResponseSpec + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let address = listener.local_addr().expect("local addr");
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let captured_thread = Arc::clone(&captured);
+        thread::spawn(move || {
+            let mut index = 0;
+            loop {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let request = read_request(&mut stream);
+                captured_thread
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(request.clone());
+                let reply = handler(index, &request);
+                index += 1;
+                reply.write(&mut stream);
+                let _ = stream.shutdown(SocketShutdown::Write);
+            }
+        });
+        Self {
+            base_url: format!("http://{address}"),
+            captured,
+        }
+    }
+
+    fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    fn requests(&self) -> Vec<CapturedRequest> {
+        self.captured
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+fn text_events(content: &str) -> Vec<Value> {
+    vec![
+        json!({"choices": [{"index": 0, "delta": {"content": content}}]}),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+    ]
+}
+
+fn tool_call_events(calls: &[(&str, &str, &str)]) -> Vec<Value> {
+    let deltas: Vec<Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(index, (id, name, arguments))| {
+            json!({
+                "index": index,
+                "id": id,
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": arguments
+                }
+            })
+        })
+        .collect();
+    vec![
+        json!({"choices": [{"index": 0, "delta": {"tool_calls": deltas}}]}),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+    ]
+}
+
+#[derive(Clone, Debug)]
+struct RecordedRequest {
+    method: String,
+    target: String,
+    body: Vec<u8>,
+}
+
+impl RecordedRequest {
+    fn body_json(&self) -> Value {
+        serde_json::from_slice(&self.body).expect("request body JSON")
+    }
+}
+
+#[derive(Clone)]
+enum StreamMessage {
+    Data(String),
+    Close,
+}
+
+struct BridgeState {
+    resources: Mutex<Vec<Value>>,
+    requests: Mutex<Vec<RecordedRequest>>,
+    recalls: Mutex<Vec<(String, Value)>>,
+    fail_puts: AtomicUsize,
+    reject_stream: AtomicBool,
+    stream_connects: AtomicUsize,
+    active_streams: AtomicUsize,
+    events: tokio::sync::broadcast::Sender<StreamMessage>,
+}
+
+impl BridgeState {
+    fn new(resources: Vec<Value>) -> Self {
+        let (events, _) = tokio::sync::broadcast::channel(64);
+        Self {
+            resources: Mutex::new(resources),
+            requests: Mutex::new(Vec::new()),
+            recalls: Mutex::new(Vec::new()),
+            fail_puts: AtomicUsize::new(0),
+            reject_stream: AtomicBool::new(false),
+            stream_connects: AtomicUsize::new(0),
+            active_streams: AtomicUsize::new(0),
+            events,
+        }
+    }
+
+    fn fail_next_puts(&self, count: usize) {
+        self.fail_puts.store(count, Ordering::SeqCst);
+    }
+
+    fn set_reject_stream(&self) {
+        self.reject_stream.store(true, Ordering::SeqCst);
+    }
+
+    fn add_resource(&self, resource: Value) {
+        let mut resources = self
+            .resources
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let id = resource.get("id").and_then(Value::as_str).map(str::to_owned);
+        let kind = resource
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        resources.retain(|existing| {
+            !(existing.get("id").and_then(Value::as_str) == id.as_deref()
+                && existing.get("type").and_then(Value::as_str) == kind.as_deref())
+        });
+        resources.push(resource);
+    }
+
+    fn requests(&self) -> Vec<RecordedRequest> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn count_requests(&self, method: &str, target: &str) -> usize {
+        self.requests()
+            .iter()
+            .filter(|request| request.method == method && request.target == target)
+            .count()
+    }
+
+    fn put_request(&self, target: &str) -> Option<RecordedRequest> {
+        self.requests()
+            .into_iter()
+            .filter(|request| request.method == "PUT" && request.target == target)
+            .next_back()
+    }
+
+    fn recall_requests(&self) -> Vec<(String, Value)> {
+        self.recalls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn emit_update(&self, event_id: &str, resources: Vec<Value>) {
+        let payload = serde_json::to_string(&json!([{
+            "id": event_id,
+            "creationtime": "2026-12-27T00:00:00Z",
+            "type": "update",
+            "data": resources
+        }]))
+        .expect("payload");
+        let _ = self.events.send(StreamMessage::Data(format!(
+            "id: {event_id}\ndata: {payload}\n\n"
+        )));
+    }
+
+    fn stream_connects(&self) -> usize {
+        self.stream_connects.load(Ordering::SeqCst)
+    }
+
+    fn envelope(data: Vec<Value>) -> String {
+        json!({"errors": [], "data": data}).to_string()
+    }
+
+    fn resource_by_type_and_id(&self, kind: &str, id: &str) -> Option<Value> {
+        self.resources
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .find(|resource| {
+                resource.get("type").and_then(Value::as_str) == Some(kind)
+                    && resource.get("id").and_then(Value::as_str) == Some(id)
+            })
+            .cloned()
+    }
+
+    fn apply_state(&self, kind: &str, id: &str, patch: &Value) -> bool {
+        let mut resources = self
+            .resources
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(resource) = resources.iter_mut().find(|resource| {
+            resource.get("type").and_then(Value::as_str) == Some(kind)
+                && resource.get("id").and_then(Value::as_str) == Some(id)
+        }) else {
+            return false;
+        };
+        for (key, value) in patch.as_object().into_iter().flatten() {
+            if let Some(existing) = resource.get_mut(key) {
+                merge_value(existing, value);
+            } else {
+                resource[key] = value.clone();
+            }
+        }
+        true
+    }
+}
+
+fn merge_value(target: &mut Value, patch: &Value) {
+    match (target, patch) {
+        (Value::Object(target_map), Value::Object(patch_map)) => {
+            for (key, value) in patch_map {
+                if let Some(existing) = target_map.get_mut(key) {
+                    merge_value(existing, value);
+                } else {
+                    target_map.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        (target, patch) => {
+            *target = patch.clone();
+        }
+    }
+}
+
+struct TestBridge {
+    endpoint: BridgeEndpoint,
+    state: Arc<BridgeState>,
+    stop: Arc<AtomicBool>,
+    join: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl TestBridge {
+    fn start(resources: Vec<Value>) -> Self {
+        let state = Arc::new(BridgeState::new(resources));
+        let state_for_thread = state.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_for_thread = stop.clone();
+        let (address_sender, address_receiver) = std::sync::mpsc::channel();
+        let join = thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("server runtime");
+            runtime.block_on(async move {
+                let listener = TokioTcpListener::bind("127.0.0.1:0").await.expect("bind");
+                let address = listener.local_addr().expect("local address");
+                address_sender.send(address).expect("send address");
+                let acceptor = server_acceptor();
+                loop {
+                    if stop_for_thread.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    match tokio::time::timeout(Duration::from_millis(20), listener.accept()).await
+                    {
+                        Ok(Ok((socket, _))) => {
+                            let acceptor = acceptor.clone();
+                            let state = state_for_thread.clone();
+                            tokio::spawn(async move {
+                                let _ = serve_connection(socket, acceptor, state).await;
+                            });
+                        }
+                        Ok(Err(_)) => break,
+                        Err(_) => continue,
+                    }
+                }
+            });
+        });
+        let address = address_receiver.recv().expect("server address");
+        let endpoint =
+            BridgeEndpoint::parse(&format!("127.0.0.1:{}", address.port())).expect("endpoint");
+        Self {
+            endpoint,
+            state,
+            stop,
+            join: Mutex::new(Some(join)),
+        }
+    }
+}
+
+impl Drop for TestBridge {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let join = self
+            .join
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(join) = join {
+            let _ = join.join();
+        }
+    }
+}
+
+#[allow(deprecated)]
+fn server_acceptor() -> TlsAcceptor {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let certificate = CertificateDer::from(SERVER_CERT_DER.to_vec());
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(SERVER_KEY_PKCS8_DER.to_vec()));
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], key)
+        .expect("server certificate");
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    TlsAcceptor::from(Arc::new(config))
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Status",
+    }
+}
+
+async fn serve_connection(
+    socket: TokioTcpStream,
+    acceptor: TlsAcceptor,
+    state: Arc<BridgeState>,
+) -> std::io::Result<()> {
+    let mut tls = acceptor.accept(socket).await?;
+    let mut buffer = Vec::new();
+    let mut scratch = [0_u8; 1024];
+    let header_end = loop {
+        if let Some(position) = buffer
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+        {
+            break position;
+        }
+        let count = tls.read(&mut scratch).await?;
+        if count == 0 {
+            return Ok(());
+        }
+        if buffer.len() + count > 64 * 1024 {
+            return Ok(());
+        }
+        buffer.extend_from_slice(&scratch[..count]);
+    };
+    let header_text = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next().unwrap_or_default();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_owned();
+    let target = parts.next().unwrap_or_default().to_owned();
+    let content_length = lines
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                value.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    let mut body = buffer[header_end + 4..].to_vec();
+    while body.len() < content_length {
+        let count = tls.read(&mut scratch).await?;
+        if count == 0 {
+            break;
+        }
+        body.extend_from_slice(&scratch[..count]);
+    }
+    body.truncate(content_length);
+    state
+        .requests
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(RecordedRequest {
+            method: method.clone(),
+            target: target.clone(),
+            body: body.clone(),
+        });
+    if method == "GET" && target == "/eventstream/clip/v2" {
+        if state.reject_stream.load(Ordering::SeqCst) {
+            let response_body = BridgeState::envelope(Vec::new());
+            let response = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            tls.write_all(response.as_bytes()).await?;
+            tls.flush().await?;
+            let _ = tls.shutdown().await;
+            return Ok(());
+        }
+        let mut events = state.events.subscribe();
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+        tls.write_all(header.as_bytes()).await?;
+        tls.flush().await?;
+        state.stream_connects.fetch_add(1, Ordering::SeqCst);
+        state.active_streams.fetch_add(1, Ordering::SeqCst);
+        let (mut reader, mut writer) = tokio::io::split(tls);
+        let reader_state = state.clone();
+        let reader_task = tokio::spawn(async move {
+            let mut read_buffer = [0_u8; 64];
+            loop {
+                match reader.read(&mut read_buffer).await {
+                    Ok(0) | Err(_) => {
+                        let _ = reader_state.events.send(StreamMessage::Close);
+                        break;
+                    }
+                    Ok(_) => continue,
+                }
+            }
+        });
+        loop {
+            match events.recv().await {
+                Ok(StreamMessage::Data(chunk)) => {
+                    writer.write_all(chunk.as_bytes()).await?;
+                    writer.flush().await?;
+                }
+                Ok(StreamMessage::Close)
+                | Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            }
+        }
+        reader_task.abort();
+        state.active_streams.fetch_sub(1, Ordering::SeqCst);
+        let _ = writer.shutdown().await;
+        return Ok(());
+    }
+    let put_fails = || {
+        state
+            .fail_puts
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                remaining.checked_sub(1)
+            })
+            .is_ok()
+    };
+    let (status, response_body) = match (method.as_str(), target.as_str()) {
+        ("GET", "/clip/v2/resource") => {
+            let resources = state
+                .resources
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            (200, BridgeState::envelope(resources))
+        }
+        ("GET", "/clip/v2/resource/bridge") => {
+            let bridge = state
+                .resources
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .find(|resource| resource.get("type").and_then(Value::as_str) == Some("bridge"))
+                .cloned();
+            match bridge {
+                Some(bridge) => (200, BridgeState::envelope(vec![bridge])),
+                None => (404, BridgeState::envelope(Vec::new())),
+            }
+        }
+        ("GET", path)
+            if path.starts_with("/clip/v2/resource/light/")
+                || path.starts_with("/clip/v2/resource/scene/")
+                || path.starts_with("/clip/v2/resource/room/")
+                || path.starts_with("/clip/v2/resource/zone/")
+                || path.starts_with("/clip/v2/resource/grouped_light/") =>
+        {
+            let mut segments = path.rsplit('/');
+            let id = segments.next().unwrap_or_default();
+            let kind = segments.next().unwrap_or_default();
+            match state.resource_by_type_and_id(kind, id) {
+                Some(resource) => (200, BridgeState::envelope(vec![resource])),
+                None => (404, BridgeState::envelope(Vec::new())),
+            }
+        }
+        ("PUT", path)
+            if path.starts_with("/clip/v2/resource/light/")
+                || path.starts_with("/clip/v2/resource/grouped_light/") =>
+        {
+            if put_fails() {
+                (400, "{\"errors\":[{\"description\":\"rejected\"}],\"data\":[]}".to_owned())
+            } else {
+                let mut segments = path.rsplit('/');
+                let id = segments.next().unwrap_or_default();
+                let kind = segments.next().unwrap_or_default();
+                let patch: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                if state.apply_state(kind, id, &patch) {
+                    let identifier = json!({"rid": id, "rtype": kind});
+                    (200, BridgeState::envelope(vec![identifier]))
+                } else {
+                    (404, BridgeState::envelope(Vec::new()))
+                }
+            }
+        }
+        ("PUT", path) if path.starts_with("/clip/v2/resource/scene/") => {
+            if put_fails() {
+                (400, "{\"errors\":[{\"description\":\"rejected\"}],\"data\":[]}".to_owned())
+            } else {
+                let id = path.rsplit('/').next().unwrap_or_default().to_owned();
+                let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let recall = request.get("recall").cloned().unwrap_or(Value::Null);
+                state
+                    .recalls
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push((id.clone(), recall));
+                let identifier = json!({"rid": id, "rtype": "scene"});
+                (200, BridgeState::envelope(vec![identifier]))
+            }
+        }
+        _ => (404, BridgeState::envelope(Vec::new())),
+    };
+    let response = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        status,
+        reason(status),
+        response_body.len()
+    );
+    tls.write_all(response.as_bytes()).await?;
+    tls.write_all(response_body.as_bytes()).await?;
+    tls.flush().await?;
+    let _ = tls.shutdown().await;
+    Ok(())
+}
+
+fn bridge_json() -> Value {
+    json!({
+        "id": "bridge-1",
+        "type": "bridge",
+        "id_v1": "/bridge/1",
+        "owner": {"rid": "device-0", "rtype": "device"},
+        "bridge_id": "001788fffe123456",
+        "time_zone": {"time_zone": "UTC"}
+    })
+}
+
+fn light_json(id: &str, name: &str, on: bool, brightness: f64) -> Value {
+    json!({
+        "id": id,
+        "type": "light",
+        "id_v1": format!("/lights/{id}"),
+        "owner": {"rid": "device-1", "rtype": "device"},
+        "metadata": {"name": name, "archetype": "desk_lamp"},
+        "on": {"on": on},
+        "dimming": {"brightness": brightness, "min_dim_level": 1.0}
+    })
+}
+
+fn group_json(kind: &str, id: &str, name: &str, light_ids: &[&str]) -> Value {
+    let children: Vec<Value> = light_ids
+        .iter()
+        .map(|id| json!({"rid": id, "rtype": "light"}))
+        .collect();
+    json!({
+        "id": id,
+        "type": kind,
+        "id_v1": format!("/groups/{id}"),
+        "children": children,
+        "services": [],
+        "metadata": {"name": name, "archetype": "living_room"}
+    })
+}
+
+fn grouped_light_json(
+    id: &str,
+    owner_rid: &str,
+    owner_rtype: &str,
+    on: bool,
+    brightness: f64,
+) -> Value {
+    json!({
+        "id": id,
+        "type": "grouped_light",
+        "id_v1": format!("/groups/{id}"),
+        "owner": {"rid": owner_rid, "rtype": owner_rtype},
+        "on": {"on": on},
+        "dimming": {"brightness": brightness}
+    })
+}
+
+fn scene_json(id: &str, name: &str, group_rid: &str) -> Value {
+    json!({
+        "id": id,
+        "type": "scene",
+        "id_v1": format!("/scenes/{id}"),
+        "actions": [],
+        "group": {"rid": group_rid, "rtype": "room"},
+        "metadata": {"name": name},
+        "status": {"active": "inactive"},
+        "speed": 1.0,
+        "auto_dynamic": false
+    })
+}
+
+fn e2e_resources() -> Vec<Value> {
+    vec![
+        bridge_json(),
+        light_json("light-a", "Alpha Lamp", false, 20.0),
+        light_json("light-b", "Beta Lamp", true, 80.0),
+        group_json("room", "room-1", "Living Room", &["light-a", "light-b"]),
+        group_json("zone", "zone-1", "Hall", &["light-a"]),
+        grouped_light_json("grouped-room-1", "room-1", "room", false, 20.0),
+        scene_json("scene-1", "Evening", "room-1"),
+    ]
+}
+
+fn assert_no_secrets(output: &Output, log_contents: &str) {
+    assert_no_secret("stdout", &stdout_text(output), MODEL_TOKEN);
+    assert_no_secret("stderr", &stderr_text(output), MODEL_TOKEN);
+    assert_no_secret("stderr", &stderr_text(output), APP_KEY);
+    assert_no_secret("state log", log_contents, MODEL_TOKEN);
+    assert_no_secret("state log", log_contents, APP_KEY);
+}
+
+#[test]
+fn one_shot_tool_roundtrip_mutates_light_and_consumes_results() {
+    let temp = TempDir::new("one-shot");
+    let fingerprint = cert_fingerprint(SERVER_CERT_DER);
+    let bridge = TestBridge::start(e2e_resources());
+    let model = MockModel::start(|index, _| match index {
+        0 => ResponseSpec::sse(tool_call_events(&[(
+            "call-set",
+            "hue_set_light",
+            r#"{"id":"light-a","state":{"on":{"on":true},"dimming":{"brightness":65}}}"#,
+        )])),
+        1 => ResponseSpec::sse(tool_call_events(&[(
+            "call-get",
+            "hue_get_light",
+            r#"{"id":"light-a"}"#,
+        )])),
+        _ => ResponseSpec::sse(text_events("Light updated.")),
+    });
+    let config = write_config(&temp, model.base_url());
+    let log_path = temp.path().join("state.jsonl");
+    let log_text = log_path.to_string_lossy().into_owned();
+    let envs = bridge_env(&fingerprint, &log_text);
+    let args = vec![
+        "--config".to_owned(),
+        config.display().to_string(),
+        "--bridge".to_owned(),
+        bridge.endpoint.to_string(),
+        "Turn on Alpha".to_owned(),
+    ];
+    let output = run_binary(&args, None, &envs);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr_text(&output));
+    assert_eq!(stdout_text(&output), "Light updated.\n");
+    let stderr = stderr_text(&output);
+    assert!(stderr.contains("tool hue_set_light started"));
+    assert!(stderr.contains("tool hue_set_light finished\n"));
+    assert!(stderr.contains("tool hue_get_light started"));
+    assert!(stderr.contains("tool hue_get_light finished\n"));
+
+    let requests = model.requests();
+    assert_eq!(requests.len(), 3);
+    let first = requests[0].json();
+    assert_eq!(first["tools"].as_array().expect("tools").len(), 9);
+    let first_messages = requests[0].messages();
+    assert_eq!(first_messages[0]["content"], SYSTEM_PROMPT);
+    assert!(first_messages[1]["content"]
+        .as_str()
+        .expect("snapshot")
+        .contains("Alpha Lamp"));
+
+    let set_results = tool_envelopes(&requests[1]);
+    assert_eq!(set_results.len(), 1);
+    assert_eq!(set_results[0]["ok"], true);
+    assert_eq!(set_results[0]["result"]["resource_id"], "light-a");
+    assert_eq!(set_results[0]["result"]["resource_type"], "light");
+    assert_eq!(set_results[0]["result"]["state"]["on"]["on"], true);
+    assert_eq!(
+        set_results[0]["result"]["state"]["dimming"]["brightness"],
+        65.0
+    );
+
+    let get_results = tool_envelopes(&requests[2]);
+    assert_eq!(get_results.len(), 2);
+    let last = get_results.last().expect("get result");
+    assert_eq!(last["ok"], true);
+    assert_eq!(last["result"]["light"]["id"], "light-a");
+    assert_eq!(last["result"]["light"]["on"]["on"], true);
+    assert_eq!(last["result"]["light"]["dimming"]["brightness"], 65.0);
+
+    let put = bridge
+        .state
+        .put_request("/clip/v2/resource/light/light-a")
+        .expect("set light request");
+    assert_eq!(
+        put.body_json(),
+        json!({"on": {"on": true}, "dimming": {"brightness": 65.0}})
+    );
+    let log_contents = std::fs::read_to_string(&log_path).expect("state log");
+    assert!(log_contents.contains("\"set_applied\""));
+    assert_no_secrets(&output, &log_contents);
+}
+
+#[test]
+fn repl_group_and_scene_operations_consume_tool_results() {
+    let temp = TempDir::new("repl");
+    let fingerprint = cert_fingerprint(SERVER_CERT_DER);
+    let bridge = TestBridge::start(e2e_resources());
+    let model = MockModel::start(|index, _| match index {
+        0 => ResponseSpec::sse(tool_call_events(&[(
+            "call-group",
+            "hue_set_group",
+            r#"{"id":"grouped-room-1","state":{"on":{"on":true},"dimming":{"brightness":40}}}"#,
+        )])),
+        1 => ResponseSpec::sse(text_events("Group set.")),
+        2 => ResponseSpec::sse(tool_call_events(&[(
+            "call-recall",
+            "hue_recall_scene",
+            r#"{"id":"scene-1","recall":{"action":"active","duration":250}}"#,
+        )])),
+        _ => ResponseSpec::sse(text_events("Scene recalled.")),
+    });
+    let config = write_config(&temp, model.base_url());
+    let log_path = temp.path().join("state.jsonl");
+    let log_text = log_path.to_string_lossy().into_owned();
+    let envs = bridge_env(&fingerprint, &log_text);
+    let args = vec![
+        "--config".to_owned(),
+        config.display().to_string(),
+        "--bridge".to_owned(),
+        bridge.endpoint.to_string(),
+    ];
+    let output = run_binary(&args, Some("Set the group\nRecall the scene\n/exit\n"), &envs);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr_text(&output));
+    assert_eq!(stdout_text(&output), "Group set.\nScene recalled.\n");
+    let stderr = stderr_text(&output);
+    assert!(stderr.contains("tool hue_set_group started"));
+    assert!(stderr.contains("tool hue_set_group finished\n"));
+    assert!(stderr.contains("tool hue_recall_scene started"));
+    assert!(stderr.contains("tool hue_recall_scene finished\n"));
+
+    let requests = model.requests();
+    assert_eq!(requests.len(), 4);
+    let first_messages = requests[0].messages();
+    assert_eq!(first_messages[0]["content"], SYSTEM_PROMPT);
+    assert!(first_messages[1]["content"]
+        .as_str()
+        .expect("snapshot")
+        .contains("Living Room"));
+
+    let group_results = tool_envelopes(&requests[1]);
+    assert_eq!(group_results.len(), 1);
+    assert_eq!(group_results[0]["ok"], true);
+    assert_eq!(group_results[0]["result"]["resource_id"], "grouped-room-1");
+    assert_eq!(group_results[0]["result"]["resource_type"], "grouped_light");
+    assert_eq!(group_results[0]["result"]["state"]["on"]["on"], true);
+    assert_eq!(
+        group_results[0]["result"]["state"]["dimming"]["brightness"],
+        40.0
+    );
+
+    let second_turn_messages = requests[2].messages();
+    assert!(second_turn_messages
+        .iter()
+        .any(|message| message["role"] == "assistant" && message["content"] == "Group set."));
+    assert_eq!(
+        second_turn_messages
+            .last()
+            .expect("last message")["content"],
+        "Recall the scene"
+    );
+
+    let recall_results = tool_envelopes(&requests[3]);
+    assert_eq!(recall_results.len(), 2);
+    let last = recall_results.last().expect("recall result");
+    assert_eq!(last["ok"], true);
+    assert_eq!(last["result"]["resource_id"], "scene-1");
+    assert_eq!(last["result"]["resource_type"], "scene");
+    assert_eq!(last["result"]["recall"]["action"], "active");
+    assert_eq!(last["result"]["recall"]["duration"], 250);
+
+    let group_put = bridge
+        .state
+        .put_request("/clip/v2/resource/grouped_light/grouped-room-1")
+        .expect("set group request");
+    assert_eq!(
+        group_put.body_json(),
+        json!({"on": {"on": true}, "dimming": {"brightness": 40.0}})
+    );
+    let scene_put = bridge
+        .state
+        .put_request("/clip/v2/resource/scene/scene-1")
+        .expect("recall scene request");
+    assert_eq!(
+        scene_put.body_json(),
+        json!({"recall": {"action": "active", "duration": 250}})
+    );
+    assert_eq!(
+        bridge.state.recall_requests(),
+        vec![(
+            "scene-1".to_owned(),
+            json!({"action": "active", "duration": 250})
+        )]
+    );
+    let log_contents = std::fs::read_to_string(&log_path).expect("state log");
+    assert!(log_contents.contains("\"set_applied\""));
+    assert_no_secrets(&output, &log_contents);
+}
+
+#[test]
+fn sse_updates_are_visible_to_tool_calls_without_live_fetch() {
+    let temp = TempDir::new("sse");
+    let fingerprint = cert_fingerprint(SERVER_CERT_DER);
+    let bridge = TestBridge::start(e2e_resources());
+    let bridge_state = bridge.state.clone();
+    let log_path = temp.path().join("state.jsonl");
+    let handler_log = log_path.clone();
+    let model = MockModel::start(move |index, _| match index {
+        0 => {
+            wait_for_log_contains(
+                &handler_log,
+                "\"listener_connected\"",
+                Duration::from_secs(5),
+            );
+            bridge_state.emit_update(
+                "evt-update-1",
+                vec![light_json("light-a", "Alpha Lamp", true, 10.0)],
+            );
+            wait_for_log_contains(&handler_log, "\"event_received\"", Duration::from_secs(5));
+            ResponseSpec::sse(tool_call_events(&[(
+                "call-get",
+                "hue_get_light",
+                r#"{"id":"light-a"}"#,
+            )]))
+        }
+        _ => ResponseSpec::sse(text_events("Cached update.")),
+    });
+    let config = write_config(&temp, model.base_url());
+    let log_text = log_path.to_string_lossy().into_owned();
+    let envs = bridge_env(&fingerprint, &log_text);
+    let args = vec![
+        "--config".to_owned(),
+        config.display().to_string(),
+        "--bridge".to_owned(),
+        bridge.endpoint.to_string(),
+        "Read updated state".to_owned(),
+    ];
+    let output = run_binary(&args, None, &envs);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr_text(&output));
+    assert_eq!(stdout_text(&output), "Cached update.\n");
+
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    let results = tool_envelopes(&requests[1]);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["ok"], true);
+    assert_eq!(results[0]["result"]["light"]["on"]["on"], true);
+    assert_eq!(results[0]["result"]["light"]["dimming"]["brightness"], 10.0);
+    assert_eq!(
+        bridge
+            .state
+            .count_requests("GET", "/clip/v2/resource/light/light-a"),
+        0
+    );
+    assert!(bridge.state.stream_connects() >= 1);
+    let log_contents = std::fs::read_to_string(&log_path).expect("state log");
+    assert!(log_contents.contains("\"event_received\""));
+    assert!(!log_contents.contains("\"live_fetch_started\""));
+    assert_no_secrets(&output, &log_contents);
+}
+
+#[test]
+fn live_fallback_fetches_when_event_stream_is_unavailable() {
+    let temp = TempDir::new("live-fallback");
+    let fingerprint = cert_fingerprint(SERVER_CERT_DER);
+    let bridge = TestBridge::start(e2e_resources());
+    bridge.state.set_reject_stream();
+    let bridge_state = bridge.state.clone();
+    let log_path = temp.path().join("state.jsonl");
+    let model = MockModel::start(move |index, _| match index {
+        0 => {
+            wait_until(
+                "event stream request to be rejected",
+                Duration::from_secs(5),
+                || bridge_state.count_requests("GET", "/eventstream/clip/v2") >= 1,
+            );
+            bridge_state.add_resource(light_json("light-a", "Alpha Lamp", true, 55.0));
+            ResponseSpec::sse(tool_call_events(&[(
+                "call-get",
+                "hue_get_light",
+                r#"{"id":"light-a"}"#,
+            )]))
+        }
+        _ => ResponseSpec::sse(text_events("Live fetch complete.")),
+    });
+    let config = write_config(&temp, model.base_url());
+    let log_text = log_path.to_string_lossy().into_owned();
+    let envs = bridge_env(&fingerprint, &log_text);
+    let args = vec![
+        "--config".to_owned(),
+        config.display().to_string(),
+        "--bridge".to_owned(),
+        bridge.endpoint.to_string(),
+        "Read live state".to_owned(),
+    ];
+    let output = run_binary(&args, None, &envs);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr_text(&output));
+    assert_eq!(stdout_text(&output), "Live fetch complete.\n");
+
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    let results = tool_envelopes(&requests[1]);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["ok"], true);
+    assert_eq!(results[0]["result"]["light"]["on"]["on"], true);
+    assert_eq!(results[0]["result"]["light"]["dimming"]["brightness"], 55.0);
+    assert!(
+        bridge
+            .state
+            .count_requests("GET", "/clip/v2/resource/light/light-a")
+            >= 1
+    );
+    assert!(bridge
+        .state
+        .count_requests("GET", "/eventstream/clip/v2")
+        >= 1);
+    assert_eq!(bridge.state.stream_connects(), 0);
+    let log_contents = std::fs::read_to_string(&log_path).expect("state log");
+    assert!(!log_contents.contains("\"listener_connected\""));
+    assert!(log_contents.contains("\"live_fetch_started\""));
+    assert!(log_contents.contains("\"live_fetch_succeeded\""));
+    assert_no_secrets(&output, &log_contents);
+}
+
+#[test]
+fn mutation_failure_returns_error_envelope_and_preserves_cache() {
+    let temp = TempDir::new("mutation-failure");
+    let fingerprint = cert_fingerprint(SERVER_CERT_DER);
+    let bridge = TestBridge::start(e2e_resources());
+    bridge.state.fail_next_puts(1);
+    let model = MockModel::start(|index, _| match index {
+        0 => ResponseSpec::sse(tool_call_events(&[(
+            "call-set",
+            "hue_set_light",
+            r#"{"id":"light-a","state":{"on":{"on":true}}}"#,
+        )])),
+        1 => ResponseSpec::sse(tool_call_events(&[(
+            "call-get",
+            "hue_get_light",
+            r#"{"id":"light-a"}"#,
+        )])),
+        _ => ResponseSpec::sse(text_events("Handled failure.")),
+    });
+    let config = write_config(&temp, model.base_url());
+    let log_path = temp.path().join("state.jsonl");
+    let log_text = log_path.to_string_lossy().into_owned();
+    let envs = bridge_env(&fingerprint, &log_text);
+    let args = vec![
+        "--config".to_owned(),
+        config.display().to_string(),
+        "--bridge".to_owned(),
+        bridge.endpoint.to_string(),
+        "Turn on Alpha".to_owned(),
+    ];
+    let output = run_binary(&args, None, &envs);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr_text(&output));
+    assert_eq!(stdout_text(&output), "Handled failure.\n");
+    assert!(stderr_text(&output).contains("tool hue_set_light finished (error)"));
+
+    let requests = model.requests();
+    assert_eq!(requests.len(), 3);
+    let failed = tool_envelopes(&requests[1]);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["ok"], false);
+    assert_eq!(failed[0]["error"]["category"], "http");
+    assert!(failed[0]["error"]["message"]
+        .as_str()
+        .expect("message")
+        .contains("400"));
+    let after = tool_envelopes(&requests[2]);
+    assert_eq!(after.len(), 2);
+    let last = after.last().expect("light result");
+    assert_eq!(last["ok"], true);
+    assert_eq!(last["result"]["light"]["on"]["on"], false);
+    assert_eq!(last["result"]["light"]["dimming"]["brightness"], 20.0);
+    assert_eq!(
+        bridge
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-a"),
+        1
+    );
+    let log_contents = std::fs::read_to_string(&log_path).expect("state log");
+    assert!(!log_contents.contains("\"set_applied\""));
+    assert_no_secrets(&output, &log_contents);
+}
+
+#[test]
+fn repl_missing_light_reports_not_found_and_continues() {
+    let temp = TempDir::new("missing-light");
+    let fingerprint = cert_fingerprint(SERVER_CERT_DER);
+    let bridge = TestBridge::start(e2e_resources());
+    let model = MockModel::start(|index, _| match index {
+        0 => ResponseSpec::sse(tool_call_events(&[(
+            "call-get",
+            "hue_get_light",
+            r#"{"id":"light-missing"}"#,
+        )])),
+        1 => ResponseSpec::sse(text_events("Not found.")),
+        _ => ResponseSpec::sse(text_events("Still here.")),
+    });
+    let config = write_config(&temp, model.base_url());
+    let log_path = temp.path().join("state.jsonl");
+    let log_text = log_path.to_string_lossy().into_owned();
+    let envs = bridge_env(&fingerprint, &log_text);
+    let args = vec![
+        "--config".to_owned(),
+        config.display().to_string(),
+        "--bridge".to_owned(),
+        bridge.endpoint.to_string(),
+    ];
+    let output = run_binary(
+        &args,
+        Some("Look up missing\nSay still here\n/exit\n"),
+        &envs,
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr_text(&output));
+    assert_eq!(stdout_text(&output), "Not found.\nStill here.\n");
+    assert!(stderr_text(&output).contains("tool hue_get_light finished (error)"));
+
+    let requests = model.requests();
+    assert_eq!(requests.len(), 3);
+    let failed = tool_envelopes(&requests[1]);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["ok"], false);
+    assert_eq!(failed[0]["error"]["category"], "not_found");
+    let second_turn = requests[2].messages();
+    assert!(second_turn
+        .iter()
+        .any(|message| message["role"] == "assistant" && message["content"] == "Not found."));
+    assert_eq!(
+        second_turn.last().expect("last message")["content"],
+        "Say still here"
+    );
+    let log_contents = std::fs::read_to_string(&log_path).expect("state log");
+    assert!(log_contents.contains("\"live_fetch_failed\""));
+    assert_no_secrets(&output, &log_contents);
+}
