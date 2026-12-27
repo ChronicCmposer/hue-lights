@@ -97,10 +97,10 @@ Settled by design grilling on 2026-12-27 (Q1–Q13), then confirmed by the user.
 
 ### Phase S4: Harness final verification and defect audit
 
-- [ ] S4.1 Run the harness verification set: `bazel build //... --jobs=1`, the focused framework/harness tests, and `bazel run //tools:verify`; record any environment-blocked result (known libpython static-link limits) with evidence rather than masking it.
-- [ ] S4.2 Audit the complete harness diff: comment-free sources, ownership/modes (`999:992`, directories `0770`, files `0660`), no unrelated edits, READMEs current, no open Critical or High defect.
-- [ ] S4.3 Update the phase status in the run-local `implementation-plan.md` and the synchronized `docs/plans/2026-12-27-libharness-build-info.md` copy.
-- [ ] S4.4 Review and log defects (`S4-NN`, or `No defects found.` with what was checked); commit locally.
+- [x] S4.1 Run the harness verification set: `bazel build //... --jobs=1`, the focused framework/harness tests, and `bazel run //tools:verify`; record any environment-blocked result (known libpython static-link limits) with evidence rather than masking it.
+- [x] S4.2 Audit the complete harness diff: comment-free sources, ownership/modes (`999:992`, directories `0770`, files `0660`), no unrelated edits, READMEs current, no open Critical or High defect.
+- [x] S4.3 Update the phase status in the run-local `implementation-plan.md` and the synchronized `docs/plans/2026-12-27-libharness-build-info.md` copy.
+- [x] S4.4 Review and log defects (`S4-NN`, or `No defects found.` with what was checked); commit locally.
 
 ### Phase S5: libharness v0.3.31 release and provenance
 
@@ -117,6 +117,8 @@ Settled by design grilling on 2026-12-27 (Q1–Q13), then confirmed by the user.
   - Version conflict: annotated tag `v0.3.31` (`ca5c4e9e728dd773f2463f5b702847729ca8e3a3`) already exists on both remotes at commit `a3464cdfbb3b6db5e3a8a9584a2bc4d72a8e5625` (`Remove DeepSeek deployment archive from release targets`, 2026-12-27 19:14:15Z; tag created 19:14:25Z). `gh release view v0.3.31` reports `release not found`; local `/root/Downloads/libharness-linux-aarch64-musl-v0.3.31.tar.gz` (16,989,748 bytes, SHA-256 `2d49e942382a3965ee1c8f43fe124f15afdd2b0ecde9fdc2e84402ef63a4c7ab`) contains `BUILD-INFO.txt` `GIT_TAG=v0.3.31` and `GIT_COMMIT=a3464cdfbb3b6db5e3a8a9584a2bc4d72a8e5625`.
   - Dependency: Phase S4 checkboxes remain unchecked and no S4 defect entry or commit exists; the stage-04 background `bazel build //... --jobs=1` (PIDs 18178/18182) was still running.
 - Action: stopped at S5.1 as instructed. No commit, bump, tag, push, stamped build, publish, GitHub release upload, or provenance documentation change was made; S5.2-S5.4 were not run. Defect log: `S5-01` High `Release / precondition` status `blocked`; `S5-02` High `Process / phase dependency` status `blocked`. Phase S5 gate: blocked. Phase U1 must not start until Phase S4 is completed and the user resolves the release-version/tag conflict.
+
+- 2026-12-27: Phase S4 completed and passed its phase gate. Ran the harness verification set: `bazel build //... --jobs=1` succeeded (331 targets); the focused suite `bazel test //core/framework/... //core/harness_cli/... //tools/libharness_archive/... //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 35/35; `bazel run //tools:verify --jobs=1` passed the libpython link guard (`libpython link guard: 5 allowed target(s)`) and was environment-blocked in its `bazel build //...` step while relinking libpython-linked `//core/harness_cli:session_test` with `clang++: error: unable to execute command: Killed` (host memory 11929 MiB total, 664 MiB available, no swap), matching the known host limit recorded in H1/H5. Audited the full diff (`a3464cd..HEAD`): comment-free sources, ownership/modes (`999:992`, files `0660`, directories `0770`), no unrelated edits, READMEs current, plan copies synchronized. Removed the unused `BuildInfoTool::from_json` helper (`S4-01`, Low, fixed) and re-verified `bazel test //core/framework/... --jobs=1 --nocache_test_results --test_output=errors` (28/28 pass), `//core/framework:build_info_test`, `//core/framework:c_api_test`, `//core/harness_cli:cli_test`, `//core/harness_cli:config_test`, `//core/harness_cli:e2e_test`, `//tools/libharness_archive:archive_test`, and both comment lints (8/8 pass). Logged `S4-01` (Low, fixed) and `S4-02` (Info, blocked: `//tools:verify` environment limit); no open Critical or High defect from Phase S4. The plan-level blocked state from later phases (`S5-01`, `S5-02`, `U1-01`, `U1-02`, `U2-01`, `U2-02`, `U3-01`, `U4-01`, `U4-02`) is unchanged.
 
 ## Hue-lights phases
 
