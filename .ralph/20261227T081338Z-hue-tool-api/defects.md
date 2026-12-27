@@ -2,7 +2,7 @@
 
 Format: `T<phase>-NN` entries for Hue tool API phases, with severity (`Critical`/`High`/`Medium`/`Low`/`Info`), category, status (`open`/`fixed`/`deferred`/`blocked`), evidence, description, and resolution or next step. Critical or High defects block the next phase.
 
-The implementing phase owns implementation verification, review, defect classification, and defect logging for its scope. Append entries; never rewrite historical entries. Mirror entries to `/root/dev/hue-lights-hue-tool-api/docs/defects/2026-12-26-hue-lights.md`. Write `No defects found.` plus what was checked when a phase finds none.
+The implementing phase owns implementation verification, review, defect classification, and defect logging for its scope. Append entries; never rewrite historical entries. Mirror entries to `/root/dev/hue-lights/docs/defects/2026-12-26-hue-lights.md`. Write `No defects found.` plus what was checked when a phase finds none.
 
 Completed phases: T1, T2, T3, T4, T5, T6, T7, T8.
 

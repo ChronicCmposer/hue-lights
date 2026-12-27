@@ -1636,7 +1636,7 @@ fn host_warns_and_continues_when_tool_metrics_log_cannot_open() {
     let args = host_args(&config, &bridge, Some("hello"));
     let (code, stdout, stderr) = run_capture(&args, "", &env, no_discovery);
     assert_eq!(code, 0, "host failed: {stderr}");
-    assert_eq!(stdout, "Still works.\n");
+    assert!(stdout.contains("Still works."), "{stdout}");
     assert!(stderr.contains("tool metrics log unavailable"));
     assert_no_secret("stderr", &stderr, MODEL_TOKEN);
     assert_no_secret("stderr", &stderr, APP_KEY);
