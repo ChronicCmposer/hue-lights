@@ -1,0 +1,148 @@
+use std::sync::Arc;
+
+use hue_tools::HueBackend;
+use libhue::{BridgeEndpoint, BridgeTrustConfig, HueClient, HueClientOptions, HueError, RetryPolicy};
+
+use crate::actions::StoreAction;
+use crate::backend::{HueEffects, HueStoreBackend, map_state_log_error};
+use crate::listener::SseListenerHandle;
+use crate::service::HueService;
+use crate::state::SeedStatus;
+use crate::state_log::{Clock, StateUpdateLogger, SystemClock};
+use crate::store::Store;
+
+pub struct HarnessOptions {
+    endpoint: BridgeEndpoint,
+    trust: BridgeTrustConfig,
+    client_options: HueClientOptions,
+    reconnect: RetryPolicy,
+    logger: Option<Arc<dyn StateUpdateLogger>>,
+    clock: Arc<dyn Clock>,
+}
+
+impl HarnessOptions {
+    pub fn new(endpoint: BridgeEndpoint, trust: BridgeTrustConfig) -> Self {
+        Self {
+            endpoint,
+            trust,
+            client_options: HueClientOptions::default(),
+            reconnect: RetryPolicy::default(),
+            logger: None,
+            clock: Arc::new(SystemClock),
+        }
+    }
+
+    pub fn with_client_options(mut self, client_options: HueClientOptions) -> Self {
+        self.client_options = client_options;
+        self
+    }
+
+    pub fn with_reconnect(mut self, reconnect: RetryPolicy) -> Self {
+        self.reconnect = reconnect;
+        self
+    }
+
+    pub fn with_logger(mut self, logger: Arc<dyn StateUpdateLogger>) -> Self {
+        self.logger = Some(logger);
+        self
+    }
+
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+}
+
+pub struct Harness {
+    store: Store,
+    service: Arc<HueService>,
+    backend: Arc<HueStoreBackend>,
+    listener: Option<SseListenerHandle>,
+}
+
+impl Harness {
+    pub fn start(options: HarnessOptions) -> Result<Self, HueError> {
+        let service = Arc::new(HueService::new(
+            options.endpoint.clone(),
+            options.trust.clone(),
+            options.client_options.clone(),
+        )?);
+        let effects = Arc::new(HueEffects::new(service.clone()));
+        let store = Store::with_effects_and_optional_logger(
+            effects,
+            options.logger,
+            options.clock,
+        );
+        let seed_result = (|| -> Result<(), HueError> {
+            store
+                .dispatch(StoreAction::SeedStarted)
+                .map_err(map_state_log_error)?;
+            match store.state().seed_status() {
+                SeedStatus::Ready => Ok(()),
+                SeedStatus::Failed(error) => Err(error.clone()),
+                _ => Err(HueError::protocol("startup seed did not complete")),
+            }
+        })();
+        if let Err(error) = seed_result {
+            let _ = service.shutdown();
+            return Err(error);
+        }
+        let listener_client = match HueClient::with_options(
+            options.endpoint,
+            options.trust,
+            options.client_options,
+        ) {
+            Ok(client) => client,
+            Err(error) => {
+                let _ = service.shutdown();
+                return Err(error);
+            }
+        };
+        let listener = match SseListenerHandle::spawn(
+            store.clone(),
+            listener_client,
+            options.reconnect,
+        ) {
+            Ok(listener) => listener,
+            Err(error) => {
+                let _ = service.shutdown();
+                return Err(error);
+            }
+        };
+        let backend = Arc::new(HueStoreBackend::new(store.clone(), service.clone()));
+        Ok(Self {
+            store,
+            service,
+            backend,
+            listener: Some(listener),
+        })
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    pub fn backend(&self) -> Arc<dyn HueBackend> {
+        self.backend.clone()
+    }
+
+    pub fn shutdown(mut self) -> Result<(), HueError> {
+        let listener_result = match self.listener.take() {
+            Some(listener) => listener.shutdown(),
+            None => Ok(()),
+        };
+        let service_result = self.service.shutdown();
+        listener_result?;
+        service_result?;
+        Ok(())
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        if let Some(listener) = self.listener.take() {
+            let _ = listener.shutdown();
+        }
+        let _ = self.service.shutdown();
+    }
+}

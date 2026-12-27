@@ -111,6 +111,10 @@ impl RetryPolicy {
         self.max_attempts
     }
 
+    pub fn delay_for_attempt(&self, attempt: u32) -> Duration {
+        self.delay(attempt.max(1))
+    }
+
     pub fn base_delay(&self) -> Duration {
         self.base_delay
     }

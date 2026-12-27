@@ -1,0 +1,698 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use hue_harness::{Harness, HarnessOptions, ListenerStatus, SeedStatus};
+use libhue::state::DimmingState;
+use libhue::{
+    BridgeEndpoint, BridgeTrustConfig, ErrorCategory, HueClientOptions, HttpTimeouts, LightState,
+    ResourceId, RetryPolicy,
+};
+use rustls::ServerConfig;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
+
+const SERVER_CERT_DER: &[u8] = include_bytes!("fixtures/tls/localhost-cert.der");
+const SERVER_KEY_PKCS8_DER: &[u8] = include_bytes!("fixtures/tls/localhost-key.pkcs8.der");
+const APP_KEY: &str = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEF";
+
+fn cert_fingerprint(der: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, der);
+    digest
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn trust_config() -> BridgeTrustConfig {
+    BridgeTrustConfig::from_strings(&cert_fingerprint(SERVER_CERT_DER), APP_KEY).expect("trust")
+}
+
+fn client_options() -> HueClientOptions {
+    HueClientOptions::new(
+        HttpTimeouts::new(
+            Duration::from_millis(800),
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+        )
+        .expect("timeouts"),
+        RetryPolicy::new(1, Duration::ZERO, Duration::ZERO).expect("retry"),
+    )
+}
+
+fn reconnect_policy() -> RetryPolicy {
+    RetryPolicy::new(8, Duration::from_millis(120), Duration::from_millis(240)).expect("reconnect")
+}
+
+#[allow(deprecated)]
+fn server_acceptor() -> TlsAcceptor {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let certificate = CertificateDer::from(SERVER_CERT_DER.to_vec());
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(SERVER_KEY_PKCS8_DER.to_vec()));
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], key)
+        .expect("server certificate");
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    TlsAcceptor::from(Arc::new(config))
+}
+
+#[derive(Clone, Debug)]
+struct RecordedRequest {
+    method: String,
+    target: String,
+}
+
+#[derive(Clone)]
+enum StreamMessage {
+    Data(String),
+    Close,
+}
+
+struct BridgeState {
+    resources: Mutex<Vec<Value>>,
+    requests: Mutex<Vec<RecordedRequest>>,
+    fail_seeds: AtomicUsize,
+    fail_puts: AtomicUsize,
+    stream_connects: AtomicUsize,
+    active_streams: AtomicUsize,
+    events: tokio::sync::broadcast::Sender<StreamMessage>,
+}
+
+impl BridgeState {
+    fn new(resources: Vec<Value>) -> Self {
+        let (events, _) = tokio::sync::broadcast::channel(64);
+        Self {
+            resources: Mutex::new(resources),
+            requests: Mutex::new(Vec::new()),
+            fail_seeds: AtomicUsize::new(0),
+            fail_puts: AtomicUsize::new(0),
+            stream_connects: AtomicUsize::new(0),
+            active_streams: AtomicUsize::new(0),
+            events,
+        }
+    }
+
+    fn set_resources(&self, resources: Vec<Value>) {
+        *self.resources.lock().expect("resources lock") = resources;
+    }
+
+    fn add_resource(&self, resource: Value) {
+        let mut resources = self.resources.lock().expect("resources lock");
+        let id = resource.get("id").and_then(Value::as_str).map(str::to_owned);
+        let kind = resource
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        resources.retain(|existing| {
+            !(existing.get("id").and_then(Value::as_str) == id.as_deref()
+                && existing.get("type").and_then(Value::as_str) == kind.as_deref())
+        });
+        resources.push(resource);
+    }
+
+    fn fail_next_seeds(&self, count: usize) {
+        self.fail_seeds.store(count, Ordering::SeqCst);
+    }
+
+    fn fail_next_puts(&self, count: usize) {
+        self.fail_puts.store(count, Ordering::SeqCst);
+    }
+
+    fn requests(&self) -> Vec<RecordedRequest> {
+        self.requests.lock().expect("requests lock").clone()
+    }
+
+    fn count_requests(&self, method: &str, target: &str) -> usize {
+        self.requests()
+            .iter()
+            .filter(|request| request.method == method && request.target == target)
+            .count()
+    }
+
+    fn emit_update(&self, event_id: &str, resources: Vec<Value>) {
+        let payload = serde_json::to_string(&json!([{
+            "id": event_id,
+            "creationtime": "2026-12-27T00:00:00Z",
+            "type": "update",
+            "data": resources
+        }]))
+        .expect("payload");
+        let _ = self.events.send(StreamMessage::Data(format!(
+            "id: {event_id}\ndata: {payload}\n\n"
+        )));
+    }
+
+    fn close_streams(&self) {
+        let _ = self.events.send(StreamMessage::Close);
+    }
+
+    fn active_streams(&self) -> usize {
+        self.active_streams.load(Ordering::SeqCst)
+    }
+
+    fn stream_connects(&self) -> usize {
+        self.stream_connects.load(Ordering::SeqCst)
+    }
+
+    fn envelope(data: Vec<Value>) -> String {
+        json!({"errors": [], "data": data}).to_string()
+    }
+
+    fn resource_by_type_and_id(&self, kind: &str, id: &str) -> Option<Value> {
+        self.resources
+            .lock()
+            .expect("resources lock")
+            .iter()
+            .find(|resource| {
+                resource.get("type").and_then(Value::as_str) == Some(kind)
+                    && resource.get("id").and_then(Value::as_str) == Some(id)
+            })
+            .cloned()
+    }
+}
+
+struct TestBridge {
+    endpoint: BridgeEndpoint,
+    state: Arc<BridgeState>,
+    stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl TestBridge {
+    fn start(resources: Vec<Value>) -> Self {
+        let state = Arc::new(BridgeState::new(resources));
+        let state_for_thread = state.clone();
+        let (address_sender, address_receiver) = mpsc::channel();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_for_thread = stop.clone();
+        let join = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("server runtime");
+            runtime.block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+                let address = listener.local_addr().expect("local address");
+                address_sender.send(address).expect("send address");
+                let acceptor = server_acceptor();
+                loop {
+                    if stop_for_thread.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    match tokio::time::timeout(
+                        Duration::from_millis(20),
+                        listener.accept(),
+                    )
+                    .await
+                    {
+                        Ok(Ok((socket, _))) => {
+                            let acceptor = acceptor.clone();
+                            let state = state_for_thread.clone();
+                            tokio::spawn(async move {
+                                let _ = serve_connection(socket, acceptor, state).await;
+                            });
+                        }
+                        Ok(Err(_)) => break,
+                        Err(_) => continue,
+                    }
+                }
+            });
+        });
+        let address = address_receiver.recv().expect("server address");
+        let endpoint =
+            BridgeEndpoint::parse(&format!("127.0.0.1:{}", address.port())).expect("endpoint");
+        Self {
+            endpoint,
+            state,
+            stop: Some(stop),
+            join: Some(join),
+        }
+    }
+
+    fn harness(&self) -> Harness {
+        Harness::start(
+            HarnessOptions::new(self.endpoint.clone(), trust_config())
+                .with_client_options(client_options())
+                .with_reconnect(reconnect_policy()),
+        )
+        .expect("harness start")
+    }
+
+    fn stop(mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop.store(true, Ordering::SeqCst);
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        500 => "Internal Server Error",
+        _ => "Status",
+    }
+}
+
+async fn serve_connection(
+    socket: TcpStream,
+    acceptor: TlsAcceptor,
+    state: Arc<BridgeState>,
+) -> std::io::Result<()> {
+    let mut tls = acceptor.accept(socket).await?;
+    let mut buffer = Vec::new();
+    let mut scratch = [0_u8; 1024];
+    let header_end = loop {
+        if let Some(position) = buffer
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+        {
+            break position;
+        }
+        let count = tls.read(&mut scratch).await?;
+        if count == 0 {
+            return Ok(());
+        }
+        if buffer.len() + count > 64 * 1024 {
+            return Ok(());
+        }
+        buffer.extend_from_slice(&scratch[..count]);
+    };
+    let header_text = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next().unwrap_or_default();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_owned();
+    let target = parts.next().unwrap_or_default().to_owned();
+    state
+        .requests
+        .lock()
+        .expect("requests lock")
+        .push(RecordedRequest {
+            method: method.clone(),
+            target: target.clone(),
+        });
+    if method == "GET" && target == "/eventstream/clip/v2" {
+        let mut events = state.events.subscribe();
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+        tls.write_all(header.as_bytes()).await?;
+        tls.flush().await?;
+        state.stream_connects.fetch_add(1, Ordering::SeqCst);
+        state.active_streams.fetch_add(1, Ordering::SeqCst);
+        loop {
+            match events.recv().await {
+                Ok(StreamMessage::Data(chunk)) => {
+                    tls.write_all(chunk.as_bytes()).await?;
+                    tls.flush().await?;
+                }
+                Ok(StreamMessage::Close) | Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    break;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            }
+        }
+        state.active_streams.fetch_sub(1, Ordering::SeqCst);
+        let _ = tls.shutdown().await;
+        return Ok(());
+    }
+    let (status, body) = match (method.as_str(), target.as_str()) {
+        ("GET", "/clip/v2/resource") => {
+            if state
+                .fail_seeds
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok()
+            {
+                (500, "{\"errors\":[],\"data\":[]}".to_owned())
+            } else {
+                let resources = state.resources.lock().expect("resources lock").clone();
+                (200, BridgeState::envelope(resources))
+            }
+        }
+        ("GET", "/clip/v2/resource/bridge") => {
+            let bridge = state
+                .resources
+                .lock()
+                .expect("resources lock")
+                .iter()
+                .find(|resource| {
+                    resource.get("type").and_then(Value::as_str) == Some("bridge")
+                })
+                .cloned();
+            match bridge {
+                Some(bridge) => (200, BridgeState::envelope(vec![bridge])),
+                None => (404, BridgeState::envelope(vec![])),
+            }
+        }
+        ("GET", path)
+            if path.starts_with("/clip/v2/resource/light/")
+                || path.starts_with("/clip/v2/resource/scene/")
+                || path.starts_with("/clip/v2/resource/room/")
+                || path.starts_with("/clip/v2/resource/zone/")
+                || path.starts_with("/clip/v2/resource/grouped_light/") =>
+        {
+            let mut segments = path.rsplit('/');
+            let id = segments.next().unwrap_or_default();
+            let kind = segments.next().unwrap_or_default();
+            match state.resource_by_type_and_id(kind, id) {
+                Some(resource) => (200, BridgeState::envelope(vec![resource])),
+                None => (404, BridgeState::envelope(vec![])),
+            }
+        }
+        ("PUT", path)
+            if path.starts_with("/clip/v2/resource/light/")
+                || path.starts_with("/clip/v2/resource/grouped_light/")
+                || path.starts_with("/clip/v2/resource/scene/") =>
+        {
+            if state
+                .fail_puts
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok()
+            {
+                (400, "{\"errors\":[{\"description\":\"rejected\"}],\"data\":[]}".to_owned())
+            } else {
+                let mut segments = path.rsplit('/');
+                let id = segments.next().unwrap_or_default();
+                let kind = segments.next().unwrap_or_default();
+                let identifier = json!({"rid": id, "rtype": kind});
+                (200, BridgeState::envelope(vec![identifier]))
+            }
+        }
+        _ => (404, BridgeState::envelope(vec![])),
+    };
+    let response = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        status,
+        reason(status),
+        body.len()
+    );
+    tls.write_all(response.as_bytes()).await?;
+    tls.write_all(body.as_bytes()).await?;
+    tls.flush().await?;
+    let _ = tls.shutdown().await;
+    Ok(())
+}
+
+fn bridge_json() -> Value {
+    json!({
+        "id": "bridge-1",
+        "type": "bridge",
+        "id_v1": "/bridge/1",
+        "owner": {"rid": "device-0", "rtype": "device"},
+        "bridge_id": "001788fffe123456",
+        "time_zone": {"time_zone": "UTC"}
+    })
+}
+
+fn light_json(id: &str, name: &str, on: bool, brightness: f64) -> Value {
+    json!({
+        "id": id,
+        "type": "light",
+        "id_v1": "/lights/1",
+        "owner": {"rid": "device-1", "rtype": "device"},
+        "metadata": {"name": name, "archetype": "desk_lamp"},
+        "on": {"on": on},
+        "dimming": {"brightness": brightness, "min_dim_level": 1.0},
+        "color_temperature": {
+            "mirek": 300,
+            "mirek_valid": true,
+            "mirek_schema": {"mirek_minimum": 153, "mirek_maximum": 500}
+        },
+        "color": {"xy": {"x": 0.3, "y": 0.4}, "gamut_type": "C"}
+    })
+}
+
+fn resource_id(id: &str) -> ResourceId {
+    ResourceId::parse(id).expect("resource id")
+}
+
+fn wait_until(label: &str, timeout: Duration, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if condition() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("timed out waiting for {label}");
+}
+
+fn wait_connected(harness: &Harness) {
+    wait_until("listener connected", Duration::from_secs(3), || {
+        harness
+            .store()
+            .select(|state| state.listener_status() == ListenerStatus::Connected)
+    });
+}
+
+fn wait_disconnected(harness: &Harness) {
+    wait_until("listener disconnected", Duration::from_secs(3), || {
+        harness
+            .store()
+            .select(|state| state.listener_status() == ListenerStatus::Disconnected)
+    });
+}
+
+#[test]
+fn startup_seed_populates_store_and_listener_events_update_selectors() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+    ]);
+    let harness = server.harness();
+    assert!(matches!(
+        harness.store().state().seed_status(),
+        SeedStatus::Ready
+    ));
+    assert_eq!(
+        server.state.count_requests("GET", "/clip/v2/resource"),
+        1
+    );
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let lights = backend.list_lights().expect("lights");
+    assert_eq!(lights.len(), 1);
+    assert!(!lights[0].on().on());
+    assert_eq!(
+        server
+            .state
+            .count_requests("GET", "/clip/v2/resource/light/light-1"),
+        0
+    );
+    server.state.emit_update(
+        "evt-update-1",
+        vec![json!({
+            "id": "light-1",
+            "type": "light",
+            "on": {"on": true},
+            "dimming": {"brightness": 65.0}
+        })],
+    );
+    wait_until("event update reflected", Duration::from_secs(2), || {
+        backend
+            .get_light(&resource_id("light-1"))
+            .map(|light| {
+                light.on().on()
+                    && light
+                        .dimming()
+                        .expect("dimming")
+                        .brightness()
+                        == 65.0
+            })
+            .unwrap_or(false)
+    });
+    assert_eq!(
+        server
+            .state
+            .count_requests("GET", "/clip/v2/resource/light/light-1"),
+        0
+    );
+    server.state.add_resource(light_json("light-2", "New", true, 33.0));
+    let light = backend
+        .get_light(&resource_id("light-2"))
+        .expect("cache miss live fetch");
+    assert_eq!(light.metadata().name(), "New");
+    assert_eq!(
+        server
+            .state
+            .count_requests("GET", "/clip/v2/resource/light/light-2"),
+        1
+    );
+    backend
+        .get_light(&resource_id("light-2"))
+        .expect("cache hit");
+    assert_eq!(
+        server
+            .state
+            .count_requests("GET", "/clip/v2/resource/light/light-2"),
+        1
+    );
+    harness.shutdown().expect("shutdown");
+    server.state.close_streams();
+    wait_until("stream closed", Duration::from_secs(2), || {
+        server.state.active_streams() == 0
+    });
+    server.stop();
+}
+
+#[test]
+fn seed_failure_fails_startup_fast_without_starting_listener() {
+    let server = TestBridge::start(vec![bridge_json()]);
+    server.state.fail_next_seeds(1);
+    let options = HarnessOptions::new(server.endpoint.clone(), trust_config())
+        .with_client_options(client_options())
+        .with_reconnect(reconnect_policy());
+    let error = match Harness::start(options) {
+        Ok(harness) => {
+            let _ = harness.shutdown();
+            panic!("startup should fail when seed fails");
+        }
+        Err(error) => error,
+    };
+    assert_eq!(error.category(), ErrorCategory::Http);
+    assert_eq!(error.status_code(), Some(500));
+    assert_eq!(
+        server.state.count_requests("GET", "/clip/v2/resource"),
+        1
+    );
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(server.state.stream_connects(), 0);
+    server.stop();
+}
+
+#[test]
+fn disconnect_uses_live_fallback_and_reconnect_reseeds_store() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    assert!(!backend
+        .get_light(&resource_id("light-1"))
+        .expect("cached light")
+        .on()
+        .on());
+    server.state.close_streams();
+    wait_disconnected(&harness);
+    assert_eq!(server.state.active_streams(), 0);
+    server.state.set_resources(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 77.0),
+        light_json("light-2", "Added", true, 50.0),
+    ]);
+    let live = backend
+        .get_light(&resource_id("light-1"))
+        .expect("live fallback");
+    assert!(live.on().on());
+    assert_eq!(
+        server
+            .state
+            .count_requests("GET", "/clip/v2/resource/light/light-1"),
+        1
+    );
+    wait_until("reconnect reseed", Duration::from_secs(4), || {
+        server.state.count_requests("GET", "/clip/v2/resource") >= 2
+            && harness
+                .store()
+                .select(|state| state.light(&resource_id("light-2")).is_ok())
+    });
+    wait_connected(&harness);
+    assert!(harness
+        .store()
+        .select(|state| state.light(&resource_id("light-2")).is_ok()));
+    assert_eq!(
+        server
+            .state
+            .count_requests("GET", "/clip/v2/resource/light/light-1"),
+        1
+    );
+    harness.shutdown().expect("shutdown");
+    server.state.close_streams();
+    wait_until("stream closed", Duration::from_secs(2), || {
+        server.state.active_streams() == 0
+    });
+    server.stop();
+}
+
+#[test]
+fn set_success_patches_cache_and_set_failure_leaves_cache_untouched() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state = LightState::new()
+        .with_on(true)
+        .with_dimming(DimmingState::new(42.0).expect("dimming"));
+    backend
+        .set_light(&resource_id("light-1"), &state)
+        .expect("set light");
+    let light = backend.get_light(&resource_id("light-1")).expect("light");
+    assert!(light.on().on());
+    assert_eq!(light.dimming().expect("dimming").brightness(), 42.0);
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        1
+    );
+    server.state.fail_next_puts(1);
+    let failing = LightState::new().with_on(false);
+    let error = match backend.set_light(&resource_id("light-1"), &failing) {
+        Ok(_) => panic!("set should fail"),
+        Err(error) => error,
+    };
+    assert_eq!(error.category(), ErrorCategory::Http);
+    assert_eq!(error.status_code(), Some(400));
+    let unchanged = backend.get_light(&resource_id("light-1")).expect("light");
+    assert!(unchanged.on().on());
+    assert_eq!(unchanged.dimming().expect("dimming").brightness(), 42.0);
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        2
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn shutdown_cancels_listener_and_joins_without_stream_leak() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    assert_eq!(server.state.active_streams(), 1);
+    harness.shutdown().expect("shutdown");
+    server.state.close_streams();
+    wait_until("stream closed", Duration::from_secs(2), || {
+        server.state.active_streams() == 0
+    });
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(server.state.stream_connects(), 1);
+    server.stop();
+}

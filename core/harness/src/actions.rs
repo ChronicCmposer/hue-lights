@@ -36,6 +36,10 @@ pub enum StoreAction {
         key: ResourceKey,
         fields: Map<String, Value>,
     },
+    ResourcesStored {
+        replace: bool,
+        snapshots: Vec<ResourceSnapshot>,
+    },
 }
 
 impl Serialize for StoreAction {
@@ -78,6 +82,11 @@ impl Serialize for StoreAction {
                 "type": "set_applied",
                 "key": resource_key_label(key),
                 "fields": fields,
+            }),
+            Self::ResourcesStored { replace, snapshots } => json!({
+                "type": "resources_stored",
+                "replace": replace,
+                "snapshots": snapshots.iter().map(ResourceSnapshot::to_json).collect::<Vec<_>>(),
             }),
         };
         value.serialize(serializer)

@@ -7,11 +7,17 @@ rust_library(
     name = "harness_lib",
     srcs = [
         "src/actions.rs",
+        "src/backend.rs",
         "src/effects.rs",
+        "src/harness.rs",
         "src/lib.rs",
+        "src/listener.rs",
+        "src/observer.rs",
         "src/reducer.rs",
+        "src/service.rs",
         "src/state.rs",
         "src/state_log.rs",
+        "src/startup.rs",
         "src/store.rs",
     ],
     crate_name = "hue_harness",
@@ -19,8 +25,10 @@ rust_library(
     edition = "2024",
     deps = [
         "//core/libhue:libhue",
+        "//core/tools:tools",
         "//third_party/serde:serde",
         "//third_party/serde_json:serde_json",
+        "//third_party/tokio:tokio",
     ],
 )
 
@@ -34,5 +42,50 @@ rust_test(
         ":harness_lib",
         "//core/libhue:libhue",
         "//third_party/serde_json:serde_json",
+    ],
+)
+
+rust_test(
+    name = "backend_test",
+    srcs = ["tests/backend_test.rs"],
+    compile_data = glob(["tests/fixtures/tls/*"]),
+    crate_name = "backend_test",
+    crate_root = "tests/backend_test.rs",
+    edition = "2024",
+    deps = [
+        ":harness_lib",
+        "//core/libhue:libhue",
+        "//core/tools:tools",
+        "//third_party/ring:ring",
+        "//third_party/rustls:rustls",
+        "//third_party/serde_json:serde_json",
+        "//third_party/tokio:tokio",
+        "//third_party/tokio_rustls:tokio_rustls",
+    ],
+)
+
+rust_test(
+    name = "observer_startup_test",
+    srcs = ["tests/observer_startup_test.rs"],
+    crate_name = "observer_startup_test",
+    crate_root = "tests/observer_startup_test.rs",
+    edition = "2024",
+    deps = [
+        ":harness_lib",
+        "//core/libhue:libhue",
+        "//third_party/serde_json:serde_json",
+        "//third_party/tokio:tokio",
+    ],
+)
+
+rust_test(
+    name = "live_test",
+    srcs = ["tests/live_test.rs"],
+    crate_name = "live_test",
+    crate_root = "tests/live_test.rs",
+    edition = "2024",
+    deps = [
+        ":harness_lib",
+        "//third_party/tokio:tokio",
     ],
 )

@@ -6,9 +6,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::client::HueClient;
 use crate::error::{ErrorCategory, HueError};
+use crate::events::EventResource;
 use crate::models::{
     BridgeResource, GroupedLightResource, LightResource, ResourceEnvelope, ResourceError,
-    ResourceId, ResourceIdentifier, ResourceModel, RoomResource, SceneResource, ZoneResource,
+    ResourceId, ResourceIdentifier, ResourceModel, ResourceType, RoomResource, SceneResource,
+    ZoneResource,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -171,6 +173,60 @@ fn validate_items<T: ResourceModel>(items: &[T], what: &str) -> Result<(), HueEr
 }
 
 impl HueClient {
+    pub async fn all_resources(&self) -> Result<Vec<EventResource>, HueError> {
+        let what = "resource list";
+        let response = self
+            .get("/clip/v2/resource")
+            .await
+            .map_err(|error| map_not_found(error, what))?;
+        let envelope: ResourceEnvelope<EventResource> =
+            decode_envelope(self, response.body(), what)?;
+        map_envelope_errors(self, envelope.errors(), what)?;
+        Ok(envelope.into_data())
+    }
+
+    pub async fn get_resource(
+        &self,
+        resource_type: ResourceType,
+        id: &ResourceId,
+    ) -> Result<EventResource, HueError> {
+        if resource_type == ResourceType::Bridge {
+            return Err(HueError::validation(
+                "bridge resources are fetched with bridge_info",
+            ));
+        }
+        let path = format!(
+            "/clip/v2/resource/{}/{}",
+            resource_type.as_str(),
+            id.as_str()
+        );
+        let what = self.redact(&format!("{} {}", resource_type.as_str(), id.as_str()));
+        let response = self
+            .get(&path)
+            .await
+            .map_err(|error| map_not_found(error, &what))?;
+        let envelope: ResourceEnvelope<EventResource> =
+            decode_envelope(self, response.body(), &what)?;
+        map_envelope_errors(self, envelope.errors(), &what)?;
+        let data = envelope.into_data();
+        if data.len() != 1 {
+            return Err(HueError::protocol(format!(
+                "{what} response contained {} resources",
+                data.len()
+            )));
+        }
+        let resource = data
+            .into_iter()
+            .next()
+            .ok_or_else(|| HueError::not_found(format!("{what} was not found")))?;
+        if resource.resource_type() != resource_type.as_str() || resource.id() != id {
+            return Err(HueError::protocol(format!(
+                "{what} response did not match the requested resource"
+            )));
+        }
+        Ok(resource)
+    }
+
     pub async fn bridge_info(&self) -> Result<BridgeResource, HueError> {
         fetch_single(self, "/clip/v2/resource/bridge", "bridge resource").await
     }

@@ -146,6 +146,22 @@ pub fn reduce(state: &StoreState, action: StoreAction) -> Transition {
                 effects: Vec::new(),
             }
         }
+        StoreAction::ResourcesStored { replace, snapshots } => {
+            let mut next = state.clone();
+            if replace {
+                next.resources.clear();
+                next.fetches.clear();
+            }
+            for snapshot in snapshots {
+                let key = snapshot.key().clone();
+                next.resources.insert(key.clone(), snapshot);
+                next.fetches.remove(&key);
+            }
+            Transition {
+                state: next,
+                effects: Vec::new(),
+            }
+        }
     }
 }
 

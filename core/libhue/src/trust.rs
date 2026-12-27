@@ -134,6 +134,10 @@ impl BridgeTrustConfig {
         &self.fingerprint
     }
 
+    pub fn redact(&self, text: &str) -> String {
+        crate::client::redact_secret(text, self.application_key.secret())
+    }
+
     pub(crate) fn application_key(&self) -> &ApplicationKey {
         &self.application_key
     }

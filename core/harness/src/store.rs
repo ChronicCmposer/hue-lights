@@ -50,6 +50,14 @@ impl Store {
         Self::assemble(Some(effects), Some(logger), Arc::new(SystemClock))
     }
 
+    pub fn with_effects_and_optional_logger(
+        effects: Arc<dyn StoreEffects>,
+        logger: Option<Arc<dyn StateUpdateLogger>>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self::assemble(Some(effects), logger, clock)
+    }
+
     fn assemble(
         effects: Option<Arc<dyn StoreEffects>>,
         logger: Option<Arc<dyn StateUpdateLogger>>,
