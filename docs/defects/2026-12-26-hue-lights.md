@@ -170,3 +170,7 @@ Mirror entries to `/root/dev/hue-lights/.ralph/20261226T235322Z-hue-lights/defec
 ## Phase L10 — `libhue` SSE event stream client — 2026-12-27
 
 No defects found. Checked incremental SSE parser robustness (split chunks, CRLF/CR, BOM, comments/keepalives, multiline data, event/id fields), malformed-frame protocol errors without panic, typed add/update/delete event and resource decoding, bounded line/data/pending-frame buffers, caller-owned reconnect/cancellation and clean drop with no internal tasks or channels, streaming client TLS/app-key auth reuse and redacted errors/Debug output, opt-in live smoke gating, comment-free sources, ownership/modes (`999:992`, files `0660`), focused libhue tests, lints, and `bazel run //tools:verify`.
+
+## Phase L11 — `core/tools` backend trait and read tools — 2026-12-27
+
+No defects found. Checked tool contract names and strict JSON Schemas (object-only, `additionalProperties: false`, ID length/character rules), stable success/error envelopes and `HueError` category mapping, no secret/argument-value echoing in validation errors or logs, malformed JSON/value handling without panic, `HueBackend` boundary simplicity/object safety and no state-store/framework dependency, serializable `GroupView`/`GroupKind` shape, comment-free sources, ownership/modes (`999:992`, files `0660`), focused `//core/tools/...` tests, lints, and `bazel run //tools:verify`.

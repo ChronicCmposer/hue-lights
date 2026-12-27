@@ -1,0 +1,35 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+rust_library(
+    name = "tools",
+    srcs = [
+        "src/backend.rs",
+        "src/lib.rs",
+        "src/read_tools.rs",
+        "src/schema.rs",
+    ],
+    crate_name = "hue_tools",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    deps = [
+        "//core/libhue:libhue",
+        "//third_party/serde:serde",
+        "//third_party/serde_json:serde_json",
+    ],
+)
+
+rust_test(
+    name = "read_tools_test",
+    srcs = ["tests/read_tools_test.rs"],
+    crate_name = "read_tools_test",
+    crate_root = "tests/read_tools_test.rs",
+    edition = "2024",
+    deps = [
+        ":tools",
+        "//core/libhue:libhue",
+        "//third_party/serde_json:serde_json",
+    ],
+)

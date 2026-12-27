@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use crate::client::HueClient;
 use crate::error::{ErrorCategory, HueError};
@@ -10,7 +11,8 @@ use crate::models::{
     ResourceId, ResourceIdentifier, ResourceModel, RoomResource, SceneResource, ZoneResource,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum GroupKind {
     Room,
     Zone,
@@ -31,7 +33,7 @@ impl fmt::Display for GroupKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GroupView {
     id: ResourceId,
     kind: GroupKind,
