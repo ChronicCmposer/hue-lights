@@ -485,3 +485,4 @@ Git and release rules:
 - Phase H5 and any release push require explicit user approval. Do not treat a local build as a published release pin.
 - Do not introduce Cargo, rustup, host `tar`, `unzip`, `patch`, or shell scripts in Bazel actions; overlays must carry every `build.rs` replacement and native build definition.
 - Keep the `hue-lights` and `harness` defect logs current at the end of every phase; an open Critical or High defect blocks the next phase.
+- 2026-12-27: Startup snapshot simplified per user request: `core/harness/src/host/snapshot.rs` now emits only `id` and JSON-escaped `name` for every light and group (state, brightness, color, kind, and member lists removed); README/host tests updated and passing (`L15-02`).

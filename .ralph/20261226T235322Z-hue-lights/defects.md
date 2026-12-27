@@ -293,3 +293,13 @@ No other defects found. Checked all new and changed files in both repositories f
 - Evidence: `hue-harness` failed at startup after bridge seed with `startup snapshot failed: protocol: cached grouped_light 04fff3e8-d034-4e98-82d4-317bc09a2cef could not be decoded`. A live `GET /clip/v2/resource` showed all 21 grouped lights return `"color": {}` and `"color_temperature": {}`; `GroupedLightResource` decoded the optional `color` field as `Option<ColorState>` and failed because `ColorState::xy` is required. Fixed with `deserialize_optional_state` on optional read-model state fields in `LightResource`, `GroupedLightResource`, and `SceneActionState`, treating only empty objects as `None`; added `//core/libhue:models_test` `empty_optional_state_objects_decode_as_absent` and `//core/harness:store_test` `grouped_light_empty_optional_state_objects_decode_in_store_selectors`. `bazel test //core/libhue/... //core/tools/... //core/harness/... //tools/... --jobs=1 --nocache_test_results --test_output=errors` passes 28/28.
 - Description: The typed read model did not tolerate optional state objects that a real Hue bridge serializes as empty objects for unsupported capabilities, so the seeded cache could not be decoded into a startup snapshot.
 - Resolution or next step: Added the read-model deserializer in `core/libhue/src/models.rs`, documented empty optional state handling in `core/libhue/README.md`, and added regression coverage; mutation request state models remain strict and still reject empty nested objects.
+
+## Startup snapshot simplification — 2026-12-27
+
+### L15-02
+- Severity: Low
+- Category: Startup snapshot / context verbosity
+- Status: fixed
+- Evidence: The startup seed listed light state (`on`, brightness, color) and group kind/member/state fields, making the initial context unnecessarily verbose. `build_snapshot` now emits only `id` and JSON-escaped `name` for lights and groups; `//core/harness:host_test` and `//core/harness:host_binary_test` pass 2/2 after updating the expected snapshot and assertions, and the host binary assertions reject `kind=`, `members=`, and `on=` in the seed.
+- Description: The initial light and group seed included per-resource configuration and state details beyond the IDs and names needed to orient the model.
+- Resolution or next step: Reduced `core/harness/src/host/snapshot.rs` to ID/name entries, updated `core/harness/README.md`, host tests, binary tests, and the startup-snapshot note in the plan.
