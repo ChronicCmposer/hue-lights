@@ -79,6 +79,42 @@ impl HueBackend for FakeBackend {
         self.read(self.light.clone())
     }
 
+    fn bridge_info_fresh(
+        &self,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<BridgeResource>> {
+        *self.last_fresh.lock().expect("fresh lock") = Some((fresh, max_age_ms));
+        self.bridge_info()
+    }
+
+    fn list_lights_fresh(
+        &self,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<Vec<LightResource>>> {
+        *self.last_fresh.lock().expect("fresh lock") = Some((fresh, max_age_ms));
+        self.list_lights()
+    }
+
+    fn list_groups_fresh(
+        &self,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<Vec<GroupView>>> {
+        *self.last_fresh.lock().expect("fresh lock") = Some((fresh, max_age_ms));
+        self.list_groups()
+    }
+
+    fn list_scenes_fresh(
+        &self,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<Vec<SceneResource>>> {
+        *self.last_fresh.lock().expect("fresh lock") = Some((fresh, max_age_ms));
+        self.list_scenes()
+    }
+
     fn get_light_fresh(
         &self,
         id: &ResourceId,
@@ -197,6 +233,14 @@ fn light_fixture(id: &str, on: bool, extra: Value) -> LightResource {
         }
     }
     serde_json::from_value(value).expect("light fixture")
+}
+
+fn full_light_json(light: &LightResource) -> Value {
+    let mut value = serde_json::to_value(light).expect("light json");
+    if let Some(mode) = light.color_mode() {
+        value["color_mode"] = json!(mode);
+    }
+    value
 }
 
 fn sample_light(id: &str) -> LightResource {
@@ -385,18 +429,29 @@ fn tool_definitions_match_argument_requirements() {
             .expect("properties object");
         match definition.name() {
             BRIDGE_INFO_TOOL => {
-                assert!(properties.is_empty());
+                assert_eq!(properties.len(), 2);
+                assert_eq!(properties["fresh"]["type"], "boolean");
+                assert_eq!(properties["max_age_ms"]["type"], "integer");
+                assert_eq!(properties["max_age_ms"]["maximum"], json!(u32::MAX));
                 assert!(parameters.get("required").is_none());
             }
             LIST_LIGHTS_TOOL => {
-                assert_eq!(properties.len(), 2);
+                assert_eq!(properties.len(), 5);
                 assert_eq!(properties["on"]["type"], "boolean");
                 assert_eq!(properties["detail"]["type"], "boolean");
+                assert_eq!(properties["ids"]["type"], "array");
+                assert_eq!(properties["ids"]["maxItems"], json!(64));
+                assert_eq!(properties["ids"]["uniqueItems"], json!(true));
+                assert_eq!(properties["fresh"]["type"], "boolean");
+                assert_eq!(properties["max_age_ms"]["type"], "integer");
                 assert!(parameters.get("required").is_none());
             }
             LIST_GROUPS_TOOL | LIST_SCENES_TOOL => {
-                assert_eq!(properties.len(), 1);
+                assert_eq!(properties.len(), 4);
                 assert_eq!(properties["detail"]["type"], "boolean");
+                assert_eq!(properties["ids"]["type"], "array");
+                assert_eq!(properties["fresh"]["type"], "boolean");
+                assert_eq!(properties["max_age_ms"]["type"], "integer");
                 assert!(parameters.get("required").is_none());
             }
             GET_LIGHT_TOOL | GET_GROUP_TOOL => {
@@ -624,9 +679,59 @@ fn list_lights_detail_returns_full_shape() {
     assert_eq!(
         value,
         cache_result(json!({
-            "lights": serde_json::to_value(&lights).expect("lights json"),
+            "lights": [
+                full_light_json(&lights[0]),
+                full_light_json(&lights[1]),
+            ],
         }))
     );
+}
+
+#[test]
+fn list_tools_filter_by_ids_and_validate_id_lists() {
+    let mut backend = FakeBackend::new();
+    backend.lights = Ok(vec![sample_light("light-1"), sample_light("light-2")]);
+    let lights = assert_success(&execute_tool(
+        &backend,
+        LIST_LIGHTS_TOOL,
+        &json!({"ids": ["light-2"]}),
+    ));
+    assert_eq!(lights["result"]["lights"].as_array().expect("rows").len(), 1);
+    assert_eq!(lights["result"]["lights"][0]["id"], "light-2");
+    let detailed = assert_success(&execute_tool(
+        &backend,
+        LIST_LIGHTS_TOOL,
+        &json!({"ids": ["light-1"], "detail": true}),
+    ));
+    assert_eq!(detailed["result"]["lights"].as_array().expect("rows").len(), 1);
+    assert_eq!(detailed["result"]["lights"][0]["id"], "light-1");
+    let groups = assert_success(&execute_tool(
+        &backend,
+        LIST_GROUPS_TOOL,
+        &json!({"ids": ["room-1"]}),
+    ));
+    assert_eq!(groups["result"]["groups"].as_array().expect("rows").len(), 1);
+    assert_eq!(groups["result"]["groups"][0]["id"], "room-1");
+    let scenes = assert_success(&execute_tool(
+        &backend,
+        LIST_SCENES_TOOL,
+        &json!({"ids": ["scene-1"]}),
+    ));
+    assert_eq!(scenes["result"]["scenes"].as_array().expect("rows").len(), 1);
+    assert_eq!(scenes["result"]["scenes"][0]["id"], "scene-1");
+
+    for bad in [
+        json!({"ids": []}),
+        json!({"ids": ["light-1", "light-1"]}),
+        json!({"ids": ["bad id with spaces"]}),
+        json!({"ids": "light-1"}),
+        json!({"ids": ["light-1", 2]}),
+        json!({"ids": ["light-unknown"]}),
+    ] {
+        let outcome = execute_tool(&backend, LIST_LIGHTS_TOOL, &bad);
+        assert_eq!(outcome.error_category(), Some("validation"));
+        assert!(!outcome.content().contains("bad id with spaces"));
+    }
 }
 
 #[test]
@@ -822,7 +927,7 @@ fn get_light_forwards_validated_id_and_returns_full_light_with_metadata() {
     assert_eq!(
         outcome_json(&outcome),
         cache_result(json!({
-            "light": serde_json::to_value(sample_light("light-1")).expect("light json"),
+            "light": full_light_json(&sample_light("light-1")),
         }))
     );
     assert_eq!(backend.calls(), vec!["get_light:light-1"]);
@@ -969,6 +1074,32 @@ fn get_read_tools_forward_freshness_controls_and_reject_unknown_ones() {
         *backend.last_fresh.lock().expect("fresh lock"),
         Some((false, Some(0)))
     );
+    for (tool, args, expected) in [
+        (
+            BRIDGE_INFO_TOOL,
+            json!({"fresh": true, "max_age_ms": 250}),
+            (true, Some(250)),
+        ),
+        (
+            LIST_LIGHTS_TOOL,
+            json!({"fresh": true}),
+            (true, None),
+        ),
+        (
+            LIST_GROUPS_TOOL,
+            json!({"max_age_ms": 500}),
+            (false, Some(500)),
+        ),
+        (
+            LIST_SCENES_TOOL,
+            json!({"fresh": false}),
+            (false, None),
+        ),
+    ] {
+        let outcome = execute_tool(&backend, tool, &args);
+        assert_success(&outcome);
+        assert_eq!(*backend.last_fresh.lock().expect("fresh lock"), Some(expected));
+    }
     for bad in [
         json!({"id": "light-1", "fresh": "yes"}),
         json!({"id": "light-1", "max_age_ms": -1}),

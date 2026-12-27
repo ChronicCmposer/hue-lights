@@ -1,6 +1,6 @@
 ---
-status: in-progress
-phase: 5
+status: complete
+phase: 6
 updated: 2026-12-27
 ---
 
@@ -67,7 +67,7 @@ Git and release rules:
 - [x] F2.4 Add tests for default-on verification, `verify: false`, custom `poll_ms`/`max_ms`, long-duration default `max_ms` scaling, one shared deadline, attempt cap, `confirmed_at`, and timeout when the poll window expires.
 - [x] F2.5 Update both package READMEs for the `verify` argument, defaults, scaling rule, and response fields.
 - [x] F2.6 Verify: `bazel build //core/... --jobs=1` and `bazel test //core/tools:mutation_tools_test //core/harness:backend_test //core/harness:store_test //core/harness:e2e_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] F2.7 Review and log defects (`F2-NN`); commit locally.
+- [x] F2.7 Review and log defects (`F2-NN`); commit locally.
 
 ### Phase F3: Read freshness, advancing `as_of`, and live-read controls
 
@@ -76,8 +76,8 @@ Git and release rules:
 - [x] F3.3 Add `fresh: true` and `max_age_ms` (non-negative integer) to read tools (`hue_list_lights`, `hue_get_light`, `hue_list_groups`, `hue_get_group`, `hue_list_scenes`, `hue_bridge_info`) with strict schema validation: `fresh: true` forces a live refresh/fetch before returning; `max_age_ms` forces it when the returned snapshots are older than the threshold; both together is a validation error or `fresh` wins, decided in the task and documented. Update `HueBackend` read methods so the forced fetch goes through the same bounded live-fetch path.
 - [x] F3.4 Add tests for advancing `as_of`, per-resource source/stale, mixed live/cache lists, forced `fresh`, `max_age_ms` below and above snapshot age, invalid arguments, and deterministic timestamps with the injected clock.
 - [x] F3.5 Update both package READMEs for freshness fields and read controls, replacing the previous `fresh_within_ms`-excluded note.
-- [ ] F3.6 Verify: `bazel build //core/... --jobs=1` and `bazel test //core/tools:read_tools_test //core/tools:mutation_tools_test //core/harness:backend_test //core/harness:store_test //core/harness:e2e_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] F3.7 Review and log defects (`F3-NN`); commit locally.
+- [x] F3.6 Verify: `bazel build //core/... --jobs=1` and `bazel test //core/tools:read_tools_test //core/tools:mutation_tools_test //core/harness:backend_test //core/harness:store_test //core/harness:e2e_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
+- [x] F3.7 Review and log defects (`F3-NN`); commit locally.
 
 ### Phase F4: Transition state, color mode, and transition documentation
 
@@ -86,10 +86,10 @@ Git and release rules:
 - [x] F4.3 Surface transition state on reads: compact light and group rows include `dimming` current/target (when known), `dynamics` status plus duration/started/ends/remaining derived from the injected clock and observed writes where the bridge does not supply them, `min_dim_level`, and `color_mode`; full rows (`hue_get_*`, `detail: true`) include the same information. Never emit null optional fields.
 - [x] F4.4 Document the group-versus-member reporting asymmetry (grouped light may report interpolated brightness while member lights report the target) in tool descriptions and READMEs, and verify the exact behavior from fixtures or opt-in live output before stating it. Document the transition cancel rule from verified bridge behavior; do not add a `dynamics.cancel` field unless the evidence shows CLIP v2 supports it.
 - [x] F4.5 Document the brightness clamping/rounding rule and that brightness is the 0–100 percentage (`min_dim_level` varies per model), noting there is no separate raw unit in CLIP v2.
-- [ ] F4.6 Add hermetic fixture tests for the new read fields on compact and detailed rows, transition state derivation with the injected clock, absent-field omission, `color_mode`, and tool-description/README assertions where testable.
-- [ ] F4.7 Update both package READMEs.
-- [ ] F4.8 Verify: `bazel build //core/... --jobs=1` and `bazel test //core/libhue:models_test //core/libhue:client_test //core/tools:read_tools_test //core/tools:mutation_tools_test //core/harness:backend_test //core/harness:store_test //core/harness:e2e_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] F4.9 Review and log defects (`F4-NN`); commit locally.
+- [x] F4.6 Add hermetic fixture tests for the new read fields on compact and detailed rows, transition state derivation with the injected clock, absent-field omission, `color_mode`, and tool-description/README assertions where testable.
+- [x] F4.7 Update both package READMEs.
+- [x] F4.8 Verify: `bazel build //core/... --jobs=1` and `bazel test //core/libhue:models_test //core/libhue:client_test //core/tools:read_tools_test //core/tools:mutation_tools_test //core/harness:backend_test //core/harness:store_test //core/harness:e2e_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
+- [x] F4.9 Review and log defects (`F4-NN`); commit locally.
 
 ### Phase F5: List `ids` filter, bridge time evidence, and remaining small friction
 
@@ -99,14 +99,14 @@ Git and release rules:
 - [x] F5.4 Add tests for `ids` filtering, validation errors without rejected-value echo, snapshot coherence, and the bridge-time or documented-limitation behavior.
 - [x] F5.5 Update both package READMEs.
 - [x] F5.6 Verify: `bazel build //core/... --jobs=1` and `bazel test //core/tools:read_tools_test //core/tools:mutation_tools_test //core/harness:backend_test //core/harness:e2e_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] F5.7 Review and log defects (`F5-NN`); commit locally.
+- [x] F5.7 Review and log defects (`F5-NN`); commit locally.
 
 ### Phase F6: Documentation, final audit, and completion
 
-- [ ] F6.1 Update `core/tools/README.md`, `core/harness/README.md`, `core/libhue/README.md` if changed, and plan notes for the final tool surface, schemas, statuses, reasons, freshness controls, transition fields, and known limitations.
-- [ ] F6.2 Audit changed files for comments, `WORKSPACE`, secret literals, ownership `999:992`, directories `0770`, files `0660`, and unrelated edits.
-- [ ] F6.3 Run final verification: `bazel build //... --jobs=1`, `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors`, and `bazel run //tools:verify --jobs=1`.
-- [ ] F6.4 Review the complete diff and defect logs, classify remaining defects, mark the plan complete only when no open Critical or High defects remain, and commit locally without pushing, tagging, publishing, or deploying.
+- [x] F6.1 Update `core/tools/README.md`, `core/harness/README.md`, `core/libhue/README.md` if changed, and plan notes for the final tool surface, schemas, statuses, reasons, freshness controls, transition fields, and known limitations.
+- [x] F6.2 Audit changed files for comments, `WORKSPACE`, secret literals, ownership `999:992`, directories `0770`, files `0660`, and unrelated edits.
+- [x] F6.3 Run final verification: `bazel build //... --jobs=1`, `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors`, and `bazel run //tools:verify --jobs=1`.
+- [x] F6.4 Review the complete diff and defect logs, classify remaining defects, mark the plan complete only when no open Critical or High defects remain, and commit locally without pushing, tagging, publishing, or deploying.
 
 ## Notes
 
@@ -114,7 +114,8 @@ Git and release rules:
 - Phases run F1 through F6 in sequence; each ends with its verification commands, review, defect log entries (`F<phase>-NN`), and a local commit.
 - Hermetic tests use committed fixtures, loopback mock bridge/model servers, injected clocks, injected sleepers, and injectable timeouts. Opt-in live checks stay excluded from the default gate.
 - Existing tool names and fields are preserved; new fields and arguments are additive except the accepted-but-unverified write envelope rule, which the user approved.
-- Phase F5 gate: passed 2026-12-27. Read models expose optional `dynamics` on lights/grouped lights, compact rows include `min_dim_level`, derived `color_mode`, and `dynamics` fields, tool descriptions document grouped-vs-member transition asymmetry, and no transition estimates or timestamps are invented. `bazel build //core/... --jobs=1` succeeded; focused tests including libhue and comment lints pass. Review found and fixed F5-01; no open Critical or High defect.
+- Phase F6 gate: passed 2026-12-27. Documentation matches the implemented surface: all read tools accept `fresh`/`max_age_ms`; list tools accept bounded unique `ids`; compact and detailed rows expose `min_dim_level`, `color_mode`, and `dynamics`; grouped-vs-member asymmetry, brightness scaling, absent cancel field, and bridge clock limitation are documented. Audit confirmed comment-free changed sources, no `WORKSPACE`, no secret literals, ownership `999:992`, directories `0770`, files `0660`. Final verification passed: `bazel build //... --jobs=1`, `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors` (124/124), and `bazel run //tools:verify --jobs=1`. Review found and fixed F6-01; no open Critical or High defect. Plan complete.
+- Phase F4/F5 gate: passed 2026-12-27. Read models expose optional `dynamics` on lights/grouped lights; compact and detailed rows include `min_dim_level`, derived `color_mode`, and `dynamics`; tool descriptions document grouped-vs-member transition asymmetry and grouped-light off-member skipping; brightness 0-100 scaling, no separate raw unit, no cancel field, and no bridge clock (`time_zone` only, so `written_at` is harness time) are documented; no transition estimates or timestamps are invented. List tools accept a bounded unique `ids` filter with validation errors that do not echo rejected values, and all read tools accept `fresh`/`max_age_ms`. `bazel build //core/... --jobs=1` succeeded; focused tests including libhue and comment lints pass. Review found and fixed F5-01; no open Critical or High defect.
 - Phase F4 gate: passed 2026-12-27. `fresh: true` and `max_age_ms` are accepted on `hue_get_light` and `hue_get_group`, forwarded through backend freshness methods, serve young cache, and trigger live reads for forced, expired, or missing snapshots. `fresh_within_ms` remains rejected. `bazel build //core/... --jobs=1` succeeded; focused tests and comment lints pass. Review found and fixed F4-01; no open Critical or High defect.
 - Phase F3 gate: passed 2026-12-27. Read `as_of` now uses the newest contributing snapshot timestamp so grouped reads advance when grouped-light state changes; every read row and single-resource object carries per-resource `source`, `as_of`, and `stale`, with `stale` flagging rows older than the newest row in the same result. `bazel build //core/... --jobs=1` succeeded; focused tests and comment lints pass. Review found and fixed F3-01; no open Critical or High defect.
 - Phase F2 gate: passed 2026-12-27. Write tools accept `verify` (boolean or bounded `poll_ms`/`max_ms` window), default to 500 ms polls over a 5000 ms window scaled by write duration, return `verification_attempts` and `confirmed_at`, and use injected-clock-free monotonic boundary timing with an injectable confirmation sleeper. `bazel build //core/... --jobs=1` succeeded; focused tests and comment lints pass. Review found and fixed F2-01 and F2-02; no open Critical or High defect.

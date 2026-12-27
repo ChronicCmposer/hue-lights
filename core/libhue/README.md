@@ -91,7 +91,11 @@ bridge errors into `HueError`, and map missing resources to `not_found`.
 Resource IDs are 1 to 128 ASCII alphanumeric, `-`, or `_` characters. Optional
 read-model state fields decode an empty object (`{}`) as absent (`None`), so
 grouped lights that expose no color or color-temperature state still decode;
-non-empty malformed state objects remain errors.
+non-empty malformed state objects remain errors. `LightResource` and
+`GroupedLightResource` expose optional read `dynamics` (`status`, `speed`,
+`duration`) and derive `color_mode` (`xy` or `color_temperature` from color
+presence and `color_temperature.mirek_valid`). The bridge resource carries only
+`time_zone`, not an absolute clock timestamp.
 
 ### Mutation methods
 

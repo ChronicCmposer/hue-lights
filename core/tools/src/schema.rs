@@ -116,14 +116,6 @@ fn variant_names<'a, T>(variants: &'a [(&'a str, T)]) -> Vec<&'a str> {
     variants.iter().map(|(name, _)| *name).collect()
 }
 
-fn no_arguments_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {},
-        "additionalProperties": false,
-    })
-}
-
 fn list_lights_arguments_schema() -> Value {
     json!({
         "type": "object",
@@ -135,6 +127,17 @@ fn list_lights_arguments_schema() -> Value {
             "detail": {
                 "type": "boolean",
                 "description": "Return full light resources instead of compact rows.",
+            },
+            "ids": ids_property("Return only lights whose resource ID is in this list."),
+            "fresh": {
+                "type": "boolean",
+                "description": "Force a live read instead of serving cached state.",
+            },
+            "max_age_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": u32::MAX,
+                "description": "Allow cached state at most this old; older or missing snapshots trigger a live read.",
             },
         },
         "additionalProperties": false,
@@ -149,6 +152,17 @@ fn list_detail_arguments_schema(description: &str) -> Value {
                 "type": "boolean",
                 "description": description,
             },
+            "ids": ids_property("Return only rows whose resource ID is in this list."),
+            "fresh": {
+                "type": "boolean",
+                "description": "Force a live read instead of serving cached state.",
+            },
+            "max_age_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": u32::MAX,
+                "description": "Allow cached state at most this old; older or missing snapshots trigger a live read.",
+            },
         },
         "additionalProperties": false,
     })
@@ -161,6 +175,36 @@ fn id_property(description: &str) -> Value {
         "minLength": 1,
         "maxLength": MAX_RESOURCE_ID_LEN,
         "pattern": "^[A-Za-z0-9_-]+$",
+    })
+}
+
+fn ids_property(description: &str) -> Value {
+    json!({
+        "type": "array",
+        "description": description,
+        "minItems": 1,
+        "maxItems": 64,
+        "uniqueItems": true,
+        "items": id_property("A Hue resource ID."),
+    })
+}
+
+fn freshness_only_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "fresh": {
+                "type": "boolean",
+                "description": "Force a live read instead of serving cached state.",
+            },
+            "max_age_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": u32::MAX,
+                "description": "Allow cached state at most this old; older or missing snapshots trigger a live read.",
+            },
+        },
+        "additionalProperties": false,
     })
 }
 
@@ -635,12 +679,12 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition::new(
             BRIDGE_INFO_TOOL,
-            "Get Hue bridge metadata such as bridge ID, owner, and time zone.",
-            no_arguments_schema(),
+            "Get Hue bridge metadata such as bridge ID, owner, and time zone. Set fresh true or max_age_ms to force or bound a live read.",
+            freshness_only_schema(),
         ),
         ToolDefinition::new(
             LIST_LIGHTS_TOOL,
-            "List Hue lights as compact rows (id, name, on, brightness, and present color fields); set detail true for full resources; optional on filter.",
+            "List Hue lights as compact rows (id, name, on, brightness, min_dim_level, color_mode, dynamics, and present color fields); set detail true for full resources; optional on and ids filters; fresh/max_age_ms force or bound a live read.",
             list_lights_arguments_schema(),
         ),
         ToolDefinition::new(
@@ -660,7 +704,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::new(
             LIST_GROUPS_TOOL,
-            "List unified Hue rooms and zones as compact rows (id, name, kind, grouped_light_id, on, brightness, min_dim_level, color_mode, dynamics); set detail true for full groups. During transitions Hue may report interpolated brightness on the grouped light while member lights report target brightness; grouped_light writes skip member lights that are off.",
+            "List unified Hue rooms and zones as compact rows (id, name, kind, grouped_light_id, on, brightness, min_dim_level, color_mode, dynamics); set detail true for full groups; optional ids filter; fresh/max_age_ms force or bound a live read. During transitions Hue may report interpolated brightness on the grouped light while member lights report target brightness; grouped_light writes skip member lights that are off.",
             list_detail_arguments_schema(
                 "Return full group views instead of compact rows.",
             ),
@@ -682,7 +726,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::new(
             LIST_SCENES_TOOL,
-            "List Hue scenes as compact rows (id, name, group_id); set detail true for full scene resources.",
+            "List Hue scenes as compact rows (id, name, group_id); set detail true for full scene resources; optional ids filter; fresh/max_age_ms force or bound a live read.",
             list_detail_arguments_schema(
                 "Return full scene resources instead of compact rows.",
             ),

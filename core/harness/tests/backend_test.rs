@@ -2240,6 +2240,17 @@ fn fresh_light_and_group_reads_force_live_fetches_and_report_live_source() {
             .map(|dimming| dimming.brightness()),
         Some(88.0)
     );
+    let list = backend
+        .list_lights_fresh(true, None)
+        .expect("fresh list");
+    assert_eq!(list.source(), HueReadSource::Live);
+    assert_eq!(
+        list.value()
+            .first()
+            .and_then(|light| light.dimming())
+            .map(|dimming| dimming.brightness()),
+        Some(77.0)
+    );
     harness.shutdown().expect("shutdown");
     server.stop();
 }

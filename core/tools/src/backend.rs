@@ -861,7 +861,25 @@ impl SceneRecallResult {
 pub trait HueBackend: Send + Sync {
     fn bridge_info(&self) -> HueResult<HueReadResult<BridgeResource>>;
 
+    fn bridge_info_fresh(
+        &self,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<BridgeResource>> {
+        let _ = (fresh, max_age_ms);
+        self.bridge_info()
+    }
+
     fn list_lights(&self) -> HueResult<HueReadResult<Vec<LightResource>>>;
+
+    fn list_lights_fresh(
+        &self,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<Vec<LightResource>>> {
+        let _ = (fresh, max_age_ms);
+        self.list_lights()
+    }
 
     fn get_light(&self, id: &ResourceId) -> HueResult<HueReadResult<LightResource>>;
 
@@ -877,6 +895,15 @@ pub trait HueBackend: Send + Sync {
 
     fn list_groups(&self) -> HueResult<HueReadResult<Vec<GroupView>>>;
 
+    fn list_groups_fresh(
+        &self,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<Vec<GroupView>>> {
+        let _ = (fresh, max_age_ms);
+        self.list_groups()
+    }
+
     fn get_group(&self, id: &ResourceId) -> HueResult<HueReadResult<GroupView>>;
 
     fn get_group_fresh(
@@ -890,6 +917,15 @@ pub trait HueBackend: Send + Sync {
     }
 
     fn list_scenes(&self) -> HueResult<HueReadResult<Vec<SceneResource>>>;
+
+    fn list_scenes_fresh(
+        &self,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<Vec<SceneResource>>> {
+        let _ = (fresh, max_age_ms);
+        self.list_scenes()
+    }
 
     fn set_light(
         &self,

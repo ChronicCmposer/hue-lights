@@ -1,13 +1,13 @@
 pub use crate::execute::{execute_tool, execute_tool_json};
 pub use crate::outcome::ToolOutcome;
 
-use libhue::{BridgeResource, GroupView, LightResource, SceneResource};
+use libhue::{BridgeResource, GroupView, LightResource, ResourceId, SceneResource};
 use serde::Serialize;
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::arguments::{
-    as_u32, id_field, object, optional_bool_field, reject_unknown_fields,
+    as_array, as_string, as_u32, id_field, object, optional_bool_field, reject_unknown_fields,
 };
 use crate::backend::{Freshness, HueBackend, HueReadSource};
 use crate::outcome::{ToolFailure, serialize_payload};
@@ -166,15 +166,13 @@ pub(crate) fn dispatch(
     }
 }
 
-fn no_arguments(arguments: &Value) -> Result<(), ToolFailure> {
-    let map = object(arguments)?;
-    reject_unknown_fields(map, &[], "")
-}
-
 fn bridge_info(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
-    no_arguments(arguments)?;
+    let map = object(arguments)?;
+    reject_unknown_fields(map, &["fresh", "max_age_ms"], "")?;
+    let fresh = optional_bool_field(map, "fresh")?.unwrap_or(false);
+    let max_age_ms = optional_max_age_ms(map)?;
     let (bridge, source, as_of, freshness) = backend
-        .bridge_info()
+        .bridge_info_fresh(fresh, max_age_ms)
         .map_err(ToolFailure::hue)?
         .into_parts();
     let body = serialize_payload(&BridgePayload {
@@ -187,23 +185,36 @@ fn bridge_info(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, Too
 
 fn list_lights(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
     let map = object(arguments)?;
-    reject_unknown_fields(map, &["on", "detail"], "")?;
+    reject_unknown_fields(
+        map,
+        &["on", "detail", "ids", "fresh", "max_age_ms"],
+        "",
+    )?;
     let on = optional_bool_field(map, "on")?;
     let detail = optional_bool_field(map, "detail")?.unwrap_or(false);
+    let ids = optional_ids(map)?;
+    let fresh = optional_bool_field(map, "fresh")?.unwrap_or(false);
+    let max_age_ms = optional_max_age_ms(map)?;
     let (lights, source, as_of, freshness) = backend
-        .list_lights()
+        .list_lights_fresh(fresh, max_age_ms)
         .map_err(ToolFailure::hue)?
         .into_parts();
+    let lights = filter_by_ids(lights, ids.as_deref(), |light| light.id().as_str())?;
     let filtered: Vec<LightResource> = lights
         .into_iter()
         .filter(|light| on.map_or(true, |wanted| light.on().on() == wanted))
         .collect();
     if detail {
-        let body = serialize_payload(&LightsPayload {
+        let mut body = serialize_payload(&LightsPayload {
             lights: &filtered,
             source,
             as_of: &as_of,
         })?;
+        if let Some(rows) = body.get_mut("lights").and_then(Value::as_array_mut) {
+            for row in rows {
+                attach_resource_color_mode(row);
+            }
+        }
         return Ok(attach_row_freshness(body, "lights", &freshness));
     }
     let rows = filtered.iter().map(compact_light).collect();
@@ -264,28 +275,40 @@ fn get_light(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolF
         .get_light_fresh(&id, fresh, max_age_ms)
         .map_err(ToolFailure::hue)?
         .into_parts();
-    let body = serialize_payload(&LightPayload {
+    let mut body = serialize_payload(&LightPayload {
         light: &light,
         source,
         as_of: &as_of,
     })?;
+    if let Some(light) = body.get_mut("light") {
+        attach_resource_color_mode(light);
+    }
     Ok(attach_single_freshness(body, "light", &freshness))
 }
 
 fn list_groups(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
     let map = object(arguments)?;
-    reject_unknown_fields(map, &["detail"], "")?;
+    reject_unknown_fields(map, &["detail", "ids", "fresh", "max_age_ms"], "")?;
     let detail = optional_bool_field(map, "detail")?.unwrap_or(false);
+    let ids = optional_ids(map)?;
+    let fresh = optional_bool_field(map, "fresh")?.unwrap_or(false);
+    let max_age_ms = optional_max_age_ms(map)?;
     let (groups, source, as_of, freshness) = backend
-        .list_groups()
+        .list_groups_fresh(fresh, max_age_ms)
         .map_err(ToolFailure::hue)?
         .into_parts();
+    let groups = filter_by_ids(groups, ids.as_deref(), |group| group.id().as_str())?;
     if detail {
-        let body = serialize_payload(&GroupsPayload {
+        let mut body = serialize_payload(&GroupsPayload {
             groups: &groups,
             source,
             as_of: &as_of,
         })?;
+        if let Some(rows) = body.get_mut("groups").and_then(Value::as_array_mut) {
+            for row in rows {
+                attach_group_color_mode(row);
+            }
+        }
         return Ok(attach_row_freshness(body, "groups", &freshness));
     }
     let rows = groups.iter().map(compact_group).collect();
@@ -328,22 +351,29 @@ fn get_group(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolF
         .get_group_fresh(&id, fresh, max_age_ms)
         .map_err(ToolFailure::hue)?
         .into_parts();
-    let body = serialize_payload(&GroupPayload {
+    let mut body = serialize_payload(&GroupPayload {
         group: &group,
         source,
         as_of: &as_of,
     })?;
+    if let Some(group) = body.get_mut("group") {
+        attach_group_color_mode(group);
+    }
     Ok(attach_single_freshness(body, "group", &freshness))
 }
 
 fn list_scenes(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
     let map = object(arguments)?;
-    reject_unknown_fields(map, &["detail"], "")?;
+    reject_unknown_fields(map, &["detail", "ids", "fresh", "max_age_ms"], "")?;
     let detail = optional_bool_field(map, "detail")?.unwrap_or(false);
+    let ids = optional_ids(map)?;
+    let fresh = optional_bool_field(map, "fresh")?.unwrap_or(false);
+    let max_age_ms = optional_max_age_ms(map)?;
     let (scenes, source, as_of, freshness) = backend
-        .list_scenes()
+        .list_scenes_fresh(fresh, max_age_ms)
         .map_err(ToolFailure::hue)?
         .into_parts();
+    let scenes = filter_by_ids(scenes, ids.as_deref(), |scene| scene.id().as_str())?;
     if detail {
         let body = serialize_payload(&ScenesPayload {
             scenes: &scenes,
@@ -366,6 +396,46 @@ fn compact_scene(scene: &SceneResource) -> CompactScene {
         id: scene.id().as_str().to_owned(),
         name: scene.metadata().name().to_owned(),
         group_id: scene.group().rid().as_str().to_owned(),
+    }
+}
+
+fn derive_color_mode_from_value(value: &Value) -> Option<&'static str> {
+    let object = value.as_object()?;
+    let color_present = object
+        .get("color")
+        .and_then(Value::as_object)
+        .map(|color| !color.is_empty())
+        .unwrap_or(false);
+    let temperature = object
+        .get("color_temperature")
+        .and_then(Value::as_object)
+        .filter(|temperature| !temperature.is_empty());
+    let temperature_valid = temperature
+        .and_then(|temperature| temperature.get("mirek_valid"))
+        .and_then(Value::as_bool);
+    if temperature_valid == Some(true) {
+        return Some("color_temperature");
+    }
+    if color_present {
+        return Some("xy");
+    }
+    if temperature.is_some() {
+        return Some("color_temperature");
+    }
+    None
+}
+
+fn attach_resource_color_mode(value: &mut Value) {
+    if let Some(mode) = derive_color_mode_from_value(value) {
+        if let Some(object) = value.as_object_mut() {
+            object.insert("color_mode".to_owned(), Value::String(mode.to_owned()));
+        }
+    }
+}
+
+fn attach_group_color_mode(group: &mut Value) {
+    if let Some(grouped) = group.get_mut("grouped_light") {
+        attach_resource_color_mode(grouped);
     }
 }
 
@@ -417,4 +487,67 @@ fn optional_max_age_ms(map: &serde_json::Map<String, Value>) -> Result<Option<u6
         None => Ok(None),
         Some(value) => Ok(Some(as_u32(value, "max_age_ms")? as u64)),
     }
+}
+
+const MAX_LIST_IDS: usize = 64;
+
+fn optional_ids(
+    map: &Map<String, Value>,
+) -> Result<Option<Vec<ResourceId>>, ToolFailure> {
+    let Some(value) = map.get("ids") else {
+        return Ok(None);
+    };
+    let entries = as_array(value, "ids")?;
+    if entries.is_empty() {
+        return Err(ToolFailure::validation("argument ids must not be empty"));
+    }
+    if entries.len() > MAX_LIST_IDS {
+        return Err(ToolFailure::validation(format!(
+            "argument ids allows at most {MAX_LIST_IDS} entries"
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    let mut ids = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let text = as_string(entry, &format!("ids[{index}]"))?;
+        let id = ResourceId::parse(text).map_err(|error| {
+            ToolFailure::validation(format!(
+                "invalid argument ids[{index}]: {}",
+                error.context()
+            ))
+        })?;
+        if !seen.insert(id.as_str().to_owned()) {
+            return Err(ToolFailure::validation(format!(
+                "duplicate argument ids[{index}]"
+            )));
+        }
+        ids.push(id);
+    }
+    Ok(Some(ids))
+}
+
+fn filter_by_ids<T>(
+    items: Vec<T>,
+    ids: Option<&[ResourceId]>,
+    id_of: impl Fn(&T) -> &str,
+) -> Result<Vec<T>, ToolFailure> {
+    let Some(ids) = ids else {
+        return Ok(items);
+    };
+    let wanted: BTreeSet<&str> = ids.iter().map(ResourceId::as_str).collect();
+    let mut found = BTreeSet::new();
+    let mut kept = Vec::new();
+    for item in items {
+        let id = id_of(&item);
+        if wanted.contains(id) {
+            found.insert(id.to_owned());
+            kept.push(item);
+        }
+    }
+    if found.len() != wanted.len() {
+        return Err(ToolFailure::validation(
+            "unknown id in argument ids",
+        ));
+    }
+    Ok(kept)
 }

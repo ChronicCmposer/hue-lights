@@ -52,11 +52,10 @@ Each read row or single-resource object also carries per-resource `source`,
 `as_of` (that snapshot's update timestamp), and `stale` fields; `stale` is true
 when the row's snapshot timestamp is older than the newest row in the same read
 result, surfacing mixed-age snapshots. Read failures carry no freshness
-metadata. `hue_get_light` and `hue_get_group` accept `fresh: true` to force a live
-read and `max_age_ms` to require a cached snapshot no older than that age; an
-expired or missing snapshot triggers a live read with `source: "live"`. There is
-no `fresh_within_ms` argument; unknown arguments such as it are rejected as
-`validation` errors.
+metadata. All read tools accept `fresh: true` to force a live read and `max_age_ms` to
+require cached snapshots no older than that age; an expired or missing snapshot
+triggers a live read with `source: "live"`. There is no `fresh_within_ms`
+argument; unknown arguments such as it are rejected as `validation` errors.
 
 Error categories are `validation` for argument and schema failures,
 `unknown_tool` for an unknown tool name, `internal` for result-encoding
@@ -125,14 +124,14 @@ arguments JSON returns the `validation` message `arguments must be valid JSON`.
 
 | Tool | Arguments | Success `result` | Behavior |
 | --- | --- | --- | --- |
-| `hue_bridge_info` | `{}` | `{"bridge": BridgeResource, "source", "as_of"}` | Reads bridge metadata |
-| `hue_list_lights` | `{"on"?: boolean, "detail"?: boolean}` | `{"lights": [CompactLight \| LightResource], "source", "as_of"}` | Lists lights as compact rows by default, optionally filtered by `on` |
+| `hue_bridge_info` | `{"fresh"?: boolean, "max_age_ms"?: integer}` | `{"bridge": BridgeResource, "source", "as_of"}` | Reads bridge metadata; fresh/max_age_ms force or bound a live read |
+| `hue_list_lights` | `{"on"?: boolean, "detail"?: boolean, "ids"?: [string], "fresh"?: boolean, "max_age_ms"?: integer}` | `{"lights": [CompactLight \| LightResource], "source", "as_of"}` | Lists lights as compact rows by default, optionally filtered by `on` |
 | `hue_get_light` | `{"id": string, "fresh"?: boolean, "max_age_ms"?: integer}` | `{"light": LightResource, "source", "as_of"}` | Gets one full light by resource ID |
 | `hue_set_light` | `{"id": string, "state": LightState, "request_id"?: string, "verify"?: boolean | VerifyWindow}` | `{"resource_id", "resource_type", "state", "verified", "observed"}` | Sends a light state patch and waits for confirmation |
-| `hue_list_groups` | `{"detail"?: boolean}` | `{"groups": [CompactGroup \| GroupView], "source", "as_of"}` | Lists unified rooms and zones as compact rows by default |
+| `hue_list_groups` | `{"detail"?: boolean, "ids"?: [string], "fresh"?: boolean, "max_age_ms"?: integer}` | `{"groups": [CompactGroup \| GroupView], "source", "as_of"}` | Lists unified rooms and zones as compact rows by default |
 | `hue_get_group` | `{"id": string, "fresh"?: boolean, "max_age_ms"?: integer}` | `{"group": GroupView, "source", "as_of"}` | Gets one full room or zone by its room/zone resource ID |
 | `hue_set_group` | `{"id": string, "state": GroupedLightState, "request_id"?: string, "verify"?: boolean | VerifyWindow}` | `{"resource_id", "resource_type", "state", "verified", "observed"}` | Sets a grouped light by grouped-light resource ID and waits for confirmation |
-| `hue_list_scenes` | `{"detail"?: boolean}` | `{"scenes": [CompactScene \| SceneResource], "source", "as_of"}` | Lists scenes as compact rows by default |
+| `hue_list_scenes` | `{"detail"?: boolean, "ids"?: [string], "fresh"?: boolean, "max_age_ms"?: integer}` | `{"scenes": [CompactScene \| SceneResource], "source", "as_of"}` | Lists scenes as compact rows by default |
 | `hue_recall_scene` | `{"id": string, "recall": SceneRecall, "request_id"?: string}` | `{"resource_id", "resource_type", "recall", "verified", "results"}` | Recalls a scene with optional duration and brightness and waits for member-light confirmation |
 | `hue_set` | `{"targets": [{"target": TargetSelector, "state": LightState}], "duration"?: integer, "request_id"?: string, "verify"?: boolean | VerifyWindow}` | `{"results": [{"resource_id", "resource_type", "path", "state", "verified", "observed"}]}` | Resolves targets, applies the group policy, and writes one or more targets |
 | `hue_adjust` | `{"targets": [TargetSelector], "factor"?: number, "brightness_delta"?: number, "duration"?: integer, "include_off"?: boolean, "request_id"?: string, "verify"?: boolean | VerifyWindow}` | `{"results": [AdjustResult]}` | Adjusts each resolved light's brightness relative to its confirmed cached brightness |
@@ -144,12 +143,38 @@ accepts an optional `on` boolean filter that selects lights by current on state
 for both compact and detailed output; absent means all lights.
 
 Compact light rows have `id`, `name`, `on`, and optional `brightness`,
-`color` (`{"xy": {"x": number, "y": number}}`), and `color_temperature`
-(`{"mirek": integer}`). Compact group rows have `id`, `name`, `kind` (`room` or
-`zone`), and optional `grouped_light_id`, `on`, and `brightness`. Compact scene
-rows have `id`, `name`, and `group_id`. Optional fields whose state is absent
-are omitted from the row and are never emitted as `null`. Detailed rows omit
-nothing from the underlying resource shape.
+`min_dim_level`, `color` (`{"xy": {"x": number, "y": number}}`),
+`color_temperature` (`{"mirek": integer}`), `color_mode`, and `dynamics`
+(`status`, `speed`, and `duration` when the bridge provides them). Compact
+group rows have `id`, `name`, `kind` (`room` or `zone`), and optional
+`grouped_light_id`, `on`, `brightness`, `min_dim_level`, `color_mode`, and
+`dynamics` from `grouped_light`. Compact scene rows have `id`, `name`, and
+`group_id`. Optional fields whose state is absent are omitted from the row and
+are never emitted as `null`. Detailed rows omit nothing from the underlying
+resource shape; light and grouped-light objects also carry derived `color_mode`.
+
+`hue_list_lights`, `hue_list_groups`, and `hue_list_scenes` accept an optional
+`ids` array of 1 to 64 unique valid resource IDs. Only rows whose `id` matches
+are returned; empty, duplicate, oversized, invalid, or unknown IDs are
+`validation` errors without echoing the rejected value. A result keeps one
+coherent snapshot with per-row freshness. `hue_list_lights` also accepts an
+optional `on` boolean filter that selects lights by current on state for both
+compact and detailed output; absent means all lights.
+
+`color_mode` is derived as `color_temperature` when
+`color_temperature.mirek_valid` is true, otherwise `xy` when `color` is
+present, otherwise `color_temperature` when a color-temperature object exists.
+Hue brightness is the 0-100 percent scale; `min_dim_level` varies per fixture,
+`hue_adjust` results round to the nearest integer and clamp to 0-100, and there
+is no separate raw brightness unit in CLIP v2. The bridge read model exposes no
+`started_at`, `ends_at`, `remaining_ms`, brightness target, or absolute clock
+timestamp (`time_zone` only), so those values are not invented: write
+`written_at` uses the harness clock, and `dynamics` reports only the bridge's
+status/speed/duration fields. During transitions Hue may report interpolated
+brightness on a grouped light while member lights report target brightness, and
+grouped-light writes skip member lights that are off. CLIP v2 writes in the
+committed model have no `cancel` field, so no cancel argument or field is
+exposed; halt a transition by writing new state.
 
 `hue_get_group` addresses a room or zone; `hue_set_group` addresses the
 grouped-light resource reported in `grouped_light` of `hue_list_groups` or

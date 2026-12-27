@@ -630,20 +630,39 @@ impl HueStoreBackend {
             .unwrap_or_else(|| self.store.now_timestamp())
     }
 
-    fn read_list<T>(
+    fn resource_types_fresh(&self, resource_types: &[&str], max_age_ms: u64) -> bool {
+        let threshold = self.max_age_threshold(max_age_ms);
+        let newest = self.store.select(|state| {
+            state
+                .newest_updated_at(resource_types)
+                .map(str::to_owned)
+        });
+        newest
+            .map(|timestamp| timestamp >= threshold)
+            .unwrap_or(false)
+    }
+
+    fn read_list_with_freshness<T>(
         &self,
         resource_types: &[&str],
+        fresh: bool,
+        max_age_ms: Option<u64>,
         selector: impl FnOnce(
             &crate::state::StoreState,
         ) -> Result<(T, Vec<ResourceKey>), HueError>,
     ) -> HueResult<HueReadResult<T>> {
         let connected = self.connected();
-        if !connected {
+        let cache_allowed = connected
+            && !fresh
+            && max_age_ms
+                .map(|max_age| self.resource_types_fresh(resource_types, max_age))
+                .unwrap_or(true);
+        if !cache_allowed {
             self.refresh_all()?;
         }
         let (value, keys) = self.store.select(selector)?;
         let as_of = self.read_timestamp(resource_types);
-        let source = if connected {
+        let source = if cache_allowed {
             HueReadSource::Cache
         } else {
             HueReadSource::Live
@@ -1457,6 +1476,123 @@ impl HueStoreBackend {
         })
     }
 
+    fn list_lights_with(
+        &self,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<Vec<LightResource>>> {
+        self.read_list_with_freshness(
+            &[ResourceType::Light.as_str()],
+            fresh,
+            max_age_ms,
+            |state| {
+                let lights = state.lights()?;
+                let keys = lights
+                    .iter()
+                    .map(|light| {
+                        ResourceKey::new(ResourceType::Light.as_str(), light.id().clone())
+                    })
+                    .collect();
+                Ok((lights, keys))
+            },
+        )
+    }
+
+    fn list_groups_with(
+        &self,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<Vec<GroupView>>> {
+        self.read_list_with_freshness(
+            &[
+                ResourceType::Room.as_str(),
+                ResourceType::Zone.as_str(),
+                ResourceType::GroupedLight.as_str(),
+                ResourceType::Light.as_str(),
+            ],
+            fresh,
+            max_age_ms,
+            |state| {
+                let groups = state.groups()?;
+                let keys = groups
+                    .iter()
+                    .map(|group| ResourceKey::new(group.kind().as_str(), group.id().clone()))
+                    .collect();
+                Ok((groups, keys))
+            },
+        )
+    }
+
+    fn list_scenes_with(
+        &self,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<Vec<SceneResource>>> {
+        self.read_list_with_freshness(
+            &[ResourceType::Scene.as_str()],
+            fresh,
+            max_age_ms,
+            |state| {
+                let scenes = state.scenes()?;
+                let keys = scenes
+                    .iter()
+                    .map(|scene| {
+                        ResourceKey::new(ResourceType::Scene.as_str(), scene.id().clone())
+                    })
+                    .collect();
+                Ok((scenes, keys))
+            },
+        )
+    }
+
+    fn bridge_info_with(
+        &self,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<BridgeResource>> {
+        let cache_allowed = self.connected()
+            && !fresh
+            && max_age_ms
+                .map(|max_age| {
+                    let threshold = self.max_age_threshold(max_age);
+                    self.store
+                        .select(|state| {
+                            state
+                                .newest_updated_at(&[ResourceType::Bridge.as_str()])
+                                .map(|timestamp| timestamp >= threshold.as_str())
+                                .unwrap_or(false)
+                        })
+                })
+                .unwrap_or(true);
+        if cache_allowed {
+            let cached = self.store.select(|state| {
+                state.bridge_info().map(|bridge| {
+                    let as_of = state
+                        .newest_updated_at(&[ResourceType::Bridge.as_str()])
+                        .map(str::to_owned);
+                    (bridge, as_of)
+                })
+            });
+            if let Ok((bridge, as_of)) = cached {
+                let as_of = as_of.unwrap_or_else(|| self.store.now_timestamp());
+                let key = ResourceKey::new(ResourceType::Bridge.as_str(), bridge.id().clone());
+                let freshness =
+                    self.build_freshness(&[key], HueReadSource::Cache, &as_of);
+                return Ok(
+                    HueReadResult::new(bridge, HueReadSource::Cache, as_of)
+                        .with_freshness(freshness),
+                );
+            }
+        }
+        let bridge = self.service.bridge_info()?;
+        let snapshot = snapshot_from_serializable(&bridge)?;
+        self.store_resources(false, vec![snapshot])?;
+        let as_of = self.read_timestamp(&[ResourceType::Bridge.as_str()]);
+        let key = ResourceKey::new(ResourceType::Bridge.as_str(), bridge.id().clone());
+        let freshness = self.build_freshness(&[key], HueReadSource::Live, &as_of);
+        Ok(HueReadResult::new(bridge, HueReadSource::Live, as_of).with_freshness(freshness))
+    }
+
     fn read_light(
         &self,
         id: &ResourceId,
@@ -1663,46 +1799,27 @@ impl HueStoreBackend {
 
 impl HueBackend for HueStoreBackend {
     fn bridge_info(&self) -> HueResult<HueReadResult<BridgeResource>> {
-        if self.connected() {
-            let cached = self.store.select(|state| {
-                state.bridge_info().map(|bridge| {
-                    let as_of = state
-                        .newest_updated_at(&[ResourceType::Bridge.as_str()])
-                        .map(str::to_owned);
-                    (bridge, as_of)
-                })
-            });
-            if let Ok((bridge, as_of)) = cached {
-                let as_of = as_of.unwrap_or_else(|| self.store.now_timestamp());
-                let key = ResourceKey::new(ResourceType::Bridge.as_str(), bridge.id().clone());
-                let freshness =
-                    self.build_freshness(&[key], HueReadSource::Cache, &as_of);
-                return Ok(
-                    HueReadResult::new(bridge, HueReadSource::Cache, as_of)
-                        .with_freshness(freshness),
-                );
-            }
-        }
-        let bridge = self.service.bridge_info()?;
-        let snapshot = snapshot_from_serializable(&bridge)?;
-        self.store_resources(false, vec![snapshot])?;
-        let as_of = self.read_timestamp(&[ResourceType::Bridge.as_str()]);
-        let key = ResourceKey::new(ResourceType::Bridge.as_str(), bridge.id().clone());
-        let freshness = self.build_freshness(&[key], HueReadSource::Live, &as_of);
-        Ok(HueReadResult::new(bridge, HueReadSource::Live, as_of).with_freshness(freshness))
+        self.bridge_info_with(false, None)
+    }
+
+    fn bridge_info_fresh(
+        &self,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<BridgeResource>> {
+        self.bridge_info_with(fresh, max_age_ms)
     }
 
     fn list_lights(&self) -> HueResult<HueReadResult<Vec<LightResource>>> {
-        self.read_list(&[ResourceType::Light.as_str()], |state| {
-            let lights = state.lights()?;
-            let keys = lights
-                .iter()
-                .map(|light| {
-                    ResourceKey::new(ResourceType::Light.as_str(), light.id().clone())
-                })
-                .collect();
-            Ok((lights, keys))
-        })
+        self.list_lights_with(false, None)
+    }
+
+    fn list_lights_fresh(
+        &self,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<Vec<LightResource>>> {
+        self.list_lights_with(fresh, max_age_ms)
     }
 
     fn get_light(&self, id: &ResourceId) -> HueResult<HueReadResult<LightResource>> {
@@ -1719,22 +1836,15 @@ impl HueBackend for HueStoreBackend {
     }
 
     fn list_groups(&self) -> HueResult<HueReadResult<Vec<GroupView>>> {
-        self.read_list(
-            &[
-                ResourceType::Room.as_str(),
-                ResourceType::Zone.as_str(),
-                ResourceType::GroupedLight.as_str(),
-                ResourceType::Light.as_str(),
-            ],
-            |state| {
-                let groups = state.groups()?;
-                let keys = groups
-                    .iter()
-                    .map(|group| ResourceKey::new(group.kind().as_str(), group.id().clone()))
-                    .collect();
-                Ok((groups, keys))
-            },
-        )
+        self.list_groups_with(false, None)
+    }
+
+    fn list_groups_fresh(
+        &self,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<Vec<GroupView>>> {
+        self.list_groups_with(fresh, max_age_ms)
     }
 
     fn get_group(&self, id: &ResourceId) -> HueResult<HueReadResult<GroupView>> {
@@ -1751,16 +1861,15 @@ impl HueBackend for HueStoreBackend {
     }
 
     fn list_scenes(&self) -> HueResult<HueReadResult<Vec<SceneResource>>> {
-        self.read_list(&[ResourceType::Scene.as_str()], |state| {
-            let scenes = state.scenes()?;
-            let keys = scenes
-                .iter()
-                .map(|scene| {
-                    ResourceKey::new(ResourceType::Scene.as_str(), scene.id().clone())
-                })
-                .collect();
-            Ok((scenes, keys))
-        })
+        self.list_scenes_with(false, None)
+    }
+
+    fn list_scenes_fresh(
+        &self,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<Vec<SceneResource>>> {
+        self.list_scenes_with(fresh, max_age_ms)
     }
 
     fn set_light(
@@ -1837,6 +1946,7 @@ impl HueBackend for HueStoreBackend {
         let plans = self.build_adjust_plans(targets, adjustment, duration, include_off)?;
         self.execute_plans(plans, verification)
     }
+
 
     fn recall_scene(
         &self,

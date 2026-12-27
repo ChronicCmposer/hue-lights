@@ -226,10 +226,10 @@ single-threaded `HueService` that owns the async Hue client runtime.
 
 | Backend method | Behavior |
 | --- | --- |
-| `bridge_info` | Uses the cached bridge when connected and present; otherwise fetches live and stores the snapshot |
-| `list_lights`, `list_groups`, `list_scenes` | Refreshes all resources when disconnected; then reads from the cache |
-| `get_light` | Uses the cache when connected and present; otherwise starts a live fetch and returns the fetched light or the fetch error |
-| `get_group` | Uses the cache when connected and present; otherwise refreshes all resources and reads the group |
+| `bridge_info` / `bridge_info_fresh` | Uses the cached bridge when connected, present, and not forced stale; otherwise fetches live and stores the snapshot |
+| `list_lights`, `list_groups`, `list_scenes` | Refreshes all resources when disconnected or when the `_fresh` variant forces or exceeds `max_age_ms`; then reads from the cache |
+| `get_light` / `get_light_fresh` | Uses the cache when connected, present, and not forced stale; otherwise starts a live fetch and returns the fetched light or the fetch error |
+| `get_group` / `get_group_fresh` | Uses the cache when connected, present, and not forced stale; otherwise refreshes all resources and reads the group |
 | `set_light`, `set_group` | Sends the Hue mutation without an optimistic cache update, then waits for the cache to match the requested fields from a confirming event, cached no-op match, or disconnected-listener live GET; returns `verified`, `status`, `reason`, `pre_state`, `expected`, `post_state`, `changed_fields`, `affected_light_ids`, `skipped_light_ids`, `written_at`, `observed`, and advisory diagnostics |
 | `set_targets` | Resolves target selectors by explicit ID or case-insensitive exact name with optional kind; chooses one `grouped_light` PUT or member-light fan-out; sends sequential PUTs and waits for all confirmations under one shared deadline; returns per-target best-effort results with their `path` |
 | `adjust_brightness` | Resolves selectors, expands rooms and zones to member lights, reads each light's confirmed cached brightness, computes `factor` multiplication or signed `brightness_delta` addition, rounds to the nearest integer, clamps to 0–100, skips off lights unless `include_off` is set, and sends member-light PUTs through the sequential PUT and shared confirmation pipeline |
@@ -237,13 +237,20 @@ single-threaded `HueService` that owns the async Hue client runtime.
 
 Every read method returns `hue_tools::HueReadResult` with the value, a `source`
 of `cache` when no live refresh happened or `live` when the method fetched or
-refreshed resources, and `as_of` set to the oldest snapshot `updated_at` among
-the resources read for that result. A group read spans room, zone,
-grouped_light, and light snapshots because all four contribute to the unified
-group view; light, scene, and bridge reads use their resource type. When no
-snapshot exists for an empty result, `as_of` falls back to the read time from
-the store clock. The `hue_tools` list tools turn reads into compact rows by
-default, accept optional `detail: true` for full resources, and
+refreshed resources, `as_of` set to the newest snapshot `updated_at` among the
+resources read for that result, and a per-resource `Freshness` map carrying
+`source`, `as_of`, and `stale` (true when that snapshot is older than the newest
+row in the same result). A group read spans room, zone, grouped_light, and light
+snapshots because all four contribute to the unified group view; light, scene,
+and bridge reads use their resource type. When no snapshot exists for an empty
+result, `as_of` falls back to the read time from the store clock. The `_fresh`
+variants accept a force-live flag and an optional maximum cache age; forced,
+expired, or missing snapshots refresh live before serving. The bridge model has
+no absolute clock field (`time_zone` only), so write `written_at` uses the
+injected harness clock. Read resources carry optional `dynamics` (`status`,
+`speed`, `duration`) and derive `color_mode` (`xy` or `color_temperature`). The
+`hue_tools` list tools turn reads into compact rows by default, accept optional
+`detail: true` for full resources, an `ids` filter, and `fresh`/`max_age_ms`, and
 `hue_list_lights` accepts an optional `on` boolean filter; row shapes and result
 fields are documented in `core/tools/README.md`.
 

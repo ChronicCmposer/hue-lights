@@ -498,3 +498,15 @@ No other defects found. Checked `fresh` and `max_age_ms` parsing and rejection (
 - Resolution or next step: Removed the unused helpers in `core/tools/src/arguments.rs` and `core/tools/src/schema.rs`.
 
 No other defects found. Checked optional read `dynamics` deserialization on light and grouped-light resources, compact row `min_dim_level`/`color_mode`/`dynamics`, `color_mode` derivation with invalid mirek, absent fields omitted without nulls, detail read dynamics passthrough, grouped-vs-member asymmetry documentation in tool descriptions and READMEs, no invented transition timestamps or targets, comment-free sources, ownership and modes (`999:992`, files `0660`), focused builds and tests including libhue. Review found F5-01, fixed; no open Critical or High defect. Phase F5 gate: passed.
+
+## Phase F6 — Documentation, final audit, and completion — 2026-12-27
+
+### F6-01
+- Severity: Low
+- Category: Documentation drift
+- Status: fixed
+- Evidence: Final audit found `core/harness/README.md` still described `as_of` as the oldest snapshot timestamp and listed only the old read methods; `core/tools/README.md` tool table omitted `fresh`/`max_age_ms`/`ids` arguments and the compact `min_dim_level`/`color_mode`/`dynamics` fields; `core/libhue/README.md` lacked the read `dynamics` and derived `color_mode` note. All three were updated to match the implemented schemas and payloads.
+- Description: Package READMEs lagged behind the applied schema, freshness, and transition-field changes.
+- Resolution or next step: Updated `core/tools/README.md`, `core/harness/README.md`, and `core/libhue/README.md`; final verification passed.
+
+No other defects found. Final audit checked comment-free changed sources, no `WORKSPACE`, no secret literals, ownership `999:992`, directories `0770`, files `0660`, and no unrelated edits. `bazel build //... --jobs=1` succeeded, `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors` passed 124/124 tests, and `bazel run //tools:verify --jobs=1` passed. No open Critical or High defects. Plan complete; local commit only, no push, tag, publish, or deploy.
