@@ -1,6 +1,6 @@
 ---
 status: planned
-phase: 3
+phase: 4
 updated: 2026-12-27
 ---
 
@@ -97,11 +97,11 @@ The previous Hue-lights plan is complete and pinned `libharness` `v0.3.27`. This
 
 ### Phase S4: Shared raw-mode editor
 
-- [ ] S4.1 Move `editor.rs` and the editor/Vim test suites from `core/harness_cli` into `framework_session`, preserving the raw-mode editor, insert/normal/visual modes, search/history, multiline editing, terminal protocol enter/leave, screen clearing, cursor/layout behavior, and all public editor APIs.
-- [ ] S4.2 Update the session module and BUILD targets to import the framework editor. Remove the moved editor source and test files from `harness_cli`; do not leave duplicate copies.
-- [ ] S4.3 Move and update every editor and Vim test into framework targets, removing `harness_cli` core-specific config dependencies by using shared color values.
-- [ ] S4.4 Verify: `bazel test //core/framework:editor_test //core/framework:vim_test //core/framework:input_test //core/framework:render_test //core/framework:theme_test --jobs=1 --nocache_test_results --test_output=errors` and `bazel build //core/harness_cli:harness_cli_core --jobs=1`.
-- [ ] S4.5 Review and log defects: review editor behavior parity, terminal cleanup, unbounded input handling, panic-free key decoding, comment-free sources, ownership and modes; log `S4-NN`; commit locally.
+- [x] S4.1 Move `editor.rs` and the editor/Vim test suites from `core/harness_cli` into `framework_session`, preserving the raw-mode editor, insert/normal/visual modes, search/history, multiline editing, terminal protocol enter/leave, screen clearing, cursor/layout behavior, and all public editor APIs.
+- [x] S4.2 Update the session module and BUILD targets to import the framework editor. Remove the moved editor source and test files from `harness_cli`; do not leave duplicate copies.
+- [x] S4.3 Move and update every editor and Vim test into framework targets, removing `harness_cli` core-specific config dependencies by using shared color values.
+- [x] S4.4 Verify: `bazel test //core/framework:editor_test //core/framework:vim_test //core/framework:input_test //core/framework:render_test //core/framework:theme_test --jobs=1 --nocache_test_results --test_output=errors` and `bazel build //core/harness_cli:harness_cli_core --jobs=1`.
+- [x] S4.5 Review and log defects: review editor behavior parity, terminal cleanup, unbounded input handling, panic-free key decoding, comment-free sources, ownership and modes; log `S4-NN`; commit locally.
 
 ### Phase S5: Shared shutdown and signal handling
 
@@ -197,3 +197,4 @@ The previous Hue-lights plan is complete and pinned `libharness` `v0.3.27`. This
 - 2026-12-27: Phase S1 completed and passed its phase gate (all S1 tasks verified, reviewed, and logged with no open defects).
 - 2026-12-27: Phase S2 completed and passed its phase gate (all S2 tasks verified, reviewed, and logged with no open defects).
 - 2026-12-27: Phase S3 completed and passed its phase gate (all S3 tasks verified, reviewed, and logged with no open defects).
+- 2026-12-27: Phase S4 completed and passed its phase gate (all S4 tasks verified, reviewed, and logged with no open defects).
