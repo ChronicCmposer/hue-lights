@@ -1,4 +1,4 @@
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Cursor, Write};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
@@ -21,12 +21,16 @@ impl SharedWriter {
         Self::new(Box::new(io::stderr()))
     }
 
-    pub fn write_str(&self, text: &str) {
+    pub fn write_bytes(&self, bytes: &[u8]) {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _ = guard.write_all(text.as_bytes());
+        let _ = guard.write_all(bytes);
+    }
+
+    pub fn write_str(&self, text: &str) {
+        self.write_bytes(text.as_bytes());
     }
 
     pub fn flush(&self) {
@@ -42,6 +46,7 @@ pub struct HostStreams {
     pub stdin: Box<dyn BufRead>,
     pub stdout: SharedWriter,
     pub stderr: SharedWriter,
+    injected: bool,
 }
 
 impl HostStreams {
@@ -54,6 +59,7 @@ impl HostStreams {
             stdin,
             stdout,
             stderr,
+            injected: true,
         }
     }
 
@@ -62,6 +68,15 @@ impl HostStreams {
             stdin: Box::new(BufReader::new(io::stdin())),
             stdout: SharedWriter::stdout(),
             stderr: SharedWriter::stderr(),
+            injected: false,
         }
+    }
+
+    pub fn is_injected(&self) -> bool {
+        self.injected
+    }
+
+    pub fn take_stdin(&mut self) -> Box<dyn BufRead> {
+        std::mem::replace(&mut self.stdin, Box::new(Cursor::new(Vec::new())))
     }
 }

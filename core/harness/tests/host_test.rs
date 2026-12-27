@@ -1222,7 +1222,11 @@ fn bridge_override_env_and_discovery_resolution_and_fail_fast() {
     let args = host_args(&config, &bridge, None);
     let (code, stdout, stderr) = run_capture(&args, "", &explicit_env, no_discovery);
     assert_eq!(code, 0, "explicit override failed: {stderr}");
-    assert!(stdout.is_empty());
+    assert!(stdout.contains("[I]> "), "{stdout}");
+    assert!(stdout.contains("[stats] summary"), "{stdout}");
+    assert!(stdout.contains("turns=0"), "{stdout}");
+    assert!(!stdout.contains("\x1b["), "{stdout}");
+    assert!(stderr.is_empty(), "{stderr}");
     assert_eq!(bridge.state.count_requests("GET", "/clip/v2/resource"), 1);
 
     let env_host = bridge.endpoint.to_string();
@@ -1347,8 +1351,13 @@ fn state_log_records_each_dispatch_during_startup_and_listener_activity() {
     let args = host_args(&config, &bridge, Some("snapshot"));
     let (code, stdout, stderr) = run_capture(&args, "", &env, no_discovery);
     assert_eq!(code, 0, "host failed: {stderr}");
-    assert_eq!(stdout, "Logged.\n");
-    assert!(stderr.is_empty());
+    assert!(stdout.contains("Logged."), "{stdout}");
+    assert_eq!(stdout.matches("Logged.").count(), 1, "{stdout}");
+    assert!(stdout.contains("[stats] assistant step=1"), "{stdout}");
+    assert!(!stdout.contains("[stats] summary"), "{stdout}");
+    assert!(!stdout.contains("[I]> "), "{stdout}");
+    assert!(!stdout.contains("\x1b["), "{stdout}");
+    assert!(stderr.is_empty(), "{stderr}");
 
     wait_until("listener stream closed", Duration::from_secs(3), || {
         bridge.state.active_streams() == 0
@@ -1440,10 +1449,26 @@ fn one_shot_tool_roundtrip_uses_real_hue_tools() {
     let args = host_args(&config, &bridge, Some("What lights are there?"));
     let (code, stdout, stderr) = run_capture(&args, "", &env, no_discovery);
     assert_eq!(code, 0, "host failed: {stderr}");
-    assert_eq!(stdout, "Listed the lights.\n");
-    assert!(stderr.contains("tool hue_list_lights started"));
-    assert!(stderr.contains("tool hue_list_lights finished"));
+    assert!(stdout.contains("Listed the lights."), "{stdout}");
+    assert!(stdout.contains("[hue_list_lights]"), "{stdout}");
+    assert!(stdout.contains("  {\"ok\":true"), "{stdout}");
+    assert!(stdout.contains("[stats] tool step="), "{stdout}");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("[stats] tool step=")
+                && line.contains("hue_list_lights")
+                && line.ends_with(" ok")),
+        "{stdout}"
+    );
+    assert!(stdout.contains("[stats] assistant step="), "{stdout}");
+    assert!(!stdout.contains("[stats] summary"), "{stdout}");
+    assert!(!stdout.contains("[I]> "), "{stdout}");
+    assert!(!stdout.contains("hue-harness: tool"), "{stdout}");
+    assert!(!stdout.contains("\x1b["), "{stdout}");
+    assert!(stderr.is_empty(), "{stderr}");
     assert_no_secret("stdout", &stdout, MODEL_TOKEN);
+    assert_no_secret("stdout", &stdout, APP_KEY);
     assert_no_secret("stderr", &stderr, MODEL_TOKEN);
     assert_no_secret("stderr", &stderr, APP_KEY);
 
@@ -1477,8 +1502,23 @@ fn tool_error_continues_turn_and_reports_final_text() {
     let args = host_args(&config, &bridge, Some("Fetch a light"));
     let (code, stdout, stderr) = run_capture(&args, "", &env, no_discovery);
     assert_eq!(code, 0, "host failed: {stderr}");
-    assert_eq!(stdout, "Recovered.\n");
-    assert!(stderr.contains("tool hue_get_light finished (error)"));
+    assert!(stdout.contains("Recovered."), "{stdout}");
+    assert_eq!(stdout.matches("Recovered.").count(), 1, "{stdout}");
+    assert!(stdout.contains("[hue_get_light]"), "{stdout}");
+    assert!(stdout.contains("\"ok\":false"), "{stdout}");
+    assert!(stdout.contains("\"category\":\"validation\""), "{stdout}");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("[stats] tool step=")
+                && line.contains("hue_get_light")
+                && line.ends_with(" error")),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("[stats] summary"), "{stdout}");
+    assert!(!stdout.contains("hue-harness: tool"), "{stdout}");
+    assert!(!stdout.contains("\x1b["), "{stdout}");
+    assert!(stderr.is_empty(), "{stderr}");
     assert_no_secret("stderr", &stderr, MODEL_TOKEN);
     let requests = model.requests();
     assert_eq!(requests.len(), 2);
@@ -1505,7 +1545,13 @@ fn one_shot_injects_snapshot_after_system_prompt_before_user_message() {
     let args = host_args(&config, &bridge, Some("Explain"));
     let (code, stdout, stderr) = run_capture(&args, "", &env, no_discovery);
     assert_eq!(code, 0, "host failed: {stderr}");
-    assert_eq!(stdout, "Hello from model\n");
+    assert!(stdout.contains("Hello from model"), "{stdout}");
+    assert_eq!(stdout.matches("Hello from model").count(), 1, "{stdout}");
+    assert!(stdout.contains("[stats] assistant step=1"), "{stdout}");
+    assert!(stdout.contains("finish=stop"), "{stdout}");
+    assert!(!stdout.contains("[stats] summary"), "{stdout}");
+    assert!(!stdout.contains("[I]> "), "{stdout}");
+    assert!(!stdout.contains("\x1b["), "{stdout}");
     assert!(stderr.is_empty());
     let requests = model.requests();
     assert_eq!(requests.len(), 1);
@@ -1541,7 +1587,14 @@ fn repl_runs_multiple_turns_injects_snapshot_and_hides_context() {
         no_discovery,
     );
     assert_eq!(code, 0, "host failed: {stderr}");
-    assert_eq!(stdout, "first reply\nsecond reply\n");
+    assert!(stdout.contains("first reply"), "{stdout}");
+    assert!(stdout.contains("second reply"), "{stdout}");
+    assert_eq!(stdout.matches("first reply").count(), 1, "{stdout}");
+    assert_eq!(stdout.matches("second reply").count(), 1, "{stdout}");
+    assert!(stdout.contains("[I]> "), "{stdout}");
+    assert!(stdout.contains("[stats] summary"), "{stdout}");
+    assert!(stdout.contains("turns=2 assistant_steps=2 tool_calls=0"), "{stdout}");
+    assert!(!stdout.contains("\x1b["), "{stdout}");
     assert!(stderr.is_empty());
     assert!(!stdout.contains("Lights:"));
     assert!(!stdout.contains("SYSTEM_PROMPT_SENTINEL"));
@@ -1586,20 +1639,30 @@ fn repl_quit_and_eof_are_graceful_and_do_not_preflight_model_requests() {
 
     let (code, stdout, stderr) = run_capture(&args, "/quit\n", &env, no_discovery);
     assert_eq!(code, 0);
-    assert!(stdout.is_empty());
+    assert!(stdout.contains("[I]> "), "{stdout}");
+    assert!(stdout.contains("[stats] summary"), "{stdout}");
+    assert!(stdout.contains("turns=0 assistant_steps=0 tool_calls=0"), "{stdout}");
+    assert!(!stdout.contains("\x1b["), "{stdout}");
     assert!(stderr.is_empty());
     assert_eq!(model.request_count(), 0);
 
     let (code, stdout, stderr) = run_capture(&args, "", &env, no_discovery);
     assert_eq!(code, 0);
-    assert!(stdout.is_empty());
+    assert!(stdout.contains("[I]> "), "{stdout}");
+    assert!(stdout.contains("[stats] summary"), "{stdout}");
+    assert!(stdout.contains("turns=0 assistant_steps=0 tool_calls=0"), "{stdout}");
+    assert!(!stdout.contains("\x1b["), "{stdout}");
     assert!(stderr.is_empty());
     assert_eq!(model.request_count(), 0);
 
     let (code, stdout, stderr) =
         run_capture(&args, "tail without newline", &env, no_discovery);
     assert_eq!(code, 0);
-    assert_eq!(stdout, "tail reply\n");
+    assert!(stdout.contains("tail reply"), "{stdout}");
+    assert_eq!(stdout.matches("tail reply").count(), 1, "{stdout}");
+    assert!(stdout.contains("[stats] summary"), "{stdout}");
+    assert!(stdout.contains("turns=1 assistant_steps=1 tool_calls=0"), "{stdout}");
+    assert!(!stdout.contains("\x1b["), "{stdout}");
     assert!(stderr.is_empty());
     assert_eq!(model.request_count(), 1);
 }
@@ -1626,9 +1689,15 @@ fn repl_turn_error_writes_stderr_redacted_and_continues() {
         no_discovery,
     );
     assert_eq!(code, 0);
-    assert_eq!(stdout, "Recovered.\n");
-    assert!(stderr.contains("turn failed"));
-    assert!(stderr.contains("500"));
+    assert!(stdout.contains("Recovered."), "{stdout}");
+    assert_eq!(stdout.matches("Recovered.").count(), 1, "{stdout}");
+    assert!(stdout.contains("[stats] summary"), "{stdout}");
+    assert!(stdout.contains("turns=1 assistant_steps=1 tool_calls=0"), "{stdout}");
+    assert!(!stdout.contains("\x1b["), "{stdout}");
+    assert!(stderr.contains("hue-harness: HTTP 500"), "{stderr}");
+    assert!(stderr.contains("upstream rejected"), "{stderr}");
+    assert!(!stderr.contains(MODEL_TOKEN), "{stderr}");
+    assert!(!stderr.contains("\x1b["), "{stderr}");
     assert_no_secret("stderr", &stderr, MODEL_TOKEN);
     assert_eq!(model.request_count(), 2);
 }
@@ -1673,7 +1742,14 @@ fn streaming_text_is_written_before_turn_completes() {
     );
     let code = run_host(&args, &env, no_discovery, &mut streams);
     assert_eq!(code, 0, "host failed: {}", stderr.text());
-    assert_eq!(stdout.text(), "First chunk second part\n");
+    let output = stdout.text();
+    assert!(output.contains("First chunk"), "{output}");
+    assert!(output.contains("First chunk second part"), "{output}");
+    assert!(output.contains("[stats] assistant step=1"), "{output}");
+    assert!(!output.contains("[stats] summary"), "{output}");
+    assert!(!output.contains("[I]> "), "{output}");
+    assert!(!output.contains("\x1b["), "{output}");
+    assert!(stderr.text().is_empty(), "{}", stderr.text());
     assert!(gate_ran.load(Ordering::SeqCst));
     assert_eq!(model.request_count(), 1);
 }

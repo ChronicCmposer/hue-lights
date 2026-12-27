@@ -20,7 +20,6 @@ rust_library(
         "src/harness.rs",
         "src/lib.rs",
         "src/listener.rs",
-        "src/observer.rs",
         "src/reducer.rs",
         "src/service.rs",
         "src/state.rs",
@@ -73,15 +72,14 @@ rust_test(
 )
 
 rust_test(
-    name = "observer_startup_test",
-    srcs = ["tests/observer_startup_test.rs"],
-    crate_name = "observer_startup_test",
-    crate_root = "tests/observer_startup_test.rs",
+    name = "startup_test",
+    srcs = ["tests/startup_test.rs"],
+    crate_name = "startup_test",
+    crate_root = "tests/startup_test.rs",
     edition = "2024",
     deps = [
         ":harness_lib",
         "//core/libhue:libhue",
-        "//third_party/serde_json:serde_json",
         "//third_party/tokio:tokio",
     ],
 )

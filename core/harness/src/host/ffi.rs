@@ -6,15 +6,34 @@ use serde_json::Value;
 
 pub const LIBHARNESS_STATUS_OK: c_int = 0;
 
+pub const LIBHARNESS_READ_LINE: c_int = 0;
+pub const LIBHARNESS_READ_EOF: c_int = 1;
+pub const LIBHARNESS_READ_ERROR: c_int = 3;
+
+pub const LIBHARNESS_STREAM_STDOUT: c_int = 0;
+pub const LIBHARNESS_STREAM_STDERR: c_int = 1;
+
 #[repr(C)]
-struct LibharnessAgentOptions {
+struct LibharnessSessionIo {
+    read_line: Option<LineReadCallback>,
+    write_output: Option<OutputWriteCallback>,
+    is_tty: Option<IsTtyCallback>,
+    clear_screen: Option<ClearScreenCallback>,
+}
+
+#[repr(C)]
+struct LibharnessSessionOptions {
     config_json: *const c_char,
     tools_json: *const c_char,
     tool_executor: Option<ToolExecutorCallback>,
-    observer: Option<ObserverCallback>,
+    observer_tee: Option<ObserverCallback>,
     policy: Option<PolicyCallback>,
     user_data: *mut c_void,
     initial_context: *const c_char,
+    program_label: *const c_char,
+    one_shot_prompt: *const c_char,
+    redaction_secrets_json: *const c_char,
+    io: *const LibharnessSessionIo,
 }
 
 pub type ToolExecutorCallback = unsafe extern "C" fn(
@@ -33,22 +52,24 @@ pub type PolicyCallback = unsafe extern "C" fn(
     out_deny_reason: *mut *const c_char,
 ) -> c_int;
 
-#[repr(C)]
-struct LibharnessAgent {
-    _private: [u8; 0],
-}
+pub type LineReadCallback =
+    unsafe extern "C" fn(user_data: *mut c_void, out_text: *mut *const c_char) -> c_int;
+
+pub type OutputWriteCallback = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    stream: c_int,
+    bytes: *const c_char,
+    length: usize,
+) -> c_int;
+
+pub type IsTtyCallback = unsafe extern "C" fn(user_data: *mut c_void) -> c_int;
+
+pub type ClearScreenCallback = unsafe extern "C" fn(user_data: *mut c_void) -> c_int;
 
 unsafe extern "C" {
-    fn libharness_agent_new(
-        options: *const LibharnessAgentOptions,
-        out_agent: *mut *mut LibharnessAgent,
-        out_error_json: *mut *mut c_char,
-    ) -> c_int;
-
-    fn libharness_agent_run_turn(
-        agent: *mut LibharnessAgent,
-        user_content: *const c_char,
-        out_report_json: *mut *mut c_char,
+    fn libharness_session_run(
+        options: *const LibharnessSessionOptions,
+        out_exit_code: *mut c_int,
         out_error_json: *mut *mut c_char,
     ) -> c_int;
 
@@ -59,8 +80,6 @@ unsafe extern "C" {
         out_config_json: *mut *mut c_char,
         out_error_json: *mut *mut c_char,
     ) -> c_int;
-
-    fn libharness_agent_free(agent: *mut LibharnessAgent);
 
     fn libharness_string_free(text: *mut c_char);
 }
@@ -96,53 +115,26 @@ pub struct LoadedConfig {
     pub api_token: String,
 }
 
-pub struct AgentOptions<'a> {
+#[derive(Clone, Copy)]
+pub struct SessionIo {
+    pub read_line: LineReadCallback,
+    pub write_output: OutputWriteCallback,
+    pub is_tty: IsTtyCallback,
+    pub clear_screen: ClearScreenCallback,
+}
+
+pub struct SessionOptions<'a> {
     pub config_json: &'a str,
     pub tools_json: &'a str,
-    pub initial_context: &'a str,
     pub tool_executor: Option<ToolExecutorCallback>,
-    pub observer: Option<ObserverCallback>,
+    pub observer_tee: Option<ObserverCallback>,
+    pub policy: Option<PolicyCallback>,
     pub user_data: *mut c_void,
-}
-
-pub struct AgentHandle {
-    pointer: *mut LibharnessAgent,
-}
-
-impl AgentHandle {
-    pub fn run_turn(&mut self, content: &str) -> Result<String, String> {
-        let content_c = CString::new(content)
-            .map_err(|_| "prompt contains a NUL byte".to_owned())?;
-        let mut report: *mut c_char = ptr::null_mut();
-        let mut error: *mut c_char = ptr::null_mut();
-        let status = unsafe {
-            libharness_agent_run_turn(
-                self.pointer,
-                content_c.as_ptr(),
-                &mut report,
-                &mut error,
-            )
-        };
-        let report = OwnedString::from_raw(report);
-        let error = OwnedString::from_raw(error);
-        if status != LIBHARNESS_STATUS_OK {
-            return Err(error_message(error, status));
-        }
-        match report {
-            Some(report) => report
-                .take()
-                .map_err(|_| "libharness returned a non-UTF-8 report".to_owned()),
-            None => Err(error_message(error, status)),
-        }
-    }
-}
-
-impl Drop for AgentHandle {
-    fn drop(&mut self) {
-        if !self.pointer.is_null() {
-            unsafe { libharness_agent_free(self.pointer) };
-        }
-    }
+    pub initial_context: &'a str,
+    pub program_label: &'a str,
+    pub one_shot_prompt: Option<&'a str>,
+    pub redaction_secrets_json: Option<&'a str>,
+    pub io: Option<SessionIo>,
 }
 
 pub fn load_config(config_path: Option<&str>) -> Result<LoadedConfig, String> {
@@ -191,36 +183,65 @@ pub fn load_config(config_path: Option<&str>) -> Result<LoadedConfig, String> {
     Ok(LoadedConfig { json, api_token })
 }
 
-pub fn create_agent(options: &AgentOptions<'_>) -> Result<AgentHandle, String> {
+pub fn run_session(options: &SessionOptions<'_>) -> Result<u8, String> {
     let config_c = CString::new(options.config_json)
         .map_err(|_| "config JSON contains a NUL byte".to_owned())?;
     let tools_c = CString::new(options.tools_json)
         .map_err(|_| "tool definitions JSON contains a NUL byte".to_owned())?;
     let initial_c = CString::new(options.initial_context)
         .map_err(|_| "initial context contains a NUL byte".to_owned())?;
-    let ffi_options = LibharnessAgentOptions {
+    let label_c = CString::new(options.program_label)
+        .map_err(|_| "program label contains a NUL byte".to_owned())?;
+    let prompt_c = match options.one_shot_prompt {
+        Some(prompt) => Some(
+            CString::new(prompt).map_err(|_| "prompt contains a NUL byte".to_owned())?,
+        ),
+        None => None,
+    };
+    let secrets_c = match options.redaction_secrets_json {
+        Some(secrets) => Some(
+            CString::new(secrets)
+                .map_err(|_| "redaction secrets contain a NUL byte".to_owned())?,
+        ),
+        None => None,
+    };
+    let io_struct = options.io.map(|io| LibharnessSessionIo {
+        read_line: Some(io.read_line),
+        write_output: Some(io.write_output),
+        is_tty: Some(io.is_tty),
+        clear_screen: Some(io.clear_screen),
+    });
+    let ffi_options = LibharnessSessionOptions {
         config_json: config_c.as_ptr(),
         tools_json: tools_c.as_ptr(),
         tool_executor: options.tool_executor,
-        observer: options.observer,
-        policy: None,
+        observer_tee: options.observer_tee,
+        policy: options.policy,
         user_data: options.user_data,
         initial_context: initial_c.as_ptr(),
+        program_label: label_c.as_ptr(),
+        one_shot_prompt: match &prompt_c {
+            Some(prompt) => prompt.as_ptr(),
+            None => ptr::null(),
+        },
+        redaction_secrets_json: match &secrets_c {
+            Some(secrets) => secrets.as_ptr(),
+            None => ptr::null(),
+        },
+        io: match &io_struct {
+            Some(io) => io as *const LibharnessSessionIo,
+            None => ptr::null(),
+        },
     };
-    let mut agent: *mut LibharnessAgent = ptr::null_mut();
+    let mut exit_code: c_int = 0;
     let mut error: *mut c_char = ptr::null_mut();
-    let status = unsafe { libharness_agent_new(&ffi_options, &mut agent, &mut error) };
+    let status = unsafe { libharness_session_run(&ffi_options, &mut exit_code, &mut error) };
     let error = OwnedString::from_raw(error);
     if status != LIBHARNESS_STATUS_OK {
-        if !agent.is_null() {
-            unsafe { libharness_agent_free(agent) };
-        }
         return Err(error_message(error, status));
     }
-    if agent.is_null() {
-        return Err(error_message(error, status));
-    }
-    Ok(AgentHandle { pointer: agent })
+    drop(error);
+    Ok(u8::try_from(exit_code).unwrap_or(1))
 }
 
 fn error_message(error: Option<OwnedString>, status: c_int) -> String {

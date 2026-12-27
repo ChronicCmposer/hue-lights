@@ -572,9 +572,15 @@ fn binary_one_shot_and_repl_use_loopback_services_and_inject_snapshot() {
     one_shot_args.push("Binary prompt".to_owned());
     let output = run_binary(&one_shot_args, None, &envs);
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr_text(&output));
-    assert_eq!(stdout_text(&output), "Binary reply\n");
+    let stdout = stdout_text(&output);
+    assert!(stdout.contains("Binary reply"), "{stdout}");
+    assert_eq!(stdout.matches("Binary reply").count(), 1, "{stdout}");
+    assert!(stdout.contains("[stats] assistant step=1"), "{stdout}");
+    assert!(!stdout.contains("[stats] summary"), "{stdout}");
+    assert!(!stdout.contains("[I]> "), "{stdout}");
+    assert!(!stdout.contains("\x1b["), "{stdout}");
     assert!(stderr_text(&output).is_empty());
-    assert!(!stdout_text(&output).contains("Lights:"));
+    assert!(!stdout.contains("Lights:"));
     let requests = model.requests();
     assert_eq!(requests.len(), 1);
     let messages = requests[0]["messages"].as_array().expect("messages");
@@ -594,7 +600,13 @@ fn binary_one_shot_and_repl_use_loopback_services_and_inject_snapshot() {
 
     let output = run_binary(&base_args, Some("repl prompt\n/exit\n"), &envs);
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr_text(&output));
-    assert_eq!(stdout_text(&output), "Binary reply\n");
+    let stdout = stdout_text(&output);
+    assert!(stdout.contains("Binary reply"), "{stdout}");
+    assert_eq!(stdout.matches("Binary reply").count(), 1, "{stdout}");
+    assert!(stdout.contains("[I]> "), "{stdout}");
+    assert!(stdout.contains("[stats] summary"), "{stdout}");
+    assert!(stdout.contains("turns=1 assistant_steps=1 tool_calls=0"), "{stdout}");
+    assert!(!stdout.contains("\x1b["), "{stdout}");
     assert!(stderr_text(&output).is_empty());
     let requests = model.requests();
     assert_eq!(requests.len(), 2);

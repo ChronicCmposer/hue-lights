@@ -931,12 +931,33 @@ fn one_shot_tool_roundtrip_mutates_light_and_consumes_results() {
     ];
     let output = run_binary(&args, None, &envs);
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr_text(&output));
-    assert_eq!(stdout_text(&output), "Light updated.\n");
-    let stderr = stderr_text(&output);
-    assert!(stderr.contains("tool hue_set_light started"));
-    assert!(stderr.contains("tool hue_set_light finished\n"));
-    assert!(stderr.contains("tool hue_get_light started"));
-    assert!(stderr.contains("tool hue_get_light finished\n"));
+    let stdout = stdout_text(&output);
+    assert!(stdout.contains("Light updated."), "{stdout}");
+    assert_eq!(stdout.matches("Light updated.").count(), 1, "{stdout}");
+    assert!(stdout.contains("[hue_set_light]"), "{stdout}");
+    assert!(stdout.contains("[hue_get_light]"), "{stdout}");
+    assert!(stdout.contains("[stats] tool step="), "{stdout}");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("[stats] tool step=")
+                && line.contains("hue_set_light")
+                && line.ends_with(" ok")),
+        "{stdout}"
+    );
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("[stats] tool step=")
+                && line.contains("hue_get_light")
+                && line.ends_with(" ok")),
+        "{stdout}"
+    );
+    assert!(stdout.contains("[stats] assistant step="), "{stdout}");
+    assert!(!stdout.contains("[stats] summary"), "{stdout}");
+    assert!(!stdout.contains("[I]> "), "{stdout}");
+    assert!(!stdout.contains("\x1b["), "{stdout}");
+    assert!(stderr_text(&output).is_empty(), "{}", stderr_text(&output));
 
     let requests = model.requests();
     assert_eq!(requests.len(), 3);
@@ -1012,12 +1033,34 @@ fn repl_group_and_scene_operations_consume_tool_results() {
     ];
     let output = run_binary(&args, Some("Set the group\nRecall the scene\n/exit\n"), &envs);
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr_text(&output));
-    assert_eq!(stdout_text(&output), "Group set.\nScene recalled.\n");
-    let stderr = stderr_text(&output);
-    assert!(stderr.contains("tool hue_set_group started"));
-    assert!(stderr.contains("tool hue_set_group finished\n"));
-    assert!(stderr.contains("tool hue_recall_scene started"));
-    assert!(stderr.contains("tool hue_recall_scene finished\n"));
+    let stdout = stdout_text(&output);
+    assert!(stdout.contains("Group set."), "{stdout}");
+    assert!(stdout.contains("Scene recalled."), "{stdout}");
+    assert_eq!(stdout.matches("Group set.").count(), 1, "{stdout}");
+    assert_eq!(stdout.matches("Scene recalled.").count(), 1, "{stdout}");
+    assert!(stdout.contains("[hue_set_group]"), "{stdout}");
+    assert!(stdout.contains("[hue_recall_scene]"), "{stdout}");
+    assert!(stdout.contains("[I]> "), "{stdout}");
+    assert!(stdout.contains("[stats] summary"), "{stdout}");
+    assert!(stdout.contains("turns=2 assistant_steps=4 tool_calls=2"), "{stdout}");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("[stats] tool step=")
+                && line.contains("hue_set_group")
+                && line.ends_with(" ok")),
+        "{stdout}"
+    );
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("[stats] tool step=")
+                && line.contains("hue_recall_scene")
+                && line.ends_with(" ok")),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("\x1b["), "{stdout}");
+    assert!(stderr_text(&output).is_empty(), "{}", stderr_text(&output));
 
     let requests = model.requests();
     assert_eq!(requests.len(), 4);
@@ -1127,7 +1170,14 @@ fn sse_updates_are_visible_to_tool_calls_without_live_fetch() {
     ];
     let output = run_binary(&args, None, &envs);
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr_text(&output));
-    assert_eq!(stdout_text(&output), "Cached update.\n");
+    let stdout = stdout_text(&output);
+    assert!(stdout.contains("Cached update."), "{stdout}");
+    assert_eq!(stdout.matches("Cached update.").count(), 1, "{stdout}");
+    assert!(stdout.contains("[hue_get_light]"), "{stdout}");
+    assert!(stdout.contains("[stats] assistant step=1"), "{stdout}");
+    assert!(!stdout.contains("[stats] summary"), "{stdout}");
+    assert!(!stdout.contains("\x1b["), "{stdout}");
+    assert!(stderr_text(&output).is_empty(), "{}", stderr_text(&output));
 
     let requests = model.requests();
     assert_eq!(requests.len(), 2);
@@ -1185,7 +1235,14 @@ fn live_fallback_fetches_when_event_stream_is_unavailable() {
     ];
     let output = run_binary(&args, None, &envs);
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr_text(&output));
-    assert_eq!(stdout_text(&output), "Live fetch complete.\n");
+    let stdout = stdout_text(&output);
+    assert!(stdout.contains("Live fetch complete."), "{stdout}");
+    assert_eq!(stdout.matches("Live fetch complete.").count(), 1, "{stdout}");
+    assert!(stdout.contains("[hue_get_light]"), "{stdout}");
+    assert!(stdout.contains("[stats] assistant step=1"), "{stdout}");
+    assert!(!stdout.contains("[stats] summary"), "{stdout}");
+    assert!(!stdout.contains("\x1b["), "{stdout}");
+    assert!(stderr_text(&output).is_empty(), "{}", stderr_text(&output));
 
     let requests = model.requests();
     assert_eq!(requests.len(), 2);
@@ -1244,8 +1301,22 @@ fn mutation_failure_returns_error_envelope_and_preserves_cache() {
     ];
     let output = run_binary(&args, None, &envs);
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr_text(&output));
-    assert_eq!(stdout_text(&output), "Handled failure.\n");
-    assert!(stderr_text(&output).contains("tool hue_set_light finished (error)"));
+    let stdout = stdout_text(&output);
+    assert!(stdout.contains("Handled failure."), "{stdout}");
+    assert_eq!(stdout.matches("Handled failure.").count(), 1, "{stdout}");
+    assert!(stdout.contains("[hue_set_light]"), "{stdout}");
+    assert!(stdout.contains("[hue_get_light]"), "{stdout}");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("[stats] tool step=")
+                && line.contains("hue_set_light")
+                && line.ends_with(" error")),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("[stats] summary"), "{stdout}");
+    assert!(!stdout.contains("\x1b["), "{stdout}");
+    assert!(stderr_text(&output).is_empty(), "{}", stderr_text(&output));
 
     let requests = model.requests();
     assert_eq!(requests.len(), 3);
@@ -1304,8 +1375,25 @@ fn repl_missing_light_reports_not_found_and_continues() {
         &envs,
     );
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr_text(&output));
-    assert_eq!(stdout_text(&output), "Not found.\nStill here.\n");
-    assert!(stderr_text(&output).contains("tool hue_get_light finished (error)"));
+    let stdout = stdout_text(&output);
+    assert!(stdout.contains("Not found."), "{stdout}");
+    assert!(stdout.contains("Still here."), "{stdout}");
+    assert_eq!(stdout.matches("Not found.").count(), 1, "{stdout}");
+    assert_eq!(stdout.matches("Still here.").count(), 1, "{stdout}");
+    assert!(stdout.contains("[hue_get_light]"), "{stdout}");
+    assert!(stdout.contains("[I]> "), "{stdout}");
+    assert!(stdout.contains("[stats] summary"), "{stdout}");
+    assert!(stdout.contains("turns=2 assistant_steps=3 tool_calls=1"), "{stdout}");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("[stats] tool step=")
+                && line.contains("hue_get_light")
+                && line.ends_with(" error")),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("\x1b["), "{stdout}");
+    assert!(stderr_text(&output).is_empty(), "{}", stderr_text(&output));
 
     let requests = model.requests();
     assert_eq!(requests.len(), 3);

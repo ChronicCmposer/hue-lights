@@ -12,11 +12,12 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 
 use hue_harness::{
-    FileStateLogger, Harness, HarnessOptions, HostObserver, StateUpdateLogger, TextStreamSink,
-    ToolLogEvent, ToolLogSink, resolve_startup_with_discovery,
+    FileStateLogger, Harness, HarnessOptions, StateUpdateLogger, resolve_startup_with_discovery,
 };
 use hue_tools::HueBackend;
-use libhue::{BridgeEndpoint, BridgeTrustConfig, HueError, discover_bridge};
+use libhue::{
+    APPLICATION_KEY_ENV, BridgeEndpoint, BridgeTrustConfig, HueError, discover_bridge,
+};
 
 pub use args::{CliError, Command, RunOptions, USAGE, help_text, parse_args, version_text};
 pub use output::{HostStreams, SharedWriter};
@@ -32,106 +33,31 @@ mod build_info {
 const TOOL_ERROR_BYTES: &[u8] =
     b"{\"ok\":false,\"error\":{\"category\":\"internal\",\"message\":\"tool execution failed\"}}\0";
 
-struct TurnTextState {
-    wrote_text: bool,
-    ends_with_newline: bool,
-}
-
-struct TurnTextSink {
-    output: SharedWriter,
-    state: Mutex<TurnTextState>,
-}
-
-impl TurnTextSink {
-    fn new(output: SharedWriter) -> Self {
-        Self {
-            output,
-            state: Mutex::new(TurnTextState {
-                wrote_text: false,
-                ends_with_newline: false,
-            }),
-        }
-    }
-
-    fn begin_turn(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.wrote_text = false;
-        state.ends_with_newline = false;
-    }
-
-    fn finish_turn(&self) {
-        let needs_newline = {
-            let state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.wrote_text && !state.ends_with_newline
-        };
-        if needs_newline {
-            self.output.write_str("\n");
-        }
-        self.output.flush();
-    }
-}
-
-impl TextStreamSink for TurnTextSink {
-    fn text_delta(&self, delta: &str) {
-        if delta.is_empty() {
-            return;
-        }
-        self.output.write_str(delta);
-        self.output.flush();
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.wrote_text = true;
-        state.ends_with_newline = delta.ends_with('\n');
-    }
-
-    fn reasoning_delta(&self, _delta: &str) {}
-}
-
-struct HostToolLogSink {
+struct SessionIoState {
+    stdin: Mutex<Box<dyn BufRead>>,
+    stdout: SharedWriter,
     stderr: SharedWriter,
+    line_buffer: Mutex<Option<CString>>,
 }
 
-impl HostToolLogSink {
-    fn new(stderr: SharedWriter) -> Self {
-        Self { stderr }
-    }
-}
-
-impl ToolLogSink for HostToolLogSink {
-    fn tool_event(&self, event: &ToolLogEvent) {
-        let (status, name) = match event {
-            ToolLogEvent::Started { name, .. } => ("started", name.as_str()),
-            ToolLogEvent::Finished { name, is_error, .. } => {
-                if *is_error {
-                    ("finished (error)", name.as_str())
-                } else {
-                    ("finished", name.as_str())
-                }
-            }
-        };
-        let safe_name: String = name
-            .chars()
-            .map(|character| if character.is_control() { '?' } else { character })
-            .collect();
-        self.stderr
-            .write_str(&format!("hue-harness: tool {safe_name} {status}\n"));
-        self.stderr.flush();
+impl SessionIoState {
+    fn store_line(&self, text: String) -> Option<*const c_char> {
+        let cstring = CString::new(text).ok()?;
+        let pointer = cstring.as_ptr();
+        let mut guard = self
+            .line_buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(cstring);
+        Some(pointer)
     }
 }
 
 struct CallbackContext {
     backend: Arc<dyn HueBackend>,
     trust: BridgeTrustConfig,
-    observer: HostObserver,
     executor_output: Mutex<Option<CString>>,
+    io: Option<SessionIoState>,
 }
 
 impl CallbackContext {
@@ -200,34 +126,121 @@ unsafe extern "C" fn tool_executor_callback(
     }
 }
 
-unsafe extern "C" fn observer_callback(
+unsafe extern "C" fn read_line_callback(
     user_data: *mut c_void,
-    event_type: c_int,
-    payload_json: *const c_char,
-) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if user_data.is_null() || payload_json.is_null() {
-            return;
+    out_text: *mut *const c_char,
+) -> c_int {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if user_data.is_null() || out_text.is_null() {
+            return ffi::LIBHARNESS_READ_ERROR;
         }
         let context = unsafe { &*(user_data as *const CallbackContext) };
-        let payload = match unsafe { CStr::from_ptr(payload_json) }.to_str() {
-            Ok(payload) => payload,
-            Err(_) => return,
+        let Some(io) = context.io.as_ref() else {
+            return ffi::LIBHARNESS_READ_ERROR;
         };
-        let _ = context.observer.handle_event(event_type, payload);
+        let mut line = String::new();
+        let read_result = {
+            let mut stdin = io
+                .stdin
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            stdin.read_line(&mut line)
+        };
+        let read = match read_result {
+            Ok(read) => read,
+            Err(error) => {
+                let message = format!("failed to read input: {error}");
+                let Some(pointer) = io.store_line(message) else {
+                    return ffi::LIBHARNESS_READ_ERROR;
+                };
+                unsafe { *out_text = pointer };
+                return ffi::LIBHARNESS_READ_ERROR;
+            }
+        };
+        if read == 0 {
+            return ffi::LIBHARNESS_READ_EOF;
+        }
+        let content = line.trim_end_matches(['\n', '\r']).to_owned();
+        let pointer = match io.store_line(content) {
+            Some(pointer) => pointer,
+            None => match io.store_line("failed to read input: line contains a NUL byte".to_owned())
+            {
+                Some(pointer) => {
+                    unsafe { *out_text = pointer };
+                    return ffi::LIBHARNESS_READ_ERROR;
+                }
+                None => return ffi::LIBHARNESS_READ_ERROR,
+            },
+        };
+        unsafe { *out_text = pointer };
+        ffi::LIBHARNESS_READ_LINE
     }));
+    outcome.unwrap_or(ffi::LIBHARNESS_READ_ERROR)
 }
 
-fn redact(text: &str, secret: &str) -> String {
-    if secret.is_empty() {
-        text.to_owned()
-    } else {
-        text.replace(secret, "[REDACTED]")
+unsafe extern "C" fn write_output_callback(
+    user_data: *mut c_void,
+    stream: c_int,
+    bytes: *const c_char,
+    length: usize,
+) -> c_int {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if user_data.is_null() {
+            return 1;
+        }
+        if length > 0 && bytes.is_null() {
+            return 1;
+        }
+        let context = unsafe { &*(user_data as *const CallbackContext) };
+        let Some(io) = context.io.as_ref() else {
+            return 1;
+        };
+        let writer = match stream {
+            ffi::LIBHARNESS_STREAM_STDOUT => &io.stdout,
+            ffi::LIBHARNESS_STREAM_STDERR => &io.stderr,
+            _ => return 1,
+        };
+        if length > 0 {
+            let slice = unsafe { std::slice::from_raw_parts(bytes.cast::<u8>(), length) };
+            writer.write_bytes(slice);
+            writer.flush();
+        }
+        0
+    }));
+    outcome.unwrap_or(1)
+}
+
+unsafe extern "C" fn is_tty_callback(_user_data: *mut c_void) -> c_int {
+    0
+}
+
+unsafe extern "C" fn clear_screen_callback(user_data: *mut c_void) -> c_int {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if user_data.is_null() {
+            return 1;
+        }
+        let context = unsafe { &*(user_data as *const CallbackContext) };
+        if context.io.is_some() { 0 } else { 1 }
+    }));
+    outcome.unwrap_or(1)
+}
+
+fn redact_message(secrets: &[&str], text: &str) -> String {
+    let mut ordered: Vec<&str> = secrets
+        .iter()
+        .copied()
+        .filter(|secret| !secret.is_empty())
+        .collect();
+    ordered.sort_by(|left, right| right.len().cmp(&left.len()));
+    let mut redacted = text.to_owned();
+    for secret in ordered {
+        redacted = redacted.replace(secret, "[REDACTED]");
     }
+    redacted
 }
 
-fn write_error(stderr: &SharedWriter, secret: &str, message: &str) {
-    let safe = redact(message, secret);
+fn write_error(stderr: &SharedWriter, secrets: &[&str], message: &str) {
+    let safe = redact_message(secrets, message);
     stderr.write_str(&format!("hue-harness: {safe}\n"));
     stderr.flush();
 }
@@ -263,7 +276,6 @@ where
 {
     let stdout = streams.stdout.clone();
     let stderr = streams.stderr.clone();
-    let stdin: &mut dyn BufRead = &mut *streams.stdin;
     let command = match parse_args(args) {
         Ok(command) => command,
         Err(error) => {
@@ -286,13 +298,16 @@ where
         }
         Command::Run(options) => options,
     };
+    let app_key = env(APPLICATION_KEY_ENV).unwrap_or_default();
+    let startup_secrets = [app_key.as_str()];
     let config = match ffi::load_config(options.config_path.as_deref()) {
         Ok(config) => config,
         Err(message) => {
-            write_error(&stderr, "", &format!("startup failed: {message}"));
+            write_error(&stderr, &startup_secrets, &format!("startup failed: {message}"));
             return 1;
         }
     };
+    let secrets = [config.api_token.as_str(), app_key.as_str()];
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -301,7 +316,7 @@ where
         Err(error) => {
             write_error(
                 &stderr,
-                &config.api_token,
+                &secrets,
                 &format!("startup failed: could not build runtime: {error}"),
             );
             return 1;
@@ -316,7 +331,7 @@ where
         Err(error) => {
             write_error(
                 &stderr,
-                &config.api_token,
+                &secrets,
                 &format!("startup failed: {error}"),
             );
             return 1;
@@ -326,7 +341,7 @@ where
     let log_path = match resolve_state_log_path(env) {
         Ok(path) => path,
         Err(message) => {
-            write_error(&stderr, &config.api_token, &format!("startup failed: {message}"));
+            write_error(&stderr, &secrets, &format!("startup failed: {message}"));
             return 1;
         }
     };
@@ -335,7 +350,7 @@ where
         Err(error) => {
             write_error(
                 &stderr,
-                &config.api_token,
+                &secrets,
                 &format!("startup failed: {error}"),
             );
             return 1;
@@ -348,7 +363,7 @@ where
         Err(error) => {
             write_error(
                 &stderr,
-                &config.api_token,
+                &secrets,
                 &format!("startup failed: {error}"),
             );
             return 1;
@@ -363,24 +378,23 @@ where
             &harness,
             &config,
             &trust,
+            &app_key,
             &snapshot,
             &options,
-            stdin,
-            &stdout,
-            &stderr,
+            streams,
         ))
     })();
     let code = match outcome {
         Ok(code) => code,
         Err(message) => {
-            write_error(&stderr, &config.api_token, &message);
+            write_error(&stderr, &secrets, &message);
             1
         }
     };
     if let Err(error) = harness.shutdown() {
         write_error(
             &stderr,
-            &config.api_token,
+            &secrets,
             &format!("shutdown failed: {error}"),
         );
         if code == 0 {
@@ -396,12 +410,14 @@ fn run_session(
     harness: &Harness,
     config: &ffi::LoadedConfig,
     trust: &BridgeTrustConfig,
+    app_key: &str,
     snapshot: &str,
     options: &RunOptions,
-    stdin: &mut dyn BufRead,
-    stdout: &SharedWriter,
-    stderr: &SharedWriter,
+    streams: &mut HostStreams,
 ) -> u8 {
+    let stdout = streams.stdout.clone();
+    let stderr = streams.stderr.clone();
+    let secrets = [config.api_token.as_str(), app_key];
     let tool_definitions: Vec<serde_json::Value> = hue_tools::tool_definitions()
         .into_iter()
         .map(|definition| definition.to_json())
@@ -410,115 +426,75 @@ fn run_session(
         Ok(tools_json) => tools_json,
         Err(error) => {
             write_error(
-                stderr,
-                &config.api_token,
+                &stderr,
+                &secrets,
                 &format!("startup failed: could not encode tool definitions: {error}"),
             );
             return 1;
         }
     };
-    let text_sink = Arc::new(TurnTextSink::new(stdout.clone()));
-    let tool_sink = Arc::new(HostToolLogSink::new(stderr.clone()));
-    let observer = HostObserver::new(
-        trust.clone(),
-        Some(config.api_token.clone()),
-        text_sink.clone(),
-        tool_sink,
-    );
-    let context = Box::new(CallbackContext {
-        backend: harness.backend(),
-        trust: trust.clone(),
-        observer,
-        executor_output: Mutex::new(None),
-    });
-    let context_pointer = Box::into_raw(context);
-    let agent_options = ffi::AgentOptions {
-        config_json: &config.json,
-        tools_json: &tools_json,
-        initial_context: snapshot,
-        tool_executor: Some(tool_executor_callback),
-        observer: Some(observer_callback),
-        user_data: context_pointer.cast(),
-    };
-    let mut agent = match ffi::create_agent(&agent_options) {
-        Ok(agent) => agent,
-        Err(message) => {
-            unsafe { drop(Box::from_raw(context_pointer)) };
+    let redaction_secrets_json = match serde_json::to_string(&[app_key]) {
+        Ok(secrets_json) => secrets_json,
+        Err(error) => {
             write_error(
-                stderr,
-                &config.api_token,
-                &format!("startup failed: {message}"),
+                &stderr,
+                &secrets,
+                &format!("startup failed: could not encode redaction secrets: {error}"),
             );
             return 1;
         }
     };
-    let code = run_input_loop(
-        &mut agent,
-        &text_sink,
-        options,
-        stdin,
-        stderr,
-        &config.api_token,
-    );
-    drop(agent);
+    let injected = streams.is_injected();
+    let io_state = if injected {
+        Some(SessionIoState {
+            stdin: Mutex::new(streams.take_stdin()),
+            stdout: stdout.clone(),
+            stderr: stderr.clone(),
+            line_buffer: Mutex::new(None),
+        })
+    } else {
+        None
+    };
+    let io = if injected {
+        Some(ffi::SessionIo {
+            read_line: read_line_callback,
+            write_output: write_output_callback,
+            is_tty: is_tty_callback,
+            clear_screen: clear_screen_callback,
+        })
+    } else {
+        None
+    };
+    let context = Box::new(CallbackContext {
+        backend: harness.backend(),
+        trust: trust.clone(),
+        executor_output: Mutex::new(None),
+        io: io_state,
+    });
+    let context_pointer = Box::into_raw(context);
+    let result = ffi::run_session(&ffi::SessionOptions {
+        config_json: &config.json,
+        tools_json: &tools_json,
+        tool_executor: Some(tool_executor_callback),
+        observer_tee: None,
+        policy: None,
+        user_data: context_pointer.cast(),
+        initial_context: snapshot,
+        program_label: "hue-harness",
+        one_shot_prompt: options.prompt.as_deref(),
+        redaction_secrets_json: Some(&redaction_secrets_json),
+        io,
+    });
     unsafe { drop(Box::from_raw(context_pointer)) };
-    code
-}
-
-fn run_input_loop(
-    agent: &mut ffi::AgentHandle,
-    text_sink: &Arc<TurnTextSink>,
-    options: &RunOptions,
-    stdin: &mut dyn BufRead,
-    stderr: &SharedWriter,
-    secret: &str,
-) -> u8 {
-    if let Some(prompt) = &options.prompt {
-        return match execute_turn(agent, text_sink, prompt, stderr, secret) {
-            Ok(()) => 0,
-            Err(()) => 1,
-        };
-    }
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let read = match stdin.read_line(&mut line) {
-            Ok(read) => read,
-            Err(error) => {
-                write_error(stderr, secret, &format!("failed to read input: {error}"));
-                return 1;
-            }
-        };
-        if read == 0 {
-            return 0;
-        }
-        let content = line.trim_end_matches(['\n', '\r']);
-        let command = content.trim();
-        if command.is_empty() {
-            continue;
-        }
-        if command == "/exit" || command == "/quit" {
-            return 0;
-        }
-        let _ = execute_turn(agent, text_sink, content, stderr, secret);
-    }
-}
-
-fn execute_turn(
-    agent: &mut ffi::AgentHandle,
-    text_sink: &Arc<TurnTextSink>,
-    content: &str,
-    stderr: &SharedWriter,
-    secret: &str,
-) -> Result<(), ()> {
-    text_sink.begin_turn();
-    let result = agent.run_turn(content);
-    text_sink.finish_turn();
     match result {
-        Ok(_report) => Ok(()),
+        Ok(code) => code,
         Err(message) => {
-            write_error(stderr, secret, &format!("turn failed: {message}"));
-            Err(())
+            write_error(
+                &stderr,
+                &secrets,
+                &format!("startup failed: {message}"),
+            );
+            1
         }
     }
 }

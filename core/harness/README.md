@@ -192,26 +192,28 @@ hue-harness [--help | --version | [--config <path>] [--bridge <host[:port]>] [pr
 - `--bridge <host[:port]>` overrides bridge resolution.
 - An optional prompt runs one model turn and exits.
 
-Without a prompt, the host reads a line-based REPL from stdin. Empty lines are
-skipped, `/exit` and `/quit` and EOF end the session with exit code `0`, and
-other lines run model turns. Turn errors print a redacted `hue-harness: turn
-failed: ...` message to stderr and the REPL continues.
+Without a prompt, the host runs the shared session runner as a line-based
+REPL from stdin. Empty lines are skipped, `/exit`, `/quit`, and EOF end the
+session with exit code `0`, and other lines run model turns. Turn errors print
+a redacted `hue-harness: ...` message to stderr and the REPL continues.
 
 Exit codes: `0` for success, `1` for startup, config, secret, bridge, state-log,
-seed, snapshot, or agent-creation failures, and `2` for unknown arguments,
-missing option values, duplicate options, non-UTF-8 arguments, or extra
-arguments. Usage errors print the usage line to stderr.
+seed, snapshot, or session failures, and `2` for unknown arguments, missing
+option values, duplicate options, non-UTF-8 arguments, or extra arguments.
+Usage errors print the usage line to stderr.
 
 Output behavior:
 
-- Response text streams to stdout as deltas arrive and ends with a newline when
-  needed. Reasoning deltas are not printed.
-- Tool activity logs to stderr as `hue-harness: tool <name> started` and
-  `hue-harness: tool <name> finished` (or `finished (error)`). Names are
-  sanitized and all observer text is redacted and truncated to
-  `MAX_TOOL_LOG_CHARS` (512 characters).
-- Model and bridge secrets are redacted from streaming text, tool logs, and
-  error messages.
+- The shared session renderer writes to stdout, using colors only when stdout
+  is a terminal whose term supports color and plain output otherwise. It prints
+  `[I]> ` prompts in the REPL, response and reasoning sections, `[tool]
+  {arguments}` call lines with indented results, per-step stats, and the REPL
+  summary. One-shot mode prints per-step stats without a prompt or summary.
+- Tool activity and model output are redacted before display; `apiToken` and
+  the injected Hue application key are redacted from every displayed fragment
+  and error message.
+- The host no longer has its own observer, text stream sink, tool log sink, or
+  REPL execution loop.
 
 ### Startup snapshot
 
@@ -238,14 +240,20 @@ overflow therefore fails startup with exit code `1` before any model request.
 
 `//core/harness:host` links the pinned
 `//third_party/libharness:libharness` static archive and calls
-`libharness_config_load`, `libharness_agent_new`, and
-`libharness_agent_run_turn`. Tool definitions come from
-`hue_tools::tool_definitions()`; tool execution calls the real
-`HueStoreBackend` through `hue_tools::execute_tool_json`; and the host observer
-bridges `libharness` text, tool, and turn events to stdout and stderr. The
-policy callback is null, which allows every tool call. All callback boundaries
-contain panics. The binary links with
-`-Clink-arg=-Wl,--allow-multiple-definition` because the bundled `libharness`
+`libharness_config_load` and `libharness_session_run`. It passes config JSON,
+Hue tool definitions JSON from `hue_tools::tool_definitions()`, a redacting
+tool executor backed by `HueStoreBackend` and
+`hue_tools::execute_tool_json`, a null policy, a null observer tee, the startup
+snapshot as `initial_context`, program label `hue-harness`, the optional
+one-shot prompt, and a redaction secret derived from the same injected
+credential lookup as `BridgeTrustConfig` through the redaction secret option.
+That secret is never printed or written to a host log. Normal binary execution
+passes null session I/O so the shared runner uses process stdio, the raw-mode
+TTY editor, theme, and signal handling. Injected test streams pass line-read,
+write, is-tty, and clear-screen callbacks to the same runner. The policy
+callback is null, which allows every tool call. All callback boundaries contain
+panics. The binary links with
+`-Clink-arg=-Wl,--allow-multiple-definition` because the bundled libharness
 archive includes dependency objects that overlap Bazel rlibs. The binary is
 built with `-Cstrip=symbols` by default, so it has no `.debug_*`, `.symtab`, or
 `.strtab` sections while `--version` still reports stamped metadata.
