@@ -80,10 +80,15 @@ fn live_bridge_seed_listener_and_reads_work() {
         });
         let backend = harness.backend();
         let bridge = backend.bridge_info().expect("live bridge info");
-        assert!(!bridge.bridge_id().is_empty());
+        assert!(!bridge.value().bridge_id().is_empty());
+        assert!(bridge.source().as_str() == "cache" || bridge.source().as_str() == "live");
+        assert!(!bridge.as_of().is_empty());
         let lights = backend.list_lights().expect("live list lights");
-        if let Some(first) = lights.first() {
-            let fetched = backend.get_light(first.id()).expect("live get light");
+        if let Some(first) = lights.value().first() {
+            let fetched = backend
+                .get_light(first.id())
+                .expect("live get light")
+                .into_value();
             assert_eq!(fetched.id(), first.id());
         }
         let _groups = backend.list_groups().expect("live list groups");
@@ -112,6 +117,8 @@ fn live_tools_read_only_queries_work() {
         ] {
             let result = tool_result(&harness, name, &json!({}));
             assert_eq!(result["ok"], true, "{name} failed: {result}");
+            assert!(result["result"]["source"].is_string(), "{name} source");
+            assert!(result["result"]["as_of"].is_string(), "{name} as_of");
         }
         let lights = tool_result(&harness, "hue_list_lights", &json!({}));
         if let Some(first) = lights["result"]["lights"]
@@ -153,8 +160,8 @@ fn live_tool_mutation_roundtrip_restores_original_state() {
             return;
         };
         let id = light["id"].as_str().expect("light id").to_owned();
-        let original_on = light["on"]["on"].as_bool().expect("light on");
-        let original_brightness = light["dimming"]["brightness"].as_f64();
+        let original_on = light["on"].as_bool().expect("light on");
+        let original_brightness = light["brightness"].as_f64();
         let mut original_state = json!({"on": {"on": original_on}});
         let mut target_state = json!({"on": {"on": original_on}});
         match original_brightness {

@@ -113,6 +113,36 @@ fn no_arguments_schema() -> Value {
     })
 }
 
+fn list_lights_arguments_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "on": {
+                "type": "boolean",
+                "description": "Return only lights whose on state matches this value.",
+            },
+            "detail": {
+                "type": "boolean",
+                "description": "Return full light resources instead of compact rows.",
+            },
+        },
+        "additionalProperties": false,
+    })
+}
+
+fn list_detail_arguments_schema(description: &str) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "detail": {
+                "type": "boolean",
+                "description": description,
+            },
+        },
+        "additionalProperties": false,
+    })
+}
+
 fn id_property(description: &str) -> Value {
     json!({
         "type": "string",
@@ -441,8 +471,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::new(
             LIST_LIGHTS_TOOL,
-            "List all Hue lights with their current on, brightness, color, and metadata state.",
-            no_arguments_schema(),
+            "List Hue lights as compact rows (id, name, on, brightness, and present color fields); set detail true for full resources; optional on filter.",
+            list_lights_arguments_schema(),
         ),
         ToolDefinition::new(
             GET_LIGHT_TOOL,
@@ -456,8 +486,10 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::new(
             LIST_GROUPS_TOOL,
-            "List all unified Hue rooms and zones with member light IDs and grouped-light state.",
-            no_arguments_schema(),
+            "List unified Hue rooms and zones as compact rows (id, name, kind, grouped_light_id, on, brightness); set detail true for full groups.",
+            list_detail_arguments_schema(
+                "Return full group views instead of compact rows.",
+            ),
         ),
         ToolDefinition::new(
             GET_GROUP_TOOL,
@@ -475,8 +507,10 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::new(
             LIST_SCENES_TOOL,
-            "List all Hue scenes with their group and action definitions.",
-            no_arguments_schema(),
+            "List Hue scenes as compact rows (id, name, group_id); set detail true for full scene resources.",
+            list_detail_arguments_schema(
+                "Return full scene resources instead of compact rows.",
+            ),
         ),
         ToolDefinition::new(
             RECALL_SCENE_TOOL,

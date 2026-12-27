@@ -2,14 +2,16 @@ use std::sync::Mutex;
 
 use hue_tools::{
     BRIDGE_INFO_TOOL, GET_GROUP_TOOL, GET_LIGHT_TOOL, LIST_GROUPS_TOOL, LIST_LIGHTS_TOOL,
-    LIST_SCENES_TOOL, HueBackend, HueResult, HueWriteResult, ToolDefinition, ToolOutcome,
-    execute_tool, execute_tool_json, tool_definitions,
+    LIST_SCENES_TOOL, HueBackend, HueReadResult, HueReadSource, HueResult, HueWriteResult,
+    ToolDefinition, ToolOutcome, execute_tool, execute_tool_json, tool_definitions,
 };
 use libhue::{
     BridgeResource, GroupView, GroupedLightState, HueError, LightResource, LightState,
     MAX_RESOURCE_ID_LEN, MutationResult, ResourceId, SceneRecall, SceneResource,
 };
 use serde_json::{Value, json};
+
+const DEFAULT_AS_OF: &str = "2026-12-27T00:00:00.000Z";
 
 struct FakeBackend {
     bridge: HueResult<BridgeResource>,
@@ -18,6 +20,8 @@ struct FakeBackend {
     groups: HueResult<Vec<GroupView>>,
     group: HueResult<GroupView>,
     scenes: HueResult<Vec<SceneResource>>,
+    source: HueReadSource,
+    as_of: String,
     calls: Mutex<Vec<String>>,
 }
 
@@ -30,6 +34,8 @@ impl FakeBackend {
             groups: Ok(vec![sample_group("room-1", "room")]),
             group: Ok(sample_group("room-1", "room")),
             scenes: Ok(vec![sample_scene("scene-1")]),
+            source: HueReadSource::Cache,
+            as_of: DEFAULT_AS_OF.to_owned(),
             calls: Mutex::new(Vec::new()),
         }
     }
@@ -41,37 +47,41 @@ impl FakeBackend {
     fn calls(&self) -> Vec<String> {
         self.calls.lock().expect("calls lock").clone()
     }
+
+    fn read<T>(&self, value: HueResult<T>) -> HueResult<HueReadResult<T>> {
+        value.map(|value| HueReadResult::new(value, self.source, self.as_of.clone()))
+    }
 }
 
 impl HueBackend for FakeBackend {
-    fn bridge_info(&self) -> HueResult<BridgeResource> {
+    fn bridge_info(&self) -> HueResult<HueReadResult<BridgeResource>> {
         self.record("bridge_info");
-        self.bridge.clone()
+        self.read(self.bridge.clone())
     }
 
-    fn list_lights(&self) -> HueResult<Vec<LightResource>> {
+    fn list_lights(&self) -> HueResult<HueReadResult<Vec<LightResource>>> {
         self.record("list_lights");
-        self.lights.clone()
+        self.read(self.lights.clone())
     }
 
-    fn get_light(&self, id: &ResourceId) -> HueResult<LightResource> {
+    fn get_light(&self, id: &ResourceId) -> HueResult<HueReadResult<LightResource>> {
         self.record(format!("get_light:{}", id.as_str()));
-        self.light.clone()
+        self.read(self.light.clone())
     }
 
-    fn list_groups(&self) -> HueResult<Vec<GroupView>> {
+    fn list_groups(&self) -> HueResult<HueReadResult<Vec<GroupView>>> {
         self.record("list_groups");
-        self.groups.clone()
+        self.read(self.groups.clone())
     }
 
-    fn get_group(&self, id: &ResourceId) -> HueResult<GroupView> {
+    fn get_group(&self, id: &ResourceId) -> HueResult<HueReadResult<GroupView>> {
         self.record(format!("get_group:{}", id.as_str()));
-        self.group.clone()
+        self.read(self.group.clone())
     }
 
-    fn list_scenes(&self) -> HueResult<Vec<SceneResource>> {
+    fn list_scenes(&self) -> HueResult<HueReadResult<Vec<SceneResource>>> {
         self.record("list_scenes");
-        self.scenes.clone()
+        self.read(self.scenes.clone())
     }
 
     fn set_light(
@@ -120,41 +130,67 @@ fn sample_bridge() -> BridgeResource {
     .expect("bridge fixture")
 }
 
-fn sample_light(id: &str) -> LightResource {
-    serde_json::from_value(json!({
+fn light_fixture(id: &str, on: bool, extra: Value) -> LightResource {
+    let mut value = json!({
         "id": id,
         "type": "light",
         "id_v1": "/lights/1",
         "owner": {"rid": "device-1", "rtype": "device"},
         "metadata": {"name": format!("Light {id}"), "archetype": "desk_lamp"},
-        "on": {"on": true},
-        "dimming": {"brightness": 42.5, "min_dim_level": 1.0},
-        "color_temperature": {
-            "mirek": 300,
-            "mirek_valid": true,
-            "mirek_schema": {"mirek_minimum": 153, "mirek_maximum": 500}
-        },
-        "color": {"xy": {"x": 0.3, "y": 0.4}, "gamut_type": "C"}
-    }))
-    .expect("light fixture")
+        "on": {"on": on},
+    });
+    if let Value::Object(extra) = extra {
+        if let Value::Object(map) = &mut value {
+            for (key, item) in extra {
+                map.insert(key, item);
+            }
+        }
+    }
+    serde_json::from_value(value).expect("light fixture")
 }
 
-fn sample_group(id: &str, kind: &str) -> GroupView {
-    serde_json::from_value(json!({
+fn sample_light(id: &str) -> LightResource {
+    light_fixture(
+        id,
+        true,
+        json!({
+            "dimming": {"brightness": 42.5, "min_dim_level": 1.0},
+            "color_temperature": {
+                "mirek": 300,
+                "mirek_valid": true,
+                "mirek_schema": {"mirek_minimum": 153, "mirek_maximum": 500}
+            },
+            "color": {"xy": {"x": 0.3, "y": 0.4}, "gamut_type": "C"}
+        }),
+    )
+}
+
+fn group_fixture(id: &str, kind: &str, grouped_light: Option<Value>) -> GroupView {
+    let mut value = json!({
         "id": id,
         "kind": kind,
         "name": format!("Group {id}"),
         "archetype": "living_room",
         "child_light_ids": ["light-1", "light-2"],
-        "grouped_light": {
+    });
+    if let Some(grouped_light) = grouped_light {
+        value["grouped_light"] = grouped_light;
+    }
+    serde_json::from_value(value).expect("group fixture")
+}
+
+fn sample_group(id: &str, kind: &str) -> GroupView {
+    group_fixture(
+        id,
+        kind,
+        Some(json!({
             "id": "grouped-1",
             "type": "grouped_light",
             "owner": {"rid": id, "rtype": kind},
             "on": {"on": true},
             "dimming": {"brightness": 75.0}
-        }
-    }))
-    .expect("group fixture")
+        })),
+    )
 }
 
 fn sample_scene(id: &str) -> SceneResource {
@@ -221,6 +257,42 @@ fn assert_error(outcome: &ToolOutcome, category: &str, message: &str) {
     );
 }
 
+fn assert_no_nulls(value: &Value) {
+    match value {
+        Value::Null => panic!("unexpected null value"),
+        Value::Array(items) => {
+            for item in items {
+                assert_no_nulls(item);
+            }
+        }
+        Value::Object(map) => {
+            for (key, item) in map {
+                assert!(!item.is_null(), "null field {key}");
+                assert_no_nulls(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn cache_result(payload: Value) -> Value {
+    let mut result = payload.as_object().expect("payload object").clone();
+    result.insert("source".to_owned(), json!("cache"));
+    result.insert("as_of".to_owned(), json!(DEFAULT_AS_OF));
+    json!({"ok": true, "result": Value::Object(result)})
+}
+
+fn compact_light_json(id: &str) -> Value {
+    json!({
+        "id": id,
+        "name": format!("Light {id}"),
+        "on": true,
+        "brightness": 42.5,
+        "color": {"xy": {"x": 0.3, "y": 0.4}},
+        "color_temperature": {"mirek": 300}
+    })
+}
+
 #[test]
 fn tool_definitions_expose_six_read_tool_contracts() {
     let definitions = read_tool_definitions();
@@ -254,34 +326,43 @@ fn tool_definitions_expose_six_read_tool_contracts() {
 #[test]
 fn tool_definitions_match_argument_requirements() {
     let definitions = read_tool_definitions();
-    let no_argument_tools = [
-        BRIDGE_INFO_TOOL,
-        LIST_LIGHTS_TOOL,
-        LIST_GROUPS_TOOL,
-        LIST_SCENES_TOOL,
-    ];
     for definition in &definitions {
         let parameters = definition.parameters();
         let properties = parameters["properties"]
             .as_object()
             .expect("properties object");
-        if no_argument_tools.contains(&definition.name()) {
-            assert!(properties.is_empty());
-            assert!(parameters.get("required").is_none());
-        } else {
-            assert_eq!(properties.len(), 1);
-            let id = &properties["id"];
-            assert_eq!(id["type"], "string");
-            assert_eq!(id["minLength"], 1);
-            assert_eq!(id["maxLength"], MAX_RESOURCE_ID_LEN);
-            assert_eq!(id["pattern"], "^[A-Za-z0-9_-]+$");
-            assert_eq!(parameters["required"], json!(["id"]));
+        match definition.name() {
+            BRIDGE_INFO_TOOL => {
+                assert!(properties.is_empty());
+                assert!(parameters.get("required").is_none());
+            }
+            LIST_LIGHTS_TOOL => {
+                assert_eq!(properties.len(), 2);
+                assert_eq!(properties["on"]["type"], "boolean");
+                assert_eq!(properties["detail"]["type"], "boolean");
+                assert!(parameters.get("required").is_none());
+            }
+            LIST_GROUPS_TOOL | LIST_SCENES_TOOL => {
+                assert_eq!(properties.len(), 1);
+                assert_eq!(properties["detail"]["type"], "boolean");
+                assert!(parameters.get("required").is_none());
+            }
+            GET_LIGHT_TOOL | GET_GROUP_TOOL => {
+                assert_eq!(properties.len(), 1);
+                let id = &properties["id"];
+                assert_eq!(id["type"], "string");
+                assert_eq!(id["minLength"], 1);
+                assert_eq!(id["maxLength"], MAX_RESOURCE_ID_LEN);
+                assert_eq!(id["pattern"], "^[A-Za-z0-9_-]+$");
+                assert_eq!(parameters["required"], json!(["id"]));
+            }
+            other => panic!("unexpected read tool: {other}"),
         }
     }
 }
 
 #[test]
-fn no_argument_tools_accept_empty_object_and_call_backend() {
+fn read_tools_accept_empty_object_and_call_backend() {
     let backend = FakeBackend::new();
     for tool in [
         BRIDGE_INFO_TOOL,
@@ -299,7 +380,7 @@ fn no_argument_tools_accept_empty_object_and_call_backend() {
 }
 
 #[test]
-fn no_argument_tools_reject_unknown_arguments_without_calling_backend() {
+fn read_tools_reject_unknown_arguments_without_calling_backend() {
     for tool in [
         BRIDGE_INFO_TOOL,
         LIST_LIGHTS_TOOL,
@@ -309,6 +390,52 @@ fn no_argument_tools_reject_unknown_arguments_without_calling_backend() {
         let backend = FakeBackend::new();
         let outcome = execute_tool(&backend, tool, &json!({"name": "desk"}));
         assert_error(&outcome, "validation", "unknown argument: name");
+        assert!(backend.calls().is_empty());
+    }
+    for tool in [LIST_LIGHTS_TOOL, LIST_GROUPS_TOOL, LIST_SCENES_TOOL] {
+        let backend = FakeBackend::new();
+        let outcome = execute_tool(
+            &backend,
+            tool,
+            &json!({"fresh_within_ms": 5000}),
+        );
+        assert_error(
+            &outcome,
+            "validation",
+            "unknown argument: fresh_within_ms",
+        );
+        assert!(backend.calls().is_empty());
+    }
+}
+
+#[test]
+fn list_argument_validation_rejects_invalid_types_without_calling_backend() {
+    for value in [Value::Null, json!(1), json!("true"), json!([])] {
+        for tool in [LIST_GROUPS_TOOL, LIST_SCENES_TOOL] {
+            let backend = FakeBackend::new();
+            let outcome = execute_tool(&backend, tool, &json!({"detail": value}));
+            assert_error(
+                &outcome,
+                "validation",
+                "argument detail must be a boolean",
+            );
+            assert!(backend.calls().is_empty());
+        }
+        let backend = FakeBackend::new();
+        let outcome = execute_tool(&backend, LIST_LIGHTS_TOOL, &json!({"detail": value}));
+        assert_error(
+            &outcome,
+            "validation",
+            "argument detail must be a boolean",
+        );
+        let outcome = execute_tool(&backend, LIST_LIGHTS_TOOL, &json!({"on": value}));
+        assert_error(&outcome, "validation", "argument on must be a boolean");
+        assert!(backend.calls().is_empty());
+    }
+    for tool in [LIST_GROUPS_TOOL, LIST_SCENES_TOOL] {
+        let backend = FakeBackend::new();
+        let outcome = execute_tool(&backend, tool, &json!({"on": true}));
+        assert_error(&outcome, "validation", "unknown argument: on");
         assert!(backend.calls().is_empty());
     }
 }
@@ -402,65 +529,223 @@ fn invalid_id_errors_do_not_echo_argument_value() {
 }
 
 #[test]
-fn bridge_info_returns_stable_success_envelope() {
+fn bridge_info_returns_stable_success_envelope_with_freshness_metadata() {
     let backend = FakeBackend::new();
     let outcome = execute_tool(&backend, BRIDGE_INFO_TOOL, &json!({}));
     assert_success(&outcome);
     assert_eq!(
         outcome_json(&outcome),
-        json!({
-            "ok": true,
-            "result": {
-                "bridge": serde_json::to_value(sample_bridge()).expect("bridge json"),
-            }
-        })
+        cache_result(json!({
+            "bridge": serde_json::to_value(sample_bridge()).expect("bridge json"),
+        }))
     );
 }
 
 #[test]
-fn list_lights_returns_stable_success_envelope() {
+fn list_lights_returns_compact_rows_by_default() {
     let backend = FakeBackend::new();
     let outcome = execute_tool(&backend, LIST_LIGHTS_TOOL, &json!({}));
-    assert_success(&outcome);
-    let lights = vec![sample_light("light-1"), sample_light("light-2")];
+    let value = assert_success(&outcome);
     assert_eq!(
-        outcome_json(&outcome),
-        json!({
-            "ok": true,
-            "result": {
-                "lights": serde_json::to_value(&lights).expect("lights json"),
-            }
-        })
+        value,
+        cache_result(json!({
+            "lights": [compact_light_json("light-1"), compact_light_json("light-2")],
+        }))
+    );
+    assert_no_nulls(&value);
+    assert_eq!(
+        outcome_json(&execute_tool(&backend, LIST_LIGHTS_TOOL, &json!({"detail": false}))),
+        value
     );
 }
 
 #[test]
-fn get_light_forwards_validated_id_and_returns_light() {
+fn list_lights_detail_returns_full_shape() {
+    let backend = FakeBackend::new();
+    let outcome = execute_tool(&backend, LIST_LIGHTS_TOOL, &json!({"detail": true}));
+    let value = assert_success(&outcome);
+    let lights = vec![sample_light("light-1"), sample_light("light-2")];
+    assert_eq!(
+        value,
+        cache_result(json!({
+            "lights": serde_json::to_value(&lights).expect("lights json"),
+        }))
+    );
+}
+
+#[test]
+fn list_lights_on_filter_selects_matching_lights() {
+    let mut backend = FakeBackend::new();
+    backend.lights = Ok(vec![
+        light_fixture("light-on", true, json!({"dimming": {"brightness": 55.0}})),
+        light_fixture("light-off", false, json!({"dimming": {"brightness": 10.0}})),
+        light_fixture("light-min", false, json!({})),
+    ]);
+
+    let on_true = assert_success(&execute_tool(
+        &backend,
+        LIST_LIGHTS_TOOL,
+        &json!({"on": true}),
+    ));
+    let expected_on = json!([
+        {"id": "light-on", "name": "Light light-on", "on": true, "brightness": 55.0}
+    ]);
+    assert_eq!(
+        on_true,
+        cache_result(json!({"lights": expected_on}))
+    );
+
+    let on_false = assert_success(&execute_tool(
+        &backend,
+        LIST_LIGHTS_TOOL,
+        &json!({"on": false}),
+    ));
+    let expected_off = json!([
+        {"id": "light-off", "name": "Light light-off", "on": false, "brightness": 10.0},
+        {"id": "light-min", "name": "Light light-min", "on": false}
+    ]);
+    assert_eq!(
+        on_false,
+        cache_result(json!({"lights": expected_off}))
+    );
+    assert_eq!(backend.calls(), vec!["list_lights", "list_lights"]);
+
+    let all = assert_success(&execute_tool(&backend, LIST_LIGHTS_TOOL, &json!({})));
+    assert_eq!(all["result"]["lights"].as_array().expect("lights").len(), 3);
+
+    let detailed_off = assert_success(&execute_tool(
+        &backend,
+        LIST_LIGHTS_TOOL,
+        &json!({"on": false, "detail": true}),
+    ));
+    let full_off = vec![
+        light_fixture("light-off", false, json!({"dimming": {"brightness": 10.0}})),
+        light_fixture("light-min", false, json!({})),
+    ];
+    assert_eq!(
+        detailed_off,
+        cache_result(json!({
+            "lights": serde_json::to_value(&full_off).expect("lights json"),
+        }))
+    );
+}
+
+#[test]
+fn compact_rows_omit_absent_optional_fields_without_nulls() {
+    let mut backend = FakeBackend::new();
+    backend.lights = Ok(vec![
+        light_fixture("light-min", false, json!({})),
+        light_fixture(
+            "light-warm",
+            true,
+            json!({"color_temperature": {"mirek": 400}, "dimming": {"brightness": 12.0}}),
+        ),
+    ]);
+    backend.groups = Ok(vec![
+        group_fixture("room-empty", "room", None),
+        group_fixture(
+            "zone-on",
+            "zone",
+            Some(json!({
+                "id": "grouped-2",
+                "type": "grouped_light",
+                "owner": {"rid": "zone-on", "rtype": "zone"},
+                "on": {"on": false}
+            })),
+        ),
+    ]);
+    let lights = assert_success(&execute_tool(&backend, LIST_LIGHTS_TOOL, &json!({})));
+    assert_eq!(
+        lights["result"]["lights"],
+        json!([
+            {"id": "light-min", "name": "Light light-min", "on": false},
+            {
+                "id": "light-warm",
+                "name": "Light light-warm",
+                "on": true,
+                "brightness": 12.0,
+                "color_temperature": {"mirek": 400}
+            }
+        ])
+    );
+    assert_no_nulls(&lights);
+    assert!(lights["result"]["lights"][0].get("brightness").is_none());
+    assert!(lights["result"]["lights"][0].get("color").is_none());
+    assert!(lights["result"]["lights"][0].get("color_temperature").is_none());
+
+    let groups = assert_success(&execute_tool(&backend, LIST_GROUPS_TOOL, &json!({})));
+    assert_eq!(
+        groups["result"]["groups"],
+        json!([
+            {"id": "room-empty", "name": "Group room-empty", "kind": "room"},
+            {
+                "id": "zone-on",
+                "name": "Group zone-on",
+                "kind": "zone",
+                "grouped_light_id": "grouped-2",
+                "on": false
+            }
+        ])
+    );
+    assert_no_nulls(&groups);
+    assert!(groups["result"]["groups"][0].get("grouped_light_id").is_none());
+    assert!(groups["result"]["groups"][0].get("on").is_none());
+    assert!(groups["result"]["groups"][0].get("brightness").is_none());
+    assert!(groups["result"]["groups"][1].get("brightness").is_none());
+}
+
+#[test]
+fn get_light_forwards_validated_id_and_returns_full_light_with_metadata() {
     let backend = FakeBackend::new();
     let outcome = execute_tool(&backend, GET_LIGHT_TOOL, &json!({"id": "light-1"}));
     assert_success(&outcome);
     assert_eq!(
         outcome_json(&outcome),
-        json!({
-            "ok": true,
-            "result": {
-                "light": serde_json::to_value(sample_light("light-1")).expect("light json"),
-            }
-        })
+        cache_result(json!({
+            "light": serde_json::to_value(sample_light("light-1")).expect("light json"),
+        }))
     );
     assert_eq!(backend.calls(), vec!["get_light:light-1"]);
 }
 
 #[test]
-fn list_groups_returns_stable_group_shape() {
+fn list_groups_returns_compact_rows_by_default() {
     let backend = FakeBackend::new();
     let outcome = execute_tool(&backend, LIST_GROUPS_TOOL, &json!({}));
     let value = assert_success(&outcome);
-    let groups = value["result"]["groups"]
-        .as_array()
-        .expect("groups array");
-    assert_eq!(groups.len(), 1);
-    let group = &groups[0];
+    assert_eq!(
+        value,
+        cache_result(json!({
+            "groups": [{
+                "id": "room-1",
+                "name": "Group room-1",
+                "kind": "room",
+                "grouped_light_id": "grouped-1",
+                "on": true,
+                "brightness": 75.0
+            }],
+        }))
+    );
+    assert_no_nulls(&value);
+    assert_eq!(
+        outcome_json(&execute_tool(&backend, LIST_GROUPS_TOOL, &json!({"detail": false}))),
+        value
+    );
+}
+
+#[test]
+fn list_groups_detail_returns_full_shape() {
+    let backend = FakeBackend::new();
+    let outcome = execute_tool(&backend, LIST_GROUPS_TOOL, &json!({"detail": true}));
+    let value = assert_success(&outcome);
+    let groups = vec![sample_group("room-1", "room")];
+    assert_eq!(
+        value,
+        cache_result(json!({
+            "groups": serde_json::to_value(&groups).expect("groups json"),
+        }))
+    );
+    let group = &value["result"]["groups"][0];
     assert_eq!(group["id"], "room-1");
     assert_eq!(group["kind"], "room");
     assert_eq!(group["name"], "Group room-1");
@@ -468,71 +753,99 @@ fn list_groups_returns_stable_group_shape() {
     assert_eq!(group["child_light_ids"], json!(["light-1", "light-2"]));
     assert_eq!(group["grouped_light"]["id"], "grouped-1");
     assert_eq!(group["grouped_light"]["on"]["on"], true);
-    let groups = vec![sample_group("room-1", "room")];
-    assert_eq!(
-        value,
-        json!({
-            "ok": true,
-            "result": {
-                "groups": serde_json::to_value(&groups).expect("groups json"),
-            }
-        })
-    );
 }
 
 #[test]
-fn get_group_forwards_validated_id_and_returns_group() {
+fn get_group_forwards_validated_id_and_returns_group_with_metadata() {
     let backend = FakeBackend::new();
     let outcome = execute_tool(&backend, GET_GROUP_TOOL, &json!({"id": "room-1"}));
     assert_success(&outcome);
     assert_eq!(
         outcome_json(&outcome),
-        json!({
-            "ok": true,
-            "result": {
-                "group": serde_json::to_value(sample_group("room-1", "room"))
-                    .expect("group json"),
-            }
-        })
+        cache_result(json!({
+            "group": serde_json::to_value(sample_group("room-1", "room"))
+                .expect("group json"),
+        }))
     );
     assert_eq!(backend.calls(), vec!["get_group:room-1"]);
 }
 
 #[test]
-fn list_scenes_returns_stable_success_envelope() {
+fn list_scenes_returns_compact_rows_by_default() {
     let backend = FakeBackend::new();
     let outcome = execute_tool(&backend, LIST_SCENES_TOOL, &json!({}));
-    assert_success(&outcome);
-    let scenes = vec![sample_scene("scene-1")];
+    let value = assert_success(&outcome);
     assert_eq!(
-        outcome_json(&outcome),
-        json!({
-            "ok": true,
-            "result": {
-                "scenes": serde_json::to_value(&scenes).expect("scenes json"),
-            }
-        })
+        value,
+        cache_result(json!({
+            "scenes": [{
+                "id": "scene-1",
+                "name": "Scene scene-1",
+                "group_id": "room-1"
+            }],
+        }))
+    );
+    assert_no_nulls(&value);
+    assert_eq!(
+        outcome_json(&execute_tool(&backend, LIST_SCENES_TOOL, &json!({"detail": false}))),
+        value
     );
 }
 
 #[test]
-fn list_tools_return_empty_arrays() {
+fn list_scenes_detail_returns_full_shape() {
+    let backend = FakeBackend::new();
+    let outcome = execute_tool(&backend, LIST_SCENES_TOOL, &json!({"detail": true}));
+    let value = assert_success(&outcome);
+    let scenes = vec![sample_scene("scene-1")];
+    assert_eq!(
+        value,
+        cache_result(json!({
+            "scenes": serde_json::to_value(&scenes).expect("scenes json"),
+        }))
+    );
+}
+
+#[test]
+fn list_tools_return_empty_arrays_with_freshness_metadata() {
     let mut backend = FakeBackend::new();
     backend.lights = Ok(Vec::new());
     backend.groups = Ok(Vec::new());
     backend.scenes = Ok(Vec::new());
     assert_eq!(
         outcome_json(&execute_tool(&backend, LIST_LIGHTS_TOOL, &json!({}))),
-        json!({"ok": true, "result": {"lights": []}})
+        cache_result(json!({"lights": []}))
     );
     assert_eq!(
         outcome_json(&execute_tool(&backend, LIST_GROUPS_TOOL, &json!({}))),
-        json!({"ok": true, "result": {"groups": []}})
+        cache_result(json!({"groups": []}))
     );
     assert_eq!(
         outcome_json(&execute_tool(&backend, LIST_SCENES_TOOL, &json!({}))),
-        json!({"ok": true, "result": {"scenes": []}})
+        cache_result(json!({"scenes": []}))
     );
+}
+
+#[test]
+fn read_tools_report_live_source_and_as_of_metadata() {
+    let mut backend = FakeBackend::new();
+    backend.source = HueReadSource::Live;
+    backend.as_of = "2026-12-27T01:02:03.004Z".to_owned();
+    for (tool, arguments) in [
+        (BRIDGE_INFO_TOOL, json!({})),
+        (LIST_LIGHTS_TOOL, json!({})),
+        (GET_LIGHT_TOOL, json!({"id": "light-1"})),
+        (LIST_GROUPS_TOOL, json!({})),
+        (GET_GROUP_TOOL, json!({"id": "room-1"})),
+        (LIST_SCENES_TOOL, json!({})),
+    ] {
+        let value = assert_success(&execute_tool(&backend, tool, &arguments));
+        assert_eq!(value["result"]["source"], "live", "{tool}");
+        assert_eq!(
+            value["result"]["as_of"], "2026-12-27T01:02:03.004Z",
+            "{tool}"
+        );
+    }
 }
 
 #[test]

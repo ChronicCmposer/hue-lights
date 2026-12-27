@@ -2,10 +2,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use hue_harness::{Harness, HarnessOptions, ListenerStatus, SeedStatus};
-use hue_tools::{SET_LIGHT_TOOL, execute_tool};
+use hue_harness::{Clock, FixedClock, Harness, HarnessOptions, ListenerStatus, SeedStatus};
+use hue_tools::{HueReadSource, SET_LIGHT_TOOL, execute_tool};
 use libhue::state::DimmingState;
 use libhue::{
     BridgeEndpoint, BridgeTrustConfig, ErrorCategory, HueClientOptions, HttpTimeouts, LightState,
@@ -259,6 +259,16 @@ impl TestBridge {
         .expect("harness start")
     }
 
+    fn harness_with_clock(&self, clock: Arc<dyn Clock>) -> Harness {
+        Harness::start(
+            HarnessOptions::new(self.endpoint.clone(), trust_config())
+                .with_client_options(client_options())
+                .with_reconnect(reconnect_policy())
+                .with_clock(clock),
+        )
+        .expect("harness start")
+    }
+
     fn stop(mut self) {
         if let Some(stop) = self.stop.take() {
             stop.store(true, Ordering::SeqCst);
@@ -463,6 +473,39 @@ fn light_json(id: &str, name: &str, on: bool, brightness: f64) -> Value {
     })
 }
 
+fn room_json() -> Value {
+    json!({
+        "id": "room-1",
+        "type": "room",
+        "id_v1": "/groups/1",
+        "children": [{"rid": "light-1", "rtype": "light"}],
+        "services": [],
+        "metadata": {"name": "Living Room", "archetype": "living_room"}
+    })
+}
+
+fn grouped_light_json() -> Value {
+    json!({
+        "id": "grouped-1",
+        "type": "grouped_light",
+        "id_v1": "/groups/1/grouped_light",
+        "owner": {"rid": "room-1", "rtype": "room"},
+        "on": {"on": true},
+        "dimming": {"brightness": 65.0}
+    })
+}
+
+fn scene_json() -> Value {
+    json!({
+        "id": "scene-1",
+        "type": "scene",
+        "id_v1": "/scenes/1",
+        "actions": [],
+        "group": {"rid": "room-1", "rtype": "room"},
+        "metadata": {"name": "Relax", "archetype": "relax"}
+    })
+}
+
 fn resource_id(id: &str) -> ResourceId {
     ResourceId::parse(id).expect("resource id")
 }
@@ -511,7 +554,7 @@ fn startup_seed_populates_store_and_listener_events_update_selectors() {
     );
     wait_connected(&harness);
     let backend = harness.backend();
-    let lights = backend.list_lights().expect("lights");
+    let lights = backend.list_lights().expect("lights").into_value();
     assert_eq!(lights.len(), 1);
     assert!(!lights[0].on().on());
     assert_eq!(
@@ -533,6 +576,7 @@ fn startup_seed_populates_store_and_listener_events_update_selectors() {
         backend
             .get_light(&resource_id("light-1"))
             .map(|light| {
+                let light = light.into_value();
                 light.on().on()
                     && light
                         .dimming()
@@ -551,7 +595,8 @@ fn startup_seed_populates_store_and_listener_events_update_selectors() {
     server.state.add_resource(light_json("light-2", "New", true, 33.0));
     let light = backend
         .get_light(&resource_id("light-2"))
-        .expect("cache miss live fetch");
+        .expect("cache miss live fetch")
+        .into_value();
     assert_eq!(light.metadata().name(), "New");
     assert_eq!(
         server
@@ -561,13 +606,99 @@ fn startup_seed_populates_store_and_listener_events_update_selectors() {
     );
     backend
         .get_light(&resource_id("light-2"))
-        .expect("cache hit");
+        .expect("cache hit")
+        .into_value();
     assert_eq!(
         server
             .state
             .count_requests("GET", "/clip/v2/resource/light/light-2"),
         1
     );
+    harness.shutdown().expect("shutdown");
+    server.state.close_streams();
+    wait_until("stream closed", Duration::from_secs(2), || {
+        server.state.active_streams() == 0
+    });
+    server.stop();
+}
+
+#[test]
+fn read_results_report_cache_or_live_source_and_snapshot_timestamp() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+        room_json(),
+        grouped_light_json(),
+        scene_json(),
+    ]);
+    let clock = Arc::new(FixedClock::new(
+        UNIX_EPOCH + Duration::from_millis(1_577_882_096_789),
+    ));
+    let harness = server.harness_with_clock(clock);
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let timestamp = "2020-01-01T12:34:56.789Z";
+
+    let bridge = backend.bridge_info().expect("cached bridge");
+    assert_eq!(bridge.source(), HueReadSource::Cache);
+    assert_eq!(bridge.as_of(), timestamp);
+    assert_eq!(bridge.value().id(), &resource_id("bridge-1"));
+
+    let lights = backend.list_lights().expect("cached lights");
+    assert_eq!(lights.source(), HueReadSource::Cache);
+    assert_eq!(lights.as_of(), timestamp);
+    assert_eq!(lights.value().len(), 1);
+
+    let light = backend
+        .get_light(&resource_id("light-1"))
+        .expect("cached light");
+    assert_eq!(light.source(), HueReadSource::Cache);
+    assert_eq!(light.as_of(), timestamp);
+    assert!(!light.value().on().on());
+
+    let groups = backend.list_groups().expect("cached groups");
+    assert_eq!(groups.source(), HueReadSource::Cache);
+    assert_eq!(groups.as_of(), timestamp);
+    assert_eq!(groups.value().len(), 1);
+
+    let group = backend
+        .get_group(&resource_id("room-1"))
+        .expect("cached group");
+    assert_eq!(group.source(), HueReadSource::Cache);
+    assert_eq!(group.as_of(), timestamp);
+    assert_eq!(group.value().name(), "Living Room");
+
+    let scenes = backend.list_scenes().expect("cached scenes");
+    assert_eq!(scenes.source(), HueReadSource::Cache);
+    assert_eq!(scenes.as_of(), timestamp);
+    assert_eq!(scenes.value().len(), 1);
+
+    server.state.close_streams();
+    wait_disconnected(&harness);
+    server.state.set_resources(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 77.0),
+        room_json(),
+        grouped_light_json(),
+        scene_json(),
+    ]);
+
+    let live = backend
+        .get_light(&resource_id("light-1"))
+        .expect("live light");
+    assert_eq!(live.source(), HueReadSource::Live);
+    assert_eq!(live.as_of(), timestamp);
+    assert!(live.value().on().on());
+
+    let live_list = backend.list_lights().expect("live lights");
+    assert_eq!(live_list.source(), HueReadSource::Live);
+    assert_eq!(live_list.as_of(), timestamp);
+    assert!(live_list.value()[0].on().on());
+
+    let live_bridge = backend.bridge_info().expect("live bridge");
+    assert_eq!(live_bridge.source(), HueReadSource::Live);
+    assert_eq!(live_bridge.as_of(), timestamp);
+
     harness.shutdown().expect("shutdown");
     server.state.close_streams();
     wait_until("stream closed", Duration::from_secs(2), || {
@@ -613,6 +744,7 @@ fn disconnect_uses_live_fallback_and_reconnect_reseeds_store() {
     assert!(!backend
         .get_light(&resource_id("light-1"))
         .expect("cached light")
+        .into_value()
         .on()
         .on());
     server.state.close_streams();
@@ -625,7 +757,8 @@ fn disconnect_uses_live_fallback_and_reconnect_reseeds_store() {
     ]);
     let live = backend
         .get_light(&resource_id("light-1"))
-        .expect("live fallback");
+        .expect("live fallback")
+        .into_value();
     assert!(live.on().on());
     assert_eq!(
         server
@@ -692,7 +825,10 @@ fn set_success_patches_cache_and_set_failure_leaves_cache_untouched() {
     assert_eq!(write.observed()["on"]["on"], true);
     assert_eq!(write.observed()["dimming"]["brightness"], 42.0);
     assert!(write.diagnostics().is_empty());
-    let light = backend.get_light(&resource_id("light-1")).expect("light");
+    let light = backend
+        .get_light(&resource_id("light-1"))
+        .expect("light")
+        .into_value();
     assert!(light.on().on());
     assert_eq!(light.dimming().expect("dimming").brightness(), 42.0);
     assert_eq!(
@@ -709,7 +845,10 @@ fn set_success_patches_cache_and_set_failure_leaves_cache_untouched() {
     };
     assert_eq!(error.category(), ErrorCategory::Http);
     assert_eq!(error.status_code(), Some(400));
-    let unchanged = backend.get_light(&resource_id("light-1")).expect("light");
+    let unchanged = backend
+        .get_light(&resource_id("light-1"))
+        .expect("light")
+        .into_value();
     assert!(unchanged.on().on());
     assert_eq!(unchanged.dimming().expect("dimming").brightness(), 42.0);
     assert_eq!(
@@ -757,7 +896,8 @@ fn set_light_waits_for_confirming_event_before_returning_and_reading() {
     );
     let cached = backend
         .get_light(&resource_id("light-1"))
-        .expect("cached light");
+        .expect("cached light")
+        .into_value();
     assert!(
         !cached.on().on(),
         "optimistic echo changed the cache before the confirming event"
@@ -788,7 +928,8 @@ fn set_light_waits_for_confirming_event_before_returning_and_reading() {
     assert_eq!(value["result"]["observed"]["dimming"]["brightness"], 42.0);
     let confirmed = backend
         .get_light(&resource_id("light-1"))
-        .expect("confirmed light");
+        .expect("confirmed light")
+        .into_value();
     assert!(confirmed.on().on());
     assert_eq!(confirmed.dimming().expect("dimming").brightness(), 42.0);
     harness.shutdown().expect("shutdown");

@@ -22,7 +22,7 @@ fn unchanged(state: &StoreState) -> Transition {
     }
 }
 
-pub fn reduce(state: &StoreState, action: StoreAction) -> Transition {
+pub fn reduce(state: &StoreState, action: StoreAction, timestamp: &str) -> Transition {
     match action {
         StoreAction::SeedStarted => {
             let generation = state.seed_generation + 1;
@@ -46,7 +46,8 @@ pub fn reduce(state: &StoreState, action: StoreAction) -> Transition {
             let mut next = state.clone();
             let mut snapshots = BTreeMap::new();
             for snapshot in resources {
-                snapshots.insert(snapshot.key().clone(), snapshot);
+                let key = snapshot.key().clone();
+                snapshots.insert(key, snapshot.with_updated_at(timestamp));
             }
             next.resources = snapshots;
             next.fetches.clear();
@@ -74,7 +75,7 @@ pub fn reduce(state: &StoreState, action: StoreAction) -> Transition {
             for message in messages {
                 let operation = message.operation();
                 for resource in message.into_resources() {
-                    apply_event(&mut next, operation, resource);
+                    apply_event(&mut next, operation, resource, timestamp);
                 }
             }
             Transition {
@@ -112,7 +113,8 @@ pub fn reduce(state: &StoreState, action: StoreAction) -> Transition {
                 return unchanged(state);
             }
             let mut next = state.clone();
-            next.resources.insert(key.clone(), snapshot);
+            next.resources
+                .insert(key.clone(), snapshot.with_updated_at(timestamp));
             next.fetches.remove(&key);
             Transition {
                 state: next,
@@ -138,7 +140,8 @@ pub fn reduce(state: &StoreState, action: StoreAction) -> Transition {
             }
             for snapshot in snapshots {
                 let key = snapshot.key().clone();
-                next.resources.insert(key.clone(), snapshot);
+                next.resources
+                    .insert(key.clone(), snapshot.with_updated_at(timestamp));
                 next.fetches.remove(&key);
             }
             Transition {
@@ -168,12 +171,19 @@ fn insert_fetch(
     fetches.insert(key, status);
 }
 
-fn apply_event(state: &mut StoreState, operation: EventOperation, resource: EventResource) {
+fn apply_event(
+    state: &mut StoreState,
+    operation: EventOperation,
+    resource: EventResource,
+    timestamp: &str,
+) {
     let snapshot = ResourceSnapshot::from_event_resource(resource);
     let key = snapshot.key().clone();
     match operation {
         EventOperation::Add => {
-            state.resources.insert(key.clone(), snapshot);
+            state
+                .resources
+                .insert(key.clone(), snapshot.with_updated_at(timestamp));
             state.fetches.remove(&key);
         }
         EventOperation::Update => {
@@ -182,7 +192,9 @@ fn apply_event(state: &mut StoreState, operation: EventOperation, resource: Even
                 .get(&key)
                 .map(|existing| existing.merged(snapshot.fields()));
             if let Some(merged) = merged {
-                state.resources.insert(key.clone(), merged);
+                state
+                    .resources
+                    .insert(key.clone(), merged.with_updated_at(timestamp));
                 state.fetches.remove(&key);
             }
         }

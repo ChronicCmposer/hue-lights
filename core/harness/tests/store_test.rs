@@ -2,7 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hue_harness::{
     Clock, Effect, FetchStatus, FileStateLogger, FixedClock, ListenerStatus, MAX_FETCH_STATES,
@@ -12,8 +12,41 @@ use hue_harness::{
 use libhue::{ErrorCategory, EventMessage, HueError, ResourceId};
 use serde_json::{Value, json};
 
+const FIXED_TIMESTAMP: &str = "2020-01-01T12:34:56.789Z";
+const EPOCH_TIMESTAMP: &str = "1970-01-01T00:00:00.000Z";
+
+struct StepClock {
+    millis: Mutex<u64>,
+}
+
+impl StepClock {
+    fn new(millis: u64) -> Self {
+        Self {
+            millis: Mutex::new(millis),
+        }
+    }
+
+    fn set(&self, millis: u64) {
+        *self.millis.lock().expect("clock lock") = millis;
+    }
+}
+
+impl Clock for StepClock {
+    fn now(&self) -> SystemTime {
+        let millis = *self.millis.lock().expect("clock lock");
+        UNIX_EPOCH + Duration::from_millis(millis)
+    }
+}
+
 fn apply(store: &Store, action: StoreAction) {
     store.dispatch(action).expect("dispatch");
+}
+
+fn with_updated_at(mut value: Value, updated_at: &str) -> Value {
+    if let Value::Object(map) = &mut value {
+        map.insert("updated_at".to_owned(), json!(updated_at));
+    }
+    value
 }
 
 fn fixed_clock(millis_since_epoch: u64) -> Arc<dyn Clock> {
@@ -328,12 +361,12 @@ fn grouped_light_empty_optional_state_objects_decode_in_store_selectors() {
 fn seed_started_increments_generation_and_requests_seed_effect() {
     let initial = StoreState::default();
 
-    let first = reduce(&initial, StoreAction::SeedStarted);
+    let first = reduce(&initial, StoreAction::SeedStarted, FIXED_TIMESTAMP);
     assert_eq!(first.state.seed_generation(), 1);
     assert_eq!(first.state.seed_status(), &SeedStatus::Loading);
     assert_eq!(first.effects, vec![Effect::LoadSeed { generation: 1 }]);
 
-    let second = reduce(&first.state, StoreAction::SeedStarted);
+    let second = reduce(&first.state, StoreAction::SeedStarted, FIXED_TIMESTAMP);
     assert_eq!(second.state.seed_generation(), 2);
     assert_eq!(second.state.seed_status(), &SeedStatus::Loading);
     assert_eq!(second.effects, vec![Effect::LoadSeed { generation: 2 }]);
@@ -425,6 +458,87 @@ fn seed_succeeded_populates_snapshots_and_selectors() {
 }
 
 #[test]
+fn snapshots_track_last_update_time_from_the_injected_clock() {
+    let clock = Arc::new(StepClock::new(1_577_882_096_789));
+    let store = Store::with_logger_and_clock(Arc::new(MemoryStateLogger::new()), clock.clone());
+    apply(&store, StoreAction::SeedStarted);
+    apply(&store, StoreAction::SeedSucceeded {
+        generation: 1,
+        resources: vec![
+            snapshot(light_json("light-1", "device-1", "Desk", true, 42.5)),
+            snapshot(light_json("light-2", "device-2", "Lamp", false, 20.0)),
+            snapshot(bridge_json()),
+        ],
+    });
+    let first_key = resource_key("light", "light-1");
+    let second_key = resource_key("light", "light-2");
+    let bridge_key = resource_key("bridge", "bridge-1");
+    let state = store.state();
+    assert_eq!(
+        state.resource(&first_key).expect("light").updated_at(),
+        FIXED_TIMESTAMP
+    );
+    assert_eq!(
+        state.resource(&bridge_key).expect("bridge").updated_at(),
+        FIXED_TIMESTAMP
+    );
+    assert_eq!(state.oldest_updated_at(&["light"]), Some(FIXED_TIMESTAMP));
+    assert_eq!(state.oldest_updated_at(&["scene"]), None);
+
+    clock.set(1_577_882_097_789);
+    apply(&store, StoreAction::EventReceived {
+        messages: vec![event_message(
+            "update",
+            vec![json!({"id": "light-1", "type": "light", "on": {"on": false}})],
+        )],
+    });
+    let state = store.state();
+    assert_eq!(
+        state.resource(&first_key).expect("light").updated_at(),
+        "2020-01-01T12:34:57.789Z"
+    );
+    assert_eq!(state.oldest_updated_at(&["light"]), Some(FIXED_TIMESTAMP));
+
+    clock.set(1_577_882_098_789);
+    apply(&store, StoreAction::LiveFetchStarted {
+        key: second_key.clone(),
+    });
+    apply(&store, StoreAction::LiveFetchSucceeded {
+        snapshot: snapshot(light_json("light-2", "device-2", "Lamp", true, 30.0)),
+    });
+    let state = store.state();
+    assert_eq!(
+        state.resource(&second_key).expect("light").updated_at(),
+        "2020-01-01T12:34:58.789Z"
+    );
+    assert_eq!(
+        state.oldest_updated_at(&["light"]),
+        Some("2020-01-01T12:34:57.789Z")
+    );
+
+    clock.set(1_577_882_099_789);
+    apply(&store, StoreAction::ResourcesStored {
+        replace: false,
+        snapshots: vec![snapshot(light_json(
+            "light-2", "device-2", "Lamp", false, 35.0,
+        ))],
+    });
+    let state = store.state();
+    assert_eq!(
+        state.resource(&second_key).expect("light").updated_at(),
+        "2020-01-01T12:34:59.789Z"
+    );
+    assert_eq!(
+        state.oldest_updated_at(&["light"]),
+        Some("2020-01-01T12:34:57.789Z")
+    );
+    assert_eq!(
+        state.oldest_updated_at(&["light", "bridge"]),
+        Some(FIXED_TIMESTAMP)
+    );
+}
+
+#[test]
 fn seed_success_replaces_cache_and_clears_fetch_state() {
     let store = seeded(vec![light_json("light-old", "device-1", "Old", true, 50.0)]);
     let old_key = resource_key("light", "light-old");
@@ -484,6 +598,7 @@ fn stale_seed_results_are_ignored() {
                 "light-1", "device-1", "Stale", true, 50.0,
             ))],
         },
+        FIXED_TIMESTAMP,
     );
     assert_eq!(stale_success.state, state);
     assert!(stale_success.effects.is_empty());
@@ -494,6 +609,7 @@ fn stale_seed_results_are_ignored() {
             generation: 1,
             error: HueError::timeout("stale timeout"),
         },
+        FIXED_TIMESTAMP,
     );
     assert_eq!(stale_failure.state, state);
     assert!(stale_failure.effects.is_empty());
@@ -518,6 +634,7 @@ fn stale_seed_results_are_ignored() {
                 "light-1", "device-1", "Late", true, 50.0,
             ))],
         },
+        FIXED_TIMESTAMP,
     );
     assert_eq!(late_success.state, failed);
     let late_failure = reduce(
@@ -526,6 +643,7 @@ fn stale_seed_results_are_ignored() {
             generation: 2,
             error: HueError::timeout("late timeout"),
         },
+        FIXED_TIMESTAMP,
     );
     assert_eq!(late_failure.state, failed);
 }
@@ -1010,6 +1128,7 @@ fn event_delete_removes_resource_and_fetch_state() {
                 vec![json!({"id": "light-404", "type": "light"})],
             )],
         },
+        FIXED_TIMESTAMP,
     );
     assert_eq!(unchanged.state, state);
 }
@@ -1068,6 +1187,7 @@ fn live_fetch_started_records_loading_and_requests_effect() {
     let transition = reduce(
         &initial,
         StoreAction::LiveFetchStarted { key: key.clone() },
+        FIXED_TIMESTAMP,
     );
     assert_eq!(
         transition.state.fetch_status(&key),
@@ -1085,6 +1205,7 @@ fn live_fetch_started_records_loading_and_requests_effect() {
             key: key.clone(),
             error: HueError::timeout("timed out"),
         },
+        FIXED_TIMESTAMP,
     );
     assert_eq!(
         with_failure.state.fetch_status(&key),
@@ -1093,6 +1214,7 @@ fn live_fetch_started_records_loading_and_requests_effect() {
     let retried = reduce(
         &with_failure.state,
         StoreAction::LiveFetchStarted { key: key.clone() },
+        FIXED_TIMESTAMP,
     );
     assert_eq!(
         retried.state.fetch_status(&key),
@@ -1359,8 +1481,8 @@ fn reducer_and_store_do_not_alias_previous_state() {
         messages: vec![message.clone()],
     };
 
-    let first = reduce(&before, action.clone());
-    let second = reduce(&before, action.clone());
+    let first = reduce(&before, action.clone(), FIXED_TIMESTAMP);
+    let second = reduce(&before, action.clone(), FIXED_TIMESTAMP);
     assert_eq!(first.state, second.state);
     apply(&store, action);
 
@@ -1606,7 +1728,10 @@ fn state_log_records_one_ordered_jsonl_line_per_dispatch() {
         records[1]["after"],
         json!({
             "resources": {
-                "light/light-1": light_json("light-1", "device-1", "Desk", true, 42.5),
+                "light/light-1": with_updated_at(
+                    light_json("light-1", "device-1", "Desk", true, 42.5),
+                    FIXED_TIMESTAMP,
+                ),
             },
             "listener_status": "disconnected",
             "seed_status": {"state": "ready"},
@@ -1639,7 +1764,10 @@ fn state_log_records_one_ordered_jsonl_line_per_dispatch() {
     );
     assert_eq!(
         records[7]["after"]["resources"]["light/light-1"],
-        light_json("light-1", "device-1", "Desk", true, 42.5)
+        with_updated_at(
+            light_json("light-1", "device-1", "Desk", true, 42.5),
+            FIXED_TIMESTAMP,
+        )
     );
 }
 
@@ -1685,7 +1813,7 @@ fn state_log_records_capture_seed_failure_and_state_transitions() {
     assert_eq!(records[2]["after"]["seed_generation"], json!(2));
     assert_eq!(
         records[3]["after"]["resources"]["bridge/bridge-1"],
-        bridge_json()
+        with_updated_at(bridge_json(), EPOCH_TIMESTAMP)
     );
     assert_eq!(records[4]["changed"], json!(true));
     assert_eq!(
@@ -1770,7 +1898,10 @@ fn file_state_logger_appends_flushed_jsonl_records() {
     assert_eq!(second_line["timestamp"], json!("2020-01-01T12:34:56.789Z"));
     assert_eq!(
         second_line["after"]["resources"]["light/light-1"],
-        light_json("light-1", "device-1", "Desk", true, 42.5)
+        with_updated_at(
+            light_json("light-1", "device-1", "Desk", true, 42.5),
+            FIXED_TIMESTAMP,
+        )
     );
 
     apply(&store, StoreAction::ListenerConnected);

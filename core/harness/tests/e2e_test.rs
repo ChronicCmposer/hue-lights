@@ -1207,6 +1207,8 @@ fn sse_updates_are_visible_to_tool_calls_without_live_fetch() {
     let results = tool_envelopes(&requests[1]);
     assert_eq!(results.len(), 1);
     assert_eq!(results[0]["ok"], true);
+    assert_eq!(results[0]["result"]["source"], "cache");
+    assert!(results[0]["result"]["as_of"].is_string());
     assert_eq!(results[0]["result"]["light"]["on"]["on"], true);
     assert_eq!(results[0]["result"]["light"]["dimming"]["brightness"], 10.0);
     assert_eq!(
@@ -1272,6 +1274,8 @@ fn live_fallback_fetches_when_event_stream_is_unavailable() {
     let results = tool_envelopes(&requests[1]);
     assert_eq!(results.len(), 1);
     assert_eq!(results[0]["ok"], true);
+    assert_eq!(results[0]["result"]["source"], "live");
+    assert!(results[0]["result"]["as_of"].is_string());
     assert_eq!(results[0]["result"]["light"]["on"]["on"], true);
     assert_eq!(results[0]["result"]["light"]["dimming"]["brightness"], 55.0);
     assert!(

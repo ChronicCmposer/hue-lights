@@ -348,3 +348,15 @@ Verification note (not a code defect): opt-in live bridge checks for whether a n
 - Resolution or next step: Deferred by design; revisit only if a concrete state field needs an empty object as a meaningful value, and keep the rule documented in `core/harness/README.md`.
 
 No other defects found. Checked recursive nested-object merge and immutable `id`/`type` handling, `null` and empty-object skipping, array and scalar replacement, add/update/delete and wholesale-replacement paths, bounded recursion, comment-free Rust sources, ownership/modes (`999:992`, files `0660`), focused `//core/harness` build and tests, and synchronized plan copies. No open Critical or High defect. Phase T2 gate: passed.
+
+## Phase T3 — Compact read output and read freshness metadata — 2026-12-27
+
+### T3-01
+- Severity: Info
+- Category: Read freshness metadata / conservative timestamps
+- Status: deferred
+- Evidence: `HueStoreBackend::read_timestamp` reports the oldest `updated_at` across the resource types read for a result, and `hue_list_lights` applies its optional `on` filter in `core/tools/src/read_tools.rs` after the backend returns the light list. `//core/tools:read_tools_test` `list_lights_on_filter_selects_matching_lights` and `compact_rows_omit_absent_optional_fields_without_nulls` cover filtering and omission; `//core/harness:backend_test` `read_results_report_cache_or_live_source_and_snapshot_timestamp` covers `cache`/`live` source, exact `as_of`, bridge/light/group/scene reads, and live fallback; `//core/harness:store_test` `snapshots_track_last_update_time_from_the_injected_clock` covers clock-driven snapshot timestamps and `oldest_updated_at`.
+- Description: For a filtered light list, `as_of` is the oldest timestamp among all cached light snapshots before filtering, and for group reads it spans all room, zone, grouped_light, and light snapshots rather than only the requested group. The timestamp can therefore be older than the returned rows (conservative, never fresher than the data), and `core/tools/README.md` and `core/harness/README.md` document this behavior.
+- Resolution or next step: Deferred; if per-row or per-group timestamps become necessary, extend the read result or backend read API to carry metadata per snapshot and recompute after filtering.
+
+No other defects found. Checked strict list schemas and rejection of `fresh_within_ms` and wrong-type/unknown arguments, compact null-free rows for lights/groups/scenes, `on` filter behavior for compact and detailed output, full-shape `detail` parity, `get_light`/`get_group` full output with metadata, injected-clock timestamp determinism in store and backend tests, cache/live source reporting, absence of secrets in new metadata and logs, comment-free changed Rust sources, ownership/modes (`999:992`, files `0660`), focused `//core/tools` and `//core/harness` build and tests, and synchronized plan copies. No open Critical or High defect. Phase T3 gate: passed.

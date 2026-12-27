@@ -91,9 +91,11 @@ the listener retries in the background.
 ## State store
 
 `Store` models state as an NgRx-style store: callers send `StoreAction` values,
-`reduce(&state, action)` returns a pure immutable `Transition` with the next
-`StoreState` and a list of `Effect` values, and effects run outside the reducer
-behind `StoreEffects`.
+`reduce(&state, action, timestamp)` returns a pure immutable `Transition` with
+the next `StoreState` and a list of `Effect` values, and effects run outside the
+reducer behind `StoreEffects`. `Store::dispatch` reads the injected `Clock` once
+per dispatch and passes the formatted UTC timestamp both to the reducer and to
+the state-update record.
 
 `Store::dispatch` serializes dispatches with a dispatch gate, clones and reduces
 state under an `RwLock`, commits the new state, writes one state-update record
@@ -101,7 +103,10 @@ through the injected `StateUpdateLogger` (when one is configured), and only then
 runs the transition's effects. Logger failures return `StateLogError` to the
 caller. `StoreState` contains:
 
-- `resources`: a map keyed by `<resource_type>/<id>` with JSON object snapshots.
+- `resources`: a map keyed by `<resource_type>/<id>` with JSON object snapshots;
+  each snapshot stores its resource fields plus `updated_at`, the timestamp from
+  the injected `Clock` when the snapshot was last seeded, fetched, or applied by
+  an event.
 - `listener_status`: `connected` or `disconnected`.
 - `seed_status`: `idle`, `loading`, `ready`, or `failed` with error details, and
   `seed_generation`.
@@ -126,7 +131,14 @@ Actions and reducer behavior:
 Stale seed results, duplicate seed results, and live-fetch results without a
 pending fetch are ignored. `StoreState` selectors decode snapshots into
 `BridgeResource`, lights, unified groups, and scenes, and return `not_found` for
-missing entries.
+missing entries. `StoreState::oldest_updated_at` returns the oldest non-empty
+`updated_at` among snapshots of the requested resource types; the backend uses
+it for read freshness metadata.
+
+`SeedSucceeded`, `LiveFetchSucceeded`, `ResourcesStored`, and `add`/`update`
+events stamp the snapshots they store with the dispatch timestamp; `update`
+merges fields first and then stamps the merged snapshot. Other actions leave
+snapshot timestamps unchanged.
 
 `update` events merge snapshot fields recursively. Nested JSON objects merge
 key by key, incoming `null` values and empty `{}` objects mean absent and leave
@@ -164,6 +176,10 @@ Record fields:
 | `before` | Full `StoreState` before reduction |
 | `after` | Full `StoreState` after reduction |
 
+Resource snapshots inside `before.resources` and `after.resources` include their
+`updated_at` field. Snapshots serialized inside `action` carry only the input
+resource fields.
+
 `HueStoreBackend` returns a `config` `HueError` if a dispatch during a tool call
 fails to log. `MemoryStateLogger` is the deterministic test sink, `FixedClock`
 injects time, and `SystemClock` is the default.
@@ -181,6 +197,18 @@ single-threaded `HueService` that owns the async Hue client runtime.
 | `get_group` | Uses the cache when connected and present; otherwise refreshes all resources and reads the group |
 | `set_light`, `set_group` | Sends the Hue mutation without an optimistic cache update, then waits for the cache to match the requested fields from a confirming event, cached no-op match, or disconnected-listener live GET; returns `verified`, `observed`, and advisory diagnostics |
 | `recall_scene` | Sends the Hue mutation and returns the result without changing the cache |
+
+Every read method returns `hue_tools::HueReadResult` with the value, a `source`
+of `cache` when no live refresh happened or `live` when the method fetched or
+refreshed resources, and `as_of` set to the oldest snapshot `updated_at` among
+the resources read for that result. A group read spans room, zone,
+grouped_light, and light snapshots because all four contribute to the unified
+group view; light, scene, and bridge reads use their resource type. When no
+snapshot exists for an empty result, `as_of` falls back to the read time from
+the store clock. The `hue_tools` list tools turn reads into compact rows by
+default, accept optional `detail: true` for full resources, and
+`hue_list_lights` accepts an optional `on` boolean filter; row shapes and result
+fields are documented in `core/tools/README.md`.
 
 The write-confirmation timeout defaults to 1 second and can be injected through
 `HarnessOptions::with_write_confirmation_timeout` for tests. A write whose

@@ -1,9 +1,10 @@
 use std::sync::Mutex;
 
 use hue_tools::{
-    BRIDGE_INFO_TOOL, GET_GROUP_TOOL, GET_LIGHT_TOOL, HueBackend, HueResult, HueWriteResult,
-    LIST_GROUPS_TOOL, LIST_LIGHTS_TOOL, LIST_SCENES_TOOL, RECALL_SCENE_TOOL, SET_GROUP_TOOL,
-    SET_LIGHT_TOOL, ToolDefinition, ToolOutcome, execute_tool, execute_tool_json, tool_definitions,
+    BRIDGE_INFO_TOOL, GET_GROUP_TOOL, GET_LIGHT_TOOL, HueBackend, HueReadResult, HueResult,
+    HueWriteResult, LIST_GROUPS_TOOL, LIST_LIGHTS_TOOL, LIST_SCENES_TOOL, RECALL_SCENE_TOOL,
+    SET_GROUP_TOOL, SET_LIGHT_TOOL, ToolDefinition, ToolOutcome, execute_tool, execute_tool_json,
+    tool_definitions,
 };
 use libhue::state::{
     BRIGHTNESS_MAX, BRIGHTNESS_MIN, GRADIENT_POINTS_MAX, GRADIENT_POINTS_MIN, MIREK_MAX, MIREK_MIN,
@@ -62,27 +63,27 @@ impl FakeBackend {
 }
 
 impl HueBackend for FakeBackend {
-    fn bridge_info(&self) -> HueResult<BridgeResource> {
+    fn bridge_info(&self) -> HueResult<HueReadResult<BridgeResource>> {
         Err(HueError::validation("read tools are not used in mutation tests"))
     }
 
-    fn list_lights(&self) -> HueResult<Vec<LightResource>> {
+    fn list_lights(&self) -> HueResult<HueReadResult<Vec<LightResource>>> {
         Err(HueError::validation("read tools are not used in mutation tests"))
     }
 
-    fn get_light(&self, _id: &ResourceId) -> HueResult<LightResource> {
+    fn get_light(&self, _id: &ResourceId) -> HueResult<HueReadResult<LightResource>> {
         Err(HueError::validation("read tools are not used in mutation tests"))
     }
 
-    fn list_groups(&self) -> HueResult<Vec<GroupView>> {
+    fn list_groups(&self) -> HueResult<HueReadResult<Vec<GroupView>>> {
         Err(HueError::validation("read tools are not used in mutation tests"))
     }
 
-    fn get_group(&self, _id: &ResourceId) -> HueResult<GroupView> {
+    fn get_group(&self, _id: &ResourceId) -> HueResult<HueReadResult<GroupView>> {
         Err(HueError::validation("read tools are not used in mutation tests"))
     }
 
-    fn list_scenes(&self) -> HueResult<Vec<SceneResource>> {
+    fn list_scenes(&self) -> HueResult<HueReadResult<Vec<SceneResource>>> {
         Err(HueError::validation("read tools are not used in mutation tests"))
     }
 

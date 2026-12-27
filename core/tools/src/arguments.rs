@@ -42,6 +42,16 @@ pub(crate) fn reject_unknown_fields(
     Ok(())
 }
 
+pub(crate) fn optional_bool_field(
+    map: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<bool>, ToolFailure> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(value) => Ok(Some(as_bool(value, key)?)),
+    }
+}
+
 pub(crate) fn required_field<'a>(
     map: &'a Map<String, Value>,
     key: &str,

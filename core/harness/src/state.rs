@@ -55,6 +55,7 @@ impl Serialize for ResourceKey {
 pub struct ResourceSnapshot {
     key: ResourceKey,
     fields: Map<String, Value>,
+    updated_at: String,
 }
 
 impl ResourceSnapshot {
@@ -64,6 +65,7 @@ impl ResourceSnapshot {
         Self {
             key: ResourceKey::new(resource_type, id),
             fields: resource.into_fields(),
+            updated_at: String::new(),
         }
     }
 
@@ -75,6 +77,15 @@ impl ResourceSnapshot {
 
     pub fn key(&self) -> &ResourceKey {
         &self.key
+    }
+
+    pub fn updated_at(&self) -> &str {
+        &self.updated_at
+    }
+
+    pub(crate) fn with_updated_at(mut self, updated_at: &str) -> Self {
+        self.updated_at = updated_at.to_owned();
+        self
     }
 
     pub fn field(&self, name: &str) -> Option<&Value> {
@@ -121,6 +132,7 @@ impl ResourceSnapshot {
         Self {
             key: self.key.clone(),
             fields: merged,
+            updated_at: self.updated_at.clone(),
         }
     }
 }
@@ -153,7 +165,14 @@ fn merge_value(existing: Option<&Value>, incoming: &Value) -> Option<Value> {
 
 impl Serialize for ResourceSnapshot {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.to_json().serialize(serializer)
+        let mut value = self.to_json();
+        if let Value::Object(map) = &mut value {
+            map.insert(
+                "updated_at".to_owned(),
+                Value::String(self.updated_at.clone()),
+            );
+        }
+        value.serialize(serializer)
     }
 }
 
@@ -270,6 +289,18 @@ impl StoreState {
 
     pub fn resources(&self) -> impl Iterator<Item = &ResourceSnapshot> {
         self.resources.values()
+    }
+
+    pub fn oldest_updated_at(&self, resource_types: &[&str]) -> Option<&str> {
+        self.resources
+            .iter()
+            .filter(|(key, _)| {
+                let resource_type = key.resource_type();
+                resource_types.contains(&resource_type)
+            })
+            .map(|(_, snapshot)| snapshot.updated_at())
+            .filter(|updated_at| !updated_at.is_empty())
+            .min()
     }
 
     pub fn resource_count(&self) -> usize {

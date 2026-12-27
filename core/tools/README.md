@@ -10,6 +10,7 @@ implements `HueBackend` over its own cache, live client, and error mapping.
 | Item | Role |
 | --- | --- |
 | `HueBackend`, `HueResult`, `HueWriteResult` | Object-safe synchronous backend trait implemented by the host, plus the confirmed-write result type |
+| `HueReadResult`, `HueReadSource` | Read value plus freshness metadata: `source` (`cache` or `live`) and `as_of` snapshot timestamp |
 | `tool_definitions()` | Returns the nine `ToolDefinition` values in tool-table order |
 | `ToolDefinition` | `name()`, `description()`, `parameters()`, `to_json()` for OpenAI-style function definitions |
 | `execute_tool(backend, name, arguments)` | Runs one tool with a parsed JSON value |
@@ -32,6 +33,15 @@ Every outcome is a JSON string in one of two shapes:
   `{"ok":false,"error":{"category":"unconfirmed","message":"...","results":[{...}],"diagnostics":["..."]}}`
   with `is_error() == true`.
 
+Every read success `result` also carries `source` and `as_of` beside its
+payload. `source` is `"cache"` when the host served the read from its cache and
+`"live"` when the read triggered a live fetch or full refresh. `as_of` is the
+oldest snapshot update timestamp for the read, formatted as
+`YYYY-MM-DDTHH:MM:SS.mmmZ`; for a list it is the oldest timestamp among that
+list's cached resource type, and when no snapshot exists it is the read time.
+Read failures carry no freshness metadata. There is no `fresh_within_ms`
+argument; unknown arguments such as it are rejected as `validation` errors.
+
 Error categories are `validation` for argument and schema failures,
 `unknown_tool` for an unknown tool name, `internal` for result-encoding
 failures, `unconfirmed` when a write times out awaiting confirmation, and the
@@ -53,15 +63,29 @@ arguments JSON returns the `validation` message `arguments must be valid JSON`.
 
 | Tool | Arguments | Success `result` | Behavior |
 | --- | --- | --- | --- |
-| `hue_bridge_info` | `{}` | `{"bridge": BridgeResource}` | Reads bridge metadata |
-| `hue_list_lights` | `{}` | `{"lights": [LightResource]}` | Lists lights with state and metadata |
-| `hue_get_light` | `{"id": string}` | `{"light": LightResource}` | Gets one light by resource ID |
+| `hue_bridge_info` | `{}` | `{"bridge": BridgeResource, "source", "as_of"}` | Reads bridge metadata |
+| `hue_list_lights` | `{"on"?: boolean, "detail"?: boolean}` | `{"lights": [CompactLight \| LightResource], "source", "as_of"}` | Lists lights as compact rows by default, optionally filtered by `on` |
+| `hue_get_light` | `{"id": string}` | `{"light": LightResource, "source", "as_of"}` | Gets one full light by resource ID |
 | `hue_set_light` | `{"id": string, "state": LightState}` | `{"resource_id", "resource_type", "state", "verified", "observed"}` | Sends a light state patch and waits for confirmation |
-| `hue_list_groups` | `{}` | `{"groups": [GroupView]}` | Lists unified rooms and zones with member light IDs and grouped-light state |
-| `hue_get_group` | `{"id": string}` | `{"group": GroupView}` | Gets one room or zone by its room/zone resource ID |
+| `hue_list_groups` | `{"detail"?: boolean}` | `{"groups": [CompactGroup \| GroupView], "source", "as_of"}` | Lists unified rooms and zones as compact rows by default |
+| `hue_get_group` | `{"id": string}` | `{"group": GroupView, "source", "as_of"}` | Gets one full room or zone by its room/zone resource ID |
 | `hue_set_group` | `{"id": string, "state": GroupedLightState}` | `{"resource_id", "resource_type", "state", "verified", "observed"}` | Sets a grouped light by grouped-light resource ID and waits for confirmation |
-| `hue_list_scenes` | `{}` | `{"scenes": [SceneResource]}` | Lists scenes with group and action definitions |
+| `hue_list_scenes` | `{"detail"?: boolean}` | `{"scenes": [CompactScene \| SceneResource], "source", "as_of"}` | Lists scenes as compact rows by default |
 | `hue_recall_scene` | `{"id": string, "recall": SceneRecall}` | `{"resource_id", "resource_type", "recall"}` | Recalls a scene with optional duration and brightness |
+
+The three list tools return compact rows when `detail` is absent or `false`,
+and the original full resource shape when `detail` is `true`. `hue_get_light`
+and `hue_get_group` always return the full resource shape. `hue_list_lights`
+accepts an optional `on` boolean filter that selects lights by current on state
+for both compact and detailed output; absent means all lights.
+
+Compact light rows have `id`, `name`, `on`, and optional `brightness`,
+`color` (`{"xy": {"x": number, "y": number}}`), and `color_temperature`
+(`{"mirek": integer}`). Compact group rows have `id`, `name`, `kind` (`room` or
+`zone`), and optional `grouped_light_id`, `on`, and `brightness`. Compact scene
+rows have `id`, `name`, and `group_id`. Optional fields whose state is absent
+are omitted from the row and are never emitted as `null`. Detailed rows omit
+nothing from the underlying resource shape.
 
 `hue_get_group` addresses a room or zone; `hue_set_group` addresses the
 grouped-light resource reported in `grouped_light` of `hue_list_groups` or
@@ -100,6 +124,12 @@ mutually exclusive, and `color` and `color_temperature` are mutually exclusive.
 `recall` has required `action` (`active`, `dynamic_palette`, `static`), optional
 `duration` from 0 to `u32::MAX` ms, and optional `dimming` with brightness 0 to
 100.
+
+List tools take no required arguments. `hue_list_lights` accepts optional
+boolean `on` and `detail` properties; `hue_list_groups` and `hue_list_scenes`
+accept only optional boolean `detail`. Read tools have no freshness threshold
+or `fresh_within_ms` argument; read freshness is returned through `source` and
+`as_of` in the success result.
 
 ## Security and bounds
 

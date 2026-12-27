@@ -1,6 +1,6 @@
 ---
 status: in-progress
-phase: 2
+phase: 3
 updated: 2026-12-27
 ---
 
@@ -89,12 +89,12 @@ All decisions come from the design grilling of 2026-12-27; the existing plan `do
 
 ### Phase T3: Compact read output and read freshness metadata
 
-- [ ] T3.1 Change list tools to compact default rows: `hue_list_lights` rows with id, name, on, brightness, and present color fields (xy or color temperature, omitting absent fields rather than emitting nulls) plus an optional `on` boolean filter; `hue_list_groups` rows with id, name, kind, grouped_light_id, on, brightness; `hue_list_scenes` rows with id, name, group_id. `detail: true` on each list tool returns the existing full shape; `hue_get_light`/`hue_get_group` stay full by default.
-- [ ] T3.2 Track last-update time per snapshot in the store (using the existing injected clock) and add `source: "cache"|"live"` plus `as_of` to read results; do not add a `fresh_within_ms` argument.
-- [ ] T3.3 Update strict schemas and handlers in `core/tools`, and update focused tests for compact rows, `on` filter, `detail`, null-free rows, source metadata, and full-shape detail parity.
-- [ ] T3.4 Update `core/tools/README.md` and `core/harness/README.md` for compact shapes, filters, detail, and freshness metadata.
-- [ ] T3.5 Verify: `bazel build //core/tools/... //core/harness/... --jobs=1` and `bazel test //core/tools:read_tools_test //core/tools:mutation_tools_test //core/harness:backend_test //core/harness:store_test //core/harness:e2e_test --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] T3.6 Review and log defects: review schema strictness, backward documentation, filter semantics, timestamp determinism in tests, secret handling, comment-free sources, ownership and modes; log `T3-NN`; commit locally.
+- [x] T3.1 Change list tools to compact default rows: `hue_list_lights` rows with id, name, on, brightness, and present color fields (xy or color temperature, omitting absent fields rather than emitting nulls) plus an optional `on` boolean filter; `hue_list_groups` rows with id, name, kind, grouped_light_id, on, brightness; `hue_list_scenes` rows with id, name, group_id. `detail: true` on each list tool returns the existing full shape; `hue_get_light`/`hue_get_group` stay full by default.
+- [x] T3.2 Track last-update time per snapshot in the store (using the existing injected clock) and add `source: "cache"|"live"` plus `as_of` to read results; do not add a `fresh_within_ms` argument.
+- [x] T3.3 Update strict schemas and handlers in `core/tools`, and update focused tests for compact rows, `on` filter, `detail`, null-free rows, source metadata, and full-shape detail parity.
+- [x] T3.4 Update `core/tools/README.md` and `core/harness/README.md` for compact shapes, filters, detail, and freshness metadata.
+- [x] T3.5 Verify: `bazel build //core/tools/... //core/harness/... --jobs=1` and `bazel test //core/tools:read_tools_test //core/tools:mutation_tools_test //core/harness:backend_test //core/harness:store_test //core/harness:e2e_test --jobs=1 --nocache_test_results --test_output=errors`.
+- [x] T3.6 Review and log defects: review schema strictness, backward documentation, filter semantics, timestamp determinism in tests, secret handling, comment-free sources, ownership and modes; log `T3-NN`; commit locally.
 
 ### Phase T4: `hue_set` declarative and batch writer
 
@@ -151,3 +151,4 @@ All decisions come from the design grilling of 2026-12-27; the existing plan `do
 - All sources stay comment-free, and all new or changed files use owner `999:992`, directories `0770`, files `0660`.
 - Phase T1 gate: passed 2026-12-27. Red regression tests proved the optimistic echo and advisory-error false failure; `SetApplied` was removed, writes confirm from cache/event/live GET under an injectable 1 s default timeout, HTTP 2xx bridge errors are diagnostics, and tools return `verified`/`observed` or an `unconfirmed` envelope. `bazel build //core/... --jobs=1` succeeded; the T1.7 eight-target test/lint command passed 8/8; `bazel test //core/harness:e2e_test --jobs=1 --nocache_test_results --test_output=errors` passed 1/1. Opt-in live bridge checks were environment-blocked: `.env` is absent in the repository root and `HUE_LIVE_BRIDGE`, `HUE_LIVE_MUTATE`, `HUE_BRIDGE_CERT_SHA256`, `HUE_APPLICATION_KEY`, and `HUE_BRIDGE_HOST` are unset. Review found no open Critical or High defect; T1-01 is Medium deferred, and T1-02 was fixed during review.
 - Phase T2 gate: passed 2026-12-27. `ResourceSnapshot::merged` now merges nested objects recursively, skips incoming `null` and empty `{}` values, keeps `id`/`type` immutable, and replaces arrays and scalars through `merge_value`; seed, live-fetch, and `ResourcesStored` wholesale replacement and `add` event replacement are unchanged. `//core/harness:store_test` adds regression coverage for `gamut: null`, empty-object updates, nested partial merges, array and scalar replacement including an empty array, and add/update/delete behavior. `bazel build //core/harness/... --jobs=1` succeeded; `bazel test //core/harness:store_test //core/harness:backend_test //core/harness:e2e_test --jobs=1 --nocache_test_results --test_output=errors` passed 3/3. Review found no open Critical or High defect; T2-01 is Info deferred for the intentional empty-object-as-absent interpretation.
+- Phase T3 gate: passed 2026-12-27. Read tools return `source: "cache"|"live"` and `as_of` from per-snapshot store timestamps; list tools default to compact null-free rows, `detail: true` restores full shapes, and `hue_list_lights` supports the `on` boolean filter with strict schemas and no `fresh_within_ms` argument. `ResourceSnapshot` carries clock-stamped `updated_at` on seed, live fetch, `ResourcesStored`, and add/update events, and `StoreState::oldest_updated_at` supplies list and group timestamps. `bazel build //core/tools/... //core/harness/... --jobs=1` succeeded; `bazel test //core/tools:read_tools_test //core/tools:mutation_tools_test //core/harness:backend_test //core/harness:store_test //core/harness:e2e_test --jobs=1 --nocache_test_results --test_output=errors` passed 5/5. README updates document compact shapes, filters, detail, and freshness metadata. Review found no open Critical or High defect; T3-01 is Info deferred.

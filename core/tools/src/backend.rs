@@ -2,9 +2,68 @@ use libhue::{
     BridgeResource, GroupView, GroupedLightState, HueError, LightResource, LightState,
     MutationResult, ResourceId, ResourceType, SceneRecall, SceneResource,
 };
+use serde::{Serialize, Serializer};
 use serde_json::Value;
 
 pub type HueResult<T> = Result<T, HueError>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HueReadSource {
+    Cache,
+    Live,
+}
+
+impl HueReadSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cache => "cache",
+            Self::Live => "live",
+        }
+    }
+}
+
+impl Serialize for HueReadSource {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HueReadResult<T> {
+    value: T,
+    source: HueReadSource,
+    as_of: String,
+}
+
+impl<T> HueReadResult<T> {
+    pub fn new(value: T, source: HueReadSource, as_of: impl Into<String>) -> Self {
+        Self {
+            value,
+            source,
+            as_of: as_of.into(),
+        }
+    }
+
+    pub fn value(&self) -> &T {
+        &self.value
+    }
+
+    pub fn into_value(self) -> T {
+        self.value
+    }
+
+    pub fn source(&self) -> HueReadSource {
+        self.source
+    }
+
+    pub fn as_of(&self) -> &str {
+        &self.as_of
+    }
+
+    pub fn into_parts(self) -> (T, HueReadSource, String) {
+        (self.value, self.source, self.as_of)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HueWriteResult<S> {
@@ -61,17 +120,17 @@ impl<S> HueWriteResult<S> {
 }
 
 pub trait HueBackend: Send + Sync {
-    fn bridge_info(&self) -> HueResult<BridgeResource>;
+    fn bridge_info(&self) -> HueResult<HueReadResult<BridgeResource>>;
 
-    fn list_lights(&self) -> HueResult<Vec<LightResource>>;
+    fn list_lights(&self) -> HueResult<HueReadResult<Vec<LightResource>>>;
 
-    fn get_light(&self, id: &ResourceId) -> HueResult<LightResource>;
+    fn get_light(&self, id: &ResourceId) -> HueResult<HueReadResult<LightResource>>;
 
-    fn list_groups(&self) -> HueResult<Vec<GroupView>>;
+    fn list_groups(&self) -> HueResult<HueReadResult<Vec<GroupView>>>;
 
-    fn get_group(&self, id: &ResourceId) -> HueResult<GroupView>;
+    fn get_group(&self, id: &ResourceId) -> HueResult<HueReadResult<GroupView>>;
 
-    fn list_scenes(&self) -> HueResult<Vec<SceneResource>>;
+    fn list_scenes(&self) -> HueResult<HueReadResult<Vec<SceneResource>>>;
 
     fn set_light(
         &self,

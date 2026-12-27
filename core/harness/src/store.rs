@@ -86,6 +86,7 @@ impl Store {
         } else {
             None
         };
+        let timestamp = format_timestamp(self.inner.clock.now());
         let effects;
         let log_result;
         {
@@ -102,7 +103,7 @@ impl Store {
             let Transition {
                 state: after,
                 effects: transition_effects,
-            } = reduce(&guard, action);
+            } = reduce(&guard, action, &timestamp);
             let changed = before.as_ref().is_some_and(|before| before != &after);
             let after_for_log = before.as_ref().map(|_| after.clone());
             *guard = after;
@@ -121,7 +122,7 @@ impl Store {
                         + 1;
                     let record = StateUpdateRecord::new(
                         sequence,
-                        format_timestamp(self.inner.clock.now()),
+                        timestamp,
                         action,
                         changed,
                         transition_effects.clone(),
@@ -161,6 +162,10 @@ impl Store {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         selector(&guard)
+    }
+
+    pub(crate) fn now_timestamp(&self) -> String {
+        format_timestamp(self.inner.clock.now())
     }
 }
 
