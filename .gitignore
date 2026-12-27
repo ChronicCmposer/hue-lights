@@ -1,6 +1,7 @@
 /bazel-*
 /dist/
 /.bazelrc.user
+/.env
 __pycache__/
 *.pyc
 .ralph/
