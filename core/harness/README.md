@@ -54,7 +54,8 @@ include token values.
 The host runs startup in this order:
 
 1. `--help` and `--version`, which work before config or trust inputs exist.
-2. `libharness_config_load` with bootstrap enabled.
+2. `libharness_config_load` with bootstrap enabled, then
+   `libharness_config_resolve_path` for the path reported as `configPath`.
 3. Hue trust validation from `HUE_BRIDGE_CERT_SHA256` and
    `HUE_APPLICATION_KEY`.
 4. Bridge resolution: `--bridge`, then `HUE_BRIDGE_HOST`, then SSDP discovery.
@@ -441,7 +442,8 @@ overflow therefore fails startup with exit code `1` before any model request.
 
 `//core/harness:host` links the pinned
 `//third_party/libharness:libharness` static archive and calls
-`libharness_config_load` and `libharness_session_run`. It passes config JSON,
+`libharness_config_load`, `libharness_config_resolve_path`, and
+`libharness_session_run`. It passes config JSON,
 Hue tool definitions JSON from `hue_tools::tool_definitions()`, a redacting
 tool executor backed by `HueStoreBackend` through the harness `ToolExecutor`
 (which calls `hue_tools::execute_tool_json` and appends one metrics record per
@@ -449,7 +451,19 @@ call), a null policy, a null observer tee, the startup
 snapshot as `initial_context`, program label `hue-harness`, the optional
 one-shot prompt, and a redaction secret derived from the same injected
 credential lookup as `BridgeTrustConfig` through the redaction secret option.
-That secret is never printed or written to a host log. Normal binary execution
+That secret is never printed or written to a host log.
+
+The host supplies `build_info_json` as
+`{"version": <stamped VERSION>, "commit": <stamped COMMIT>}` from the same
+build-info constants used by `--version`, and passes the path returned by
+`libharness_config_resolve_path("hue-lights", <explicit --config or null>)` as
+`config_path`. The resolved path is reported as `configPath`; config contents
+are never included. `libharness` auto-registers the read-only `build_info` tool
+in the shared session, so the tool definitions sent to the model contain
+`build_info` in addition to the `hue_tools` definitions. Its output is
+`{"version", "commit", "configPath", "libharness": {"version", "commit"}}`, and
+the tool description is `Return build and configuration information for this
+harness.` The tool takes an empty object and reports no secrets. Normal binary execution
 passes null session I/O so the shared runner uses process stdio, the raw-mode
 TTY editor, theme, and signal handling. Injected test streams pass line-read,
 write, is-tty, and clear-screen callbacks to the same runner. The policy
@@ -480,8 +494,8 @@ SSE mocks with committed certificate fixtures. `live_test` in this package and
 in `//core/libhue` stays `#[ignore]` by default and requires `HUE_LIVE_BRIDGE=1`
 plus the trust variables; mutation tests also require `HUE_LIVE_MUTATE=1` and
 restore the original state. `//tools/smoke:libharness_smoke_test` links the
-pinned archive and verifies its version, commit, and `libharness_session_run`
-symbol. The full repository gate is `bazel run //tools:verify`.
+pinned archive and verifies its version, commit, `libharness_session_run`, and
+`libharness_config_resolve_path` symbols. The full repository gate is `bazel run //tools:verify`.
 
 ## Known limitations
 

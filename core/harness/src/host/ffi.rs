@@ -34,6 +34,8 @@ struct LibharnessSessionOptions {
     one_shot_prompt: *const c_char,
     redaction_secrets_json: *const c_char,
     io: *const LibharnessSessionIo,
+    build_info_json: *const c_char,
+    config_path: *const c_char,
 }
 
 pub type ToolExecutorCallback = unsafe extern "C" fn(
@@ -78,6 +80,13 @@ unsafe extern "C" {
         config_path: *const c_char,
         bootstrap: c_int,
         out_config_json: *mut *mut c_char,
+        out_error_json: *mut *mut c_char,
+    ) -> c_int;
+
+    fn libharness_config_resolve_path(
+        app_dir: *const c_char,
+        config_path: *const c_char,
+        out_path: *mut *mut c_char,
         out_error_json: *mut *mut c_char,
     ) -> c_int;
 
@@ -135,6 +144,8 @@ pub struct SessionOptions<'a> {
     pub one_shot_prompt: Option<&'a str>,
     pub redaction_secrets_json: Option<&'a str>,
     pub io: Option<SessionIo>,
+    pub build_info_json: &'a str,
+    pub config_path: &'a str,
 }
 
 pub fn load_config(config_path: Option<&str>) -> Result<LoadedConfig, String> {
@@ -183,6 +194,40 @@ pub fn load_config(config_path: Option<&str>) -> Result<LoadedConfig, String> {
     Ok(LoadedConfig { json, api_token })
 }
 
+pub fn resolve_config_path(config_path: Option<&str>) -> Result<String, String> {
+    let app_dir = CString::new("hue-lights").map_err(|_| "invalid application name".to_owned())?;
+    let path_c = match config_path {
+        Some(path) => Some(
+            CString::new(path).map_err(|_| "config path contains a NUL byte".to_owned())?,
+        ),
+        None => None,
+    };
+    let path_pointer = match &path_c {
+        Some(path) => path.as_ptr(),
+        None => ptr::null(),
+    };
+    let mut out_path: *mut c_char = ptr::null_mut();
+    let mut out_error: *mut c_char = ptr::null_mut();
+    let status = unsafe {
+        libharness_config_resolve_path(
+            app_dir.as_ptr(),
+            path_pointer,
+            &mut out_path,
+            &mut out_error,
+        )
+    };
+    let path = OwnedString::from_raw(out_path);
+    let error = OwnedString::from_raw(out_error);
+    let Some(path) = path else {
+        return Err(error_message(error, status));
+    };
+    if status != LIBHARNESS_STATUS_OK {
+        drop(path);
+        return Err(error_message(error, status));
+    }
+    path.take()
+}
+
 pub fn run_session(options: &SessionOptions<'_>) -> Result<u8, String> {
     let config_c = CString::new(options.config_json)
         .map_err(|_| "config JSON contains a NUL byte".to_owned())?;
@@ -205,6 +250,10 @@ pub fn run_session(options: &SessionOptions<'_>) -> Result<u8, String> {
         ),
         None => None,
     };
+    let build_info_c = CString::new(options.build_info_json)
+        .map_err(|_| "build info JSON contains a NUL byte".to_owned())?;
+    let config_path_c = CString::new(options.config_path)
+        .map_err(|_| "config path contains a NUL byte".to_owned())?;
     let io_struct = options.io.map(|io| LibharnessSessionIo {
         read_line: Some(io.read_line),
         write_output: Some(io.write_output),
@@ -232,6 +281,8 @@ pub fn run_session(options: &SessionOptions<'_>) -> Result<u8, String> {
             Some(io) => io as *const LibharnessSessionIo,
             None => ptr::null(),
         },
+        build_info_json: build_info_c.as_ptr(),
+        config_path: config_path_c.as_ptr(),
     };
     let mut exit_code: c_int = 0;
     let mut error: *mut c_char = ptr::null_mut();

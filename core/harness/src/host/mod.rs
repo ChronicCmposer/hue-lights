@@ -319,6 +319,13 @@ where
             return 1;
         }
     };
+    let resolved_config_path = match ffi::resolve_config_path(options.config_path.as_deref()) {
+        Ok(path) => path,
+        Err(message) => {
+            write_error(&stderr, &startup_secrets, &format!("startup failed: {message}"));
+            return 1;
+        }
+    };
     let secrets = [config.api_token.as_str(), app_key.as_str()];
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -412,6 +419,7 @@ where
         Ok(run_session(
             &harness,
             &config,
+            &resolved_config_path,
             &trust,
             &app_key,
             &snapshot,
@@ -444,6 +452,7 @@ where
 fn run_session(
     harness: &Harness,
     config: &ffi::LoadedConfig,
+    config_path: &str,
     trust: &BridgeTrustConfig,
     app_key: &str,
     snapshot: &str,
@@ -468,6 +477,11 @@ fn run_session(
             return 1;
         }
     };
+    let build_info_json = serde_json::json!({
+        "version": build_info::VERSION,
+        "commit": build_info::COMMIT,
+    })
+    .to_string();
     let redaction_secrets_json = match serde_json::to_string(&[app_key]) {
         Ok(secrets_json) => secrets_json,
         Err(error) => {
@@ -520,6 +534,8 @@ fn run_session(
         one_shot_prompt: options.prompt.as_deref(),
         redaction_secrets_json: Some(&redaction_secrets_json),
         io,
+        build_info_json: &build_info_json,
+        config_path,
     });
     unsafe { drop(Box::from_raw(context_pointer)) };
     match result {

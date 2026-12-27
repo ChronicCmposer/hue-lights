@@ -1542,7 +1542,7 @@ fn one_shot_tool_roundtrip_uses_real_hue_tools() {
     let requests = model.requests();
     assert_eq!(requests.len(), 2);
     let first = requests[0].json();
-    assert_eq!(first["tools"].as_array().expect("tools").len(), 11);
+    assert_eq!(first["tools"].as_array().expect("tools").len(), 12);
     let second_messages = requests[1].messages();
     let tool_message = second_messages
         .iter()
@@ -1567,6 +1567,84 @@ fn one_shot_tool_roundtrip_uses_real_hue_tools() {
     assert_eq!(metric["outcome"], json!("ok"));
     assert_no_secret("tool metrics", &metrics_contents, MODEL_TOKEN);
     assert_no_secret("tool metrics", &metrics_contents, APP_KEY);
+}
+
+#[test]
+fn one_shot_build_info_tool_definition_and_explicit_config_path() {
+    let temp = TempDir::new("build-info-explicit");
+    let bridge = TestBridge::start(snapshot_resources());
+    let log_path = temp.path().join("state.jsonl");
+    let handler_log = log_path.clone();
+    let model = MockOpenAi::start(move |index, _| match index {
+        0 => {
+            wait_for_log_contains(
+                &handler_log,
+                "\"listener_connected\"",
+                Duration::from_secs(4),
+            );
+            ResponseSpec::sse(tool_call_events(&[("call_1", "build_info", "{}")]))
+        }
+        _ => ResponseSpec::sse(text_events("Build info checked.", "stop")),
+    });
+    let config = write_config(&temp, "config.json", &default_spec(model.base_url()));
+    let env = host_env(&log_path);
+    let args = host_args(&config, &bridge, Some("What build is this?"));
+    let (code, stdout, stderr) = run_capture(&args, "", &env, no_discovery);
+    assert_eq!(code, 0, "host failed: {stderr}");
+    assert!(stdout.contains("Build info checked."), "{stdout}");
+    assert!(stdout.contains("[build_info]"), "{stdout}");
+    assert!(!stdout.contains("\x1b["), "{stdout}");
+    assert!(stderr.is_empty(), "{stderr}");
+    assert_no_secret("stdout", &stdout, MODEL_TOKEN);
+    assert_no_secret("stdout", &stdout, APP_KEY);
+    assert_no_secret("stderr", &stderr, MODEL_TOKEN);
+    assert_no_secret("stderr", &stderr, APP_KEY);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    let first = requests[0].json();
+    let tools = first["tools"].as_array().expect("tools");
+    assert_eq!(tools.len(), 12);
+    let tools_text = serde_json::to_string(tools).expect("tools JSON");
+    assert_no_secret("tool definitions", &tools_text, MODEL_TOKEN);
+    assert_no_secret("tool definitions", &tools_text, APP_KEY);
+    let build_tool = tools
+        .iter()
+        .find(|tool| tool["function"]["name"] == "build_info")
+        .expect("build_info tool definition");
+    assert_eq!(
+        build_tool["function"]["description"],
+        json!("Return build and configuration information for this harness.")
+    );
+    assert_eq!(
+        build_tool["function"]["parameters"],
+        json!({"type": "object", "properties": {}})
+    );
+    let second_messages = requests[1].messages();
+    let tool_message = second_messages
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .expect("tool result message");
+    let tool_content = tool_message["content"].as_str().expect("tool content");
+    assert_no_secret("tool result", tool_content, MODEL_TOKEN);
+    assert_no_secret("tool result", tool_content, APP_KEY);
+    let result: Value = serde_json::from_str(tool_content).expect("build info JSON");
+    assert_eq!(result["version"], json!(test_build_info::VERSION));
+    assert_eq!(result["commit"], json!(test_build_info::COMMIT));
+    assert_eq!(result["configPath"], json!(config.display().to_string()));
+    let libharness = result["libharness"].as_object().expect("libharness object");
+    assert_eq!(libharness.len(), 2);
+    assert!(
+        !libharness["version"]
+            .as_str()
+            .expect("libharness version")
+            .is_empty()
+    );
+    assert!(
+        !libharness["commit"]
+            .as_str()
+            .expect("libharness commit")
+            .is_empty()
+    );
 }
 
 #[test]

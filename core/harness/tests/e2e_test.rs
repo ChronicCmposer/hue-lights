@@ -965,7 +965,7 @@ fn one_shot_tool_roundtrip_mutates_light_and_consumes_results() {
     let requests = model.requests();
     assert_eq!(requests.len(), 3);
     let first = requests[0].json();
-    assert_eq!(first["tools"].as_array().expect("tools").len(), 11);
+    assert_eq!(first["tools"].as_array().expect("tools").len(), 12);
     let first_messages = requests[0].messages();
     assert_eq!(first_messages[0]["content"], SYSTEM_PROMPT);
     assert!(first_messages[1]["content"]
@@ -1013,6 +1013,93 @@ fn one_shot_tool_roundtrip_mutates_light_and_consumes_results() {
             || log_contents.contains("\"resources_stored\"")
     );
     assert_no_secrets(&output, &log_contents);
+}
+
+#[test]
+fn build_info_reports_resolved_default_config_path() {
+    let xdg = TempDir::new("build-info-xdg");
+    let fingerprint = cert_fingerprint(SERVER_CERT_DER);
+    let bridge = TestBridge::start(e2e_resources());
+    let model = MockModel::start(|index, _| match index {
+        0 => ResponseSpec::sse(tool_call_events(&[(
+            "call-build-info",
+            "build_info",
+            "{}",
+        )])),
+        _ => ResponseSpec::sse(text_events("Build info returned.")),
+    });
+    let written = write_config(&xdg, model.base_url());
+    let config_dir = xdg.path().join("hue-lights");
+    std::fs::create_dir_all(&config_dir).expect("config dir");
+    let default_config = config_dir.join("config.json");
+    std::fs::rename(&written, &default_config).expect("move config");
+    let expected_path = default_config.to_string_lossy().into_owned();
+    let log_path = xdg.path().join("state.jsonl");
+    let log_text = log_path.to_string_lossy().into_owned();
+    let xdg_text = xdg.path().to_string_lossy().into_owned();
+    let mut envs = bridge_env(&fingerprint, &log_text);
+    envs.push(("XDG_CONFIG_HOME", &xdg_text));
+    let args = vec![
+        "--bridge".to_owned(),
+        bridge.endpoint.to_string(),
+        "What build is this?".to_owned(),
+    ];
+    let output = run_binary(&args, None, &envs);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr_text(&output));
+    let stdout = stdout_text(&output);
+    assert!(stdout.contains("Build info returned."), "{stdout}");
+    assert!(stdout.contains("[build_info]"), "{stdout}");
+    assert!(stderr_text(&output).is_empty(), "{}", stderr_text(&output));
+    assert_no_secret("stdout", &stdout, MODEL_TOKEN);
+    assert_no_secret("stdout", &stdout, APP_KEY);
+    assert_no_secret("stderr", &stderr_text(&output), MODEL_TOKEN);
+    assert_no_secret("stderr", &stderr_text(&output), APP_KEY);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    let first = requests[0].json();
+    let tools = first["tools"].as_array().expect("tools");
+    assert_eq!(tools.len(), 12);
+    let tools_text = serde_json::to_string(tools).expect("tools JSON");
+    assert_no_secret("tool definitions", &tools_text, MODEL_TOKEN);
+    assert_no_secret("tool definitions", &tools_text, APP_KEY);
+    let build_tool = tools
+        .iter()
+        .find(|tool| tool["function"]["name"] == "build_info")
+        .expect("build_info tool definition");
+    assert_eq!(
+        build_tool["function"]["description"],
+        json!("Return build and configuration information for this harness.")
+    );
+    assert_eq!(
+        build_tool["function"]["parameters"],
+        json!({"type": "object", "properties": {}})
+    );
+    let second_messages = requests[1].messages();
+    let tool_message = second_messages
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .expect("tool result message");
+    let tool_content = tool_message["content"].as_str().expect("tool content");
+    assert_no_secret("tool result", tool_content, MODEL_TOKEN);
+    assert_no_secret("tool result", tool_content, APP_KEY);
+    let result: Value = serde_json::from_str(tool_content).expect("build info JSON");
+    assert_eq!(result["configPath"], json!(expected_path));
+    assert!(!result["version"].as_str().expect("version").is_empty());
+    assert!(!result["commit"].as_str().expect("commit").is_empty());
+    let libharness = result["libharness"].as_object().expect("libharness object");
+    assert_eq!(libharness.len(), 2);
+    assert!(
+        !libharness["version"]
+            .as_str()
+            .expect("libharness version")
+            .is_empty()
+    );
+    assert!(
+        !libharness["commit"]
+            .as_str()
+            .expect("libharness commit")
+            .is_empty()
+    );
 }
 
 #[test]
