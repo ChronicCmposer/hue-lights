@@ -225,3 +225,17 @@ No new defects found. Checked injected append-only file state-update logging out
 ## Phase L16 — End-to-end hermetic tests and opt-in live-bridge checks — 2026-12-27
 
 No defects found. Checked e2e determinism (isolated per-test temp dirs and ephemeral loopback mocks, scripted SSE/tool-call responses, deterministic wait conditions), committed TLS fixture/cert pinning and injected fingerprint matching, `#[ignore]` plus `HUE_LIVE_BRIDGE=1` opt-in gating with additional `HUE_LIVE_MUTATE=1` for state-restoring live mutations and pure gating tests, no real bridge writes by default (loopback-only mocks, cleared child env, ignored live tests), live mutation restore ordering, no secret leakage in stdout/stderr/state logs or new sources, comment-free sources, ownership/modes (`999:992`, files `0660`, dirs `0770`), focused e2e/live tests, full 118-test gate, loopback-only hermetic logs, and `bazel run //tools:verify`.
+
+## Phase L17 — Documentation, final audit, and completion — 2026-12-27
+
+### L17-01
+- Severity: Low
+- Category: Documentation / pinned-dependency sync
+- Status: fixed
+- Evidence: `third_party/README.md` still stated that TLS (`rustls` and `ring`) "is not part of this phase; its closure and native overlay belong to Phase L5" after Phase L5 had completed, and its `libharness` paragraph omitted the `v0.3.27` release tag and tag commit. After rewriting the TLS paragraph to describe the pinned closure and `ring_native` overlay and adding the `v0.3.27` tag/commit, `bazel test //third_party/...` and the full 118-test gate pass.
+- Description: Documentation for pinned dependency groups and release provenance was out of sync with the implemented closure.
+- Resolution or next step: Fixed in `third_party/README.md`; `AGENTS.md` now records the final canonical verify policy, pin groups, `libharness` `v0.3.27` tag/URL/sha256 provenance, live-test opt-in variables, and known limitations.
+
+Verification note (not a code defect): the harness repository's full `bazel build //... --jobs=1` was environment-blocked at the libpython-linked static link of `//core/harness_cli:session_test` with `clang++: error: unable to execute command: Killed` (about 1.8 GiB available of 11.9 GiB, no swap), matching `H5-01`. Focused `bazel test //core/framework/... //tools/libharness_archive/... --nocache_test_results --test_output=errors --jobs=1` passed 18/18, `//tools/libharness_archive:archive_test` passed, and `bazel run //tools/lint/libpython_link:check` reported `libpython link guard: 5 allowed target(s)`.
+
+No other defects found. Checked all new and changed files in both repositories for comments in Rust, Starlark, Go, C, and header sources; absence of `WORKSPACE`/`WORKSPACE.bazel`; owner:group `999:992` and directory `0770`/file `0660` modes; unrelated edits; harness-only source references; secret literals and private keys; plan copies synchronized byte-for-byte; package README coverage of public APIs, env vars/trust closure, config/bootstrap, tools, state store and JSONL log, startup fail-fast and SSE fallback, CLI usage, and verification commands; stripped hue harness binary sections (no `.debug_*`, `.symtab`, or `.strtab`); stripped `libharness` archive (0 `.debug_*` bytes, retained linkable symbols); hue-lights `bazel build //...`, 118/118 tests, `bazel run //tools:verify`, and focused host/binary/e2e tests; harness focused framework/archive tests and libpython link guard. No open Critical or High defect. Phase L17 gate: passed.

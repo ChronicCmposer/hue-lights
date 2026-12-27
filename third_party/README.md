@@ -48,10 +48,17 @@ plus `http2`, `gzip`, `brotli`, and `deflate`. Its transitive crates include
 `bitflags`, `indexmap`, `hashbrown`, `smallvec`, `slab`, `ipnet`, `fnv`,
 `percent-encoding`, `form_urlencoded`, `serde_urlencoded`, `ryu`, `want`,
 `try-lock`, `atomic-waker`, and `sync-wrapper`. The `libc` pin is updated to
-`0.2.192` for this closure. TLS (`rustls` and `ring`) is not part of this phase;
-its closure and native overlay belong to Phase L5.
+`0.2.192` for this closure.
 
-No new crate in this closure runs a build script. `crc32fast` and `httparse`
+The TLS closure pins `rustls`, `hyper-rustls`, `tokio-rustls`, `rustls-pki-types`,
+`rustls-webpki`, `ring`, `untrusted`, `zeroize`, `subtle`, `getrandom`,
+`cfg-if`, and `once_cell`, and adds the rustls provider feature to `reqwest`.
+`ring` replaces its Cargo build script with the committed
+`third_party/ring/overlays/ring_native.bzl` macro, which builds its `cc_library`
+from the crate's `crypto/`, `include/`, and `pregenerated/ring_core_generated/`
+sources with `native.glob`; no perlasm or build-script generation runs.
+
+No crate in these closures runs a build script. `crc32fast` and `httparse`
 replace their build-script cfg probes with static `--cfg` flags in the generated
 BUILD (`stable_arm_crc32_intrinsics`; `httparse_simd` and
 `httparse_simd_neon_intrinsics`), `libc` sets the 64-bit Linux
@@ -65,7 +72,9 @@ No overlay or patch files are needed for these crates.
 `third_party/libharness` pins the stripped `libharness` `linux/aarch64` musl
 release archive `libharness-linux-aarch64-musl-v0.3.27.tar.gz`
 (`e198522fc3bf3d92555fd0da3b9c10f4f5d313479af08d0a1c54bcafaaa9f4f8`) from
-`ChronicCmposer/harness`, verifies the extracted `lib/libharness.a`
+`ChronicCmposer/harness` release tag `v0.3.27` (commit
+`8547bfb9555087e7b882f34927db9891c99e2506`), verifies the extracted
+`lib/libharness.a`
 (`63aac15c7a7dbabf3687086014bd18f7ffe3259b1dba24bb0bd6ba5bead6afcf`) and
 `include/libharness.h`
 (`cd487163c967cda519b5f4db7dbad9dc9677e0aa17308e28cf168fb6c176cf54`), and
