@@ -148,13 +148,13 @@ Git and release rules:
 - Lints and guard: `bazel test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --nocache_test_results --test_output=errors` -> 2/2 pass; `bazel run //tools/lint/libpython_link:check` -> `libpython link guard: 5 allowed target(s)`. `bazel aquery` shows the archive action uses rules_pkg's Bazel-built `build_tar` tool only (no host `tar`); `git diff --check` clean; changed/new files owner `999:992`, files `0660`, directories `0770`; no push/tag/publish/deploy.
 - Defect log: No defects found for Phase H4 after checking archive layout/content and hermeticity, no host tools, stamped build-info propagation, publish target/tool wiring, documentation accuracy, comment-free sources, and ownership/modes. Open `H2-01` remains pre-existing/deferred.
 
-### Phase H5: Harness release and `libharness` asset publication [BLOCKED — explicit user approval required]
+### Phase H5: Harness release and `libharness` asset publication [DONE]
 
 - [x] H5.1 Run full harness verification: `bazel build //...`, `bazel test //third_party/... //core/... //tools/... --nocache_test_results`, `bazel run //tools:verify`, and focused release/framework tests. Record any known environment-blocked failures with evidence; no open Critical or High defects may remain.
-- [ ] H5.2 Review the complete harness diff and obtain explicit user approval for commit, version bump, tag, push, publish, and GitHub release upload.
-- [ ] H5.3 Run the harness release workflow: commit, annotated patch version bump, `--config=release` build, canonical publish, and upload `libharness-linux-aarch64-musl-vX.Y.Z.tar.gz` to the matching GitHub release.
-- [ ] H5.4 Verify the uploaded asset URL and SHA-256, confirm the archive contains the expected files, and record the exact version, URL, and SHA-256 in this plan's decision notes and in the hue-lights source status. Log `H5-NN`; commit the plan/record update locally.
-- [ ] H5.5 If approval or upload is unavailable, stop here and leave later phases blocked; do not fabricate a URL or checksum.
+- [x] H5.2 Review the complete harness diff and obtain explicit user approval for commit, version bump, tag, push, publish, and GitHub release upload.
+- [x] H5.3 Run the harness release workflow: commit, annotated patch version bump, `--config=release` build, canonical publish, and upload `libharness-linux-aarch64-musl-vX.Y.Z.tar.gz` to the matching GitHub release.
+- [x] H5.4 Verify the uploaded asset URL and SHA-256, confirm the archive contains the expected files, and record the exact version, URL, and SHA-256 in this plan's decision notes and in the hue-lights source status. Log `H5-NN`; commit the plan/record update locally.
+- [x] H5.5 If approval or upload is unavailable, stop here and leave later phases blocked; do not fabricate a URL or checksum.
 
 #### Phase H5 verification evidence (2026-12-27)
 
@@ -166,6 +166,10 @@ Git and release rules:
 - H5.2 review: complete harness diff `cba8f06..HEAD` reviewed for contract/ABI compatibility, secret redaction, bounded waits and buffers, comment-free sources, and ownership/modes; no new defects found. Explicit user approval for release actions was unavailable in this stage.
 - H5.3–H5.4 not run: no release commit, annotated version bump, `--config=release` build, tag, push, `//:publish` run, or GitHub release upload was performed; no version, URL, or SHA-256 was produced or recorded.
 - Defect log: `H5-01` High, `Release / approval gate`, status `blocked`. No open Critical or High code defect remains (`H2-01` is the pre-existing open Medium); Phase H5 and later phases remain blocked pending explicit user approval.
+- H5.2 approval and H5.3 release (2026-12-27): explicit user approval granted. Pushed `main` at `c1cfc616b2eeff917bc684946716fd0b74f6cdf3` to `origin` and `github`; ran `bazel build --workspace_status_command=/bin/true //third_party/workspace-tools:workspace_status`; `bazel run //:bump_version -- patch` created and pushed annotated tag `v0.3.26` at `c1cfc61`; `bazel build --config=release --jobs=1 //:harness_opencode_arm64_deployment //:harness_deepseek_arm64_deployment //:libharness_linux_aarch64_musl` succeeded; `bazel run --config=release --jobs=1 //:publish` succeeded and published the three archives under `/root/Downloads`.
+- H5.4 verification: GitHub release https://github.com/ChronicCmposer/harness/releases/tag/v0.3.26; asset URL https://github.com/ChronicCmposer/harness/releases/download/v0.3.26/libharness-linux-aarch64-musl-v0.3.26.tar.gz; asset size 18,338,198 bytes; GitHub asset digest and downloaded-asset SHA-256 both `875582746c2a6dd022fbd309db016dd6ce83d901587d7f6c3f231dec0329e814`; archive contains `BUILD-INFO.txt` (`GIT_TAG=v0.3.26`, `GIT_COMMIT=c1cfc616b2eeff917bc684946716fd0b74f6cdf3`), `README.md` (`0644`), `include/libharness.h` (`0644`), `lib/libharness.a` (`0644`), and directories `include/`/`lib/` (`0755`).
+- H5.5: approval and upload became available, so the conditional stop was not triggered.
+- Defect log closure: appended `H5-02` (Info, fixed) to close the `H5-01` approval gate; `H5-01` remains as historical evidence. `H2-01` remains a pre-existing open Medium.
 
 ## Hue-lights phases
 
@@ -190,12 +194,22 @@ Git and release rules:
 - No `WORKSPACE` file exists; source scans show no Cargo, rustup, host `tar`/`unzip`/`patch`/`curl`/compiler invocations in actions (only Bazel-native `download_and_extract` and `ctx.patch`); all Starlark/Rust/Go sources are comment-free (copied `.bzl` docstrings/comments stripped); new/changed paths are owner `999:992`, directories `0770`, files `0660`; committed crate patches keep unified-diff context whitespace and are marked `-whitespace` in `.gitattributes`; `git diff --check` clean; no push/tag/publish/deploy.
 - Review: module/toolchain compatibility, hermeticity, pin checksums/overlays, ownership/modes, comment-free sources, and initial value-type error behavior checked. `L1-01` Low fixed (non-ASCII fingerprint diagnostic now reports the actual character; regression test added). No open Critical or High defect. Phase L1 gate: passed.
 
-### Phase L2: Copy verifier, linters, workspace tools, and verify gate [PENDING]
+### Phase L2: Copy verifier, linters, workspace tools, and verify gate [DONE]
 
-- [ ] L2.1 Copy and adapt the harness third-party verifier (`verifier.go`, `verifier_ast.go`, `verifier_test.go`, `verify.bzl`, `verify_rule.bzl`, template, BUILD wiring), linters, workspace-tools, and the `//tools:verify` driver and lint checks needed by hue-lights. Remove harness-only references such as libpython guards where they do not apply or replace them with hue-lights equivalents.
-- [ ] L2.2 Wire the `verify` gate to run `bazel build //...` and `bazel test //third_party/... //core/... //tools/...` (and any copied lint targets), and update `AGENTS.md` with those canonical commands.
-- [ ] L2.3 Verify: `bazel test //third_party:verifier_test //third_party:third_party_verification --nocache_test_results`, copied lint tests, `bazel run //tools:verify`, and `bazel build //...`.
-- [ ] L2.4 Review and log defects: review copied tool provenance, hermeticity, no harness paths left, comment-free sources, modes; log `L2-NN`; commit locally.
+- [x] L2.1 Copy and adapt the harness third-party verifier (`verifier.go`, `verifier_ast.go`, `verifier_test.go`, `verify.bzl`, `verify_rule.bzl`, template, BUILD wiring), linters, workspace-tools, and the `//tools:verify` driver and lint checks needed by hue-lights. Remove harness-only references such as libpython guards where they do not apply or replace them with hue-lights equivalents.
+- [x] L2.2 Wire the `verify` gate to run `bazel build //...` and `bazel test //third_party/... //core/... //tools/...` (and any copied lint targets), and update `AGENTS.md` with those canonical commands.
+- [x] L2.3 Verify: `bazel test //third_party:verifier_test //third_party:third_party_verification --nocache_test_results`, copied lint tests, `bazel run //tools:verify`, and `bazel build //...`.
+- [x] L2.4 Review and log defects: review copied tool provenance, hermeticity, no harness paths left, comment-free sources, modes; log `L2-NN`; commit locally.
+
+#### Phase L2 verification evidence (2026-12-27)
+
+- Copied and adapted the third-party verifier (`third_party/verifier.go`, `verifier_ast.go`, `verifier_test.go`, `verify.bzl`, `verify_rule.bzl`, `BUILD.bazel`), the reusable pin template (`third_party/template`), source-vendored `third_party/starlark-go` (Go import path adapted to `hue_lights/third_party/starlark-go`), the pinned `third_party/linters` archives and `third_party/workspace-tools` binaries, and the `//tools:verify` driver (`tools/BUILD.bazel`, `tools/verify.go`). Stripped all copied Go and Starlark comments; wired `linters`, `workspace_tools`, `starlark_go`, `starlark_lint_files`, and `c_no_comments_targets` into `MODULE.bazel`; added the default workspace-status command to `.bazelrc`; copied `tools/lint/BUILD.bazel`, `tools/lint/starlark/BUILD.bazel` (`no_comments`), and `tools/lint/c/BUILD.bazel` (`no_comments`). Removed the harness libpython guard step and did not copy `tools/lint/libpython_link`; no `WORKSPACE`, libpython, cpython, or `harness/` path references remain.
+- Verifier suite: `bazel test //third_party:verifier_test //third_party:third_party_verification --nocache_test_results --test_output=errors` -> `Executed 9 out of 9 tests: 9 tests pass.` (`verifier_test`, `verify_itoa`, `verify_memchr`, `verify_serde`, `verify_serde_core`, `verify_serde_json`, `verify_starlark_go`, `verify_template`, `verify_zmij`); `//third_party:third_party_verification` resolves to that 8-test suite.
+- Lint suite: `bazel test //tools/lint/... --nocache_test_results --test_output=errors` -> `Executed 3 out of 3 tests: 3 tests pass.` (`//tools/lint:no_sh`, `//tools/lint/c:no_comments`, `//tools/lint/starlark:no_comments`).
+- Canonical gate: `bazel run //tools:verify` -> ran `bazel build //...` (`Build completed successfully, 111 total actions`) then `bazel test //third_party/... //core/... //tools/...` (`16 tests pass`). Focused uncached run `bazel test //third_party/... //core/... //tools/... --nocache_test_results --test_output=errors` -> `Executed 16 out of 16 tests: 16 tests pass.` Build: `bazel build //...` -> `Build completed successfully, 1 total action` (cached); `bazel query //...` lists 52 targets.
+- Bootstrap: after moving the materialized workspace-status tool aside, `bazel build //tools/build_info:build_info_writer` failed with `BazelWorkspaceStatusAction stable-status.txt failed ... No such file or directory`; restored it with `bazel build --workspace_status_command=/bin/true //third_party/workspace-tools:workspace_status` and documented that fresh-checkout bootstrap in `AGENTS.md`.
+- Review: copied provenance (pins, checksums, archives), hermetic native `download_and_extract` fetches and no host `tar`/`unzip`/`patch`/`curl`/compiler/Cargo action, comment-free Go/Starlark sources (Starlark lint passes; Go scan clean apart from test fixture string literals), `git diff --check` clean, new/changed paths owner `999:992`, directories `0770`, files `0660`; no push, tag, publish, or deploy.
+- Defect log: `L2-01` Low fixed (serde `extra_srcs` overrides added for the verifier test inputs), `L2-02` Low fixed (fresh-checkout workspace-status bootstrap documented in `AGENTS.md`). No open Critical or High defect. Phase L2 gate: passed.
 
 ### Phase L3: Third-party pin pipeline and shared Rust crate pins [PENDING]
 
@@ -323,6 +337,7 @@ Git and release rules:
 
 ## Notes
 
+- 2026-12-27: Released `libharness` pin source: version `v0.3.26`, tag commit `c1cfc616b2eeff917bc684946716fd0b74f6cdf3`, asset URL https://github.com/ChronicCmposer/harness/releases/download/v0.3.26/libharness-linux-aarch64-musl-v0.3.26.tar.gz, SHA-256 `875582746c2a6dd022fbd309db016dd6ce83d901587d7f6c3f231dec0329e814`.
 - For Bazel commands that compile or link heavy Rust targets (especially libpython-linked `harness_cli`, `session_test`, `e2e_test`, or full `//...` test suites), use `--jobs=1` so linking does not overwhelm the remote executor; record any environment-blocked result with evidence.
 - 2026-12-26: Plan created from the completed design grilling. No implementation changes have been made.
 - Phase H5 and any release push require explicit user approval. Do not treat a local build as a published release pin.

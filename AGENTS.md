@@ -11,9 +11,12 @@ test = "bazel test //third_party/... //core/... //tools/..."
 verify = "bazel run //tools:verify"
 ```
 
-`//tools:verify` is wired in Phase L2 of the plan; until then run the build and
-test commands directly. Do not add a `WORKSPACE` file. Load every rule symbol
-explicitly from its module.
+`bazel run //tools:verify` runs the canonical build and test commands from the
+workspace root; the test command includes the third-party verifier and copied
+Starlark and C lint tests. After a fresh checkout, run
+`bazel build --workspace_status_command=/bin/true //third_party/workspace-tools:workspace_status`
+once so the pinned workspace-status tool exists for later builds. Do not add a
+`WORKSPACE` file. Load every rule symbol explicitly from its module.
 
 Keep all Starlark, Rust, Go, C, and header source files comment-free.
 

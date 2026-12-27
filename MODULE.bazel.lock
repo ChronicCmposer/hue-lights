@@ -288,6 +288,39 @@
         }
       }
     },
+    "//third_party/linters:linters-module-extension.bzl%linters": {
+      "general": {
+        "bzlTransitiveDigest": "MOZjHdt1r1BjSagsSO8qDPI1evhm6S/loZjMrI1/FXI=",
+        "usagesDigest": "jurm2V424JRx6gdsC0SSkz8iJvff2oxCfSMpp/0GOhk=",
+        "recordedInputs": [],
+        "generatedRepoSpecs": {
+          "linters_c_aarch64": {
+            "repoRuleId": "@@//third_party/linters:linters-module-extension.bzl%_linters_archive",
+            "attributes": {
+              "pin": "@@//third_party/linters:pin_c_aarch64.json"
+            }
+          },
+          "linters_c_x86_64": {
+            "repoRuleId": "@@//third_party/linters:linters-module-extension.bzl%_linters_archive",
+            "attributes": {
+              "pin": "@@//third_party/linters:pin_c_x86_64.json"
+            }
+          },
+          "linters_starlark_aarch64": {
+            "repoRuleId": "@@//third_party/linters:linters-module-extension.bzl%_linters_archive",
+            "attributes": {
+              "pin": "@@//third_party/linters:pin_starlark_aarch64.json"
+            }
+          },
+          "linters_starlark_x86_64": {
+            "repoRuleId": "@@//third_party/linters:linters-module-extension.bzl%_linters_archive",
+            "attributes": {
+              "pin": "@@//third_party/linters:pin_starlark_x86_64.json"
+            }
+          }
+        }
+      }
+    },
     "//third_party/memchr:memchr-module-extension.bzl%memchr": {
       "general": {
         "bzlTransitiveDigest": "lOtyzTZOu0YDvj/toMfLC27FvuUpc7MWvbcM0VGMA+U=",
@@ -343,6 +376,42 @@
             "repoRuleId": "@@//third_party/serde_json:serde_json-module-extension.bzl%_serde_json_archive",
             "attributes": {
               "pin": "@@//third_party/serde_json:pin.json"
+            }
+          }
+        }
+      }
+    },
+    "//third_party/starlark-go:starlark-go-module-extension.bzl%starlark_go": {
+      "general": {
+        "bzlTransitiveDigest": "jbOCZrnx4JbhzoqV2Qynr2gdAWHoRF5B8ndf0nRrLD0=",
+        "usagesDigest": "7MLJv1xyEOnYTuLvUmp0uirbXyzI65KnKZJDkvEcZbA=",
+        "recordedInputs": [],
+        "generatedRepoSpecs": {
+          "starlark_go": {
+            "repoRuleId": "@@//third_party/starlark-go:starlark-go-module-extension.bzl%_starlark_go_archive",
+            "attributes": {
+              "pin": "@@//third_party/starlark-go:pin.json"
+            }
+          }
+        }
+      }
+    },
+    "//third_party/workspace-tools:workspace-tools-module-extension.bzl%workspace_tools": {
+      "general": {
+        "bzlTransitiveDigest": "w9Js99mMUUOBb7vKCwk1qXgmXqgO92Ki+LCO9DsORr4=",
+        "usagesDigest": "6OKypUTHTCO43H5QVcAt2HsQ2jeZBZ1vgnEV6iFq2nI=",
+        "recordedInputs": [],
+        "generatedRepoSpecs": {
+          "workspace-tools-amd64": {
+            "repoRuleId": "@@//third_party/workspace-tools:workspace-tools-module-extension.bzl%_workspace_tools_archive",
+            "attributes": {
+              "pin": "@@//third_party/workspace-tools:pin_amd64.json"
+            }
+          },
+          "workspace-tools-arm64": {
+            "repoRuleId": "@@//third_party/workspace-tools:workspace-tools-module-extension.bzl%_workspace_tools_archive",
+            "attributes": {
+              "pin": "@@//third_party/workspace-tools:pin_arm64.json"
             }
           }
         }
