@@ -222,3 +222,25 @@ No defects found. Checked tool contract names and strict JSON Schemas (object-on
 ## Phase L12 — `core/tools` mutation tools — 2026-12-27
 
 No defects found. Checked full L9 writable state surface parity for `hue_set_light`, `hue_set_group`, and `hue_recall_scene` (on, dimming, dimming_delta, color xy, color_temperature mirek, gradient, effects, alert, dynamics, signaling; grouped-light exclusions and duration-only dynamics; recall action/duration/dimming), schema parity with typed validation and shared libhue bounds/enum tables, strict argument rejection before backend calls (missing IDs, missing payloads, empty states, unknown fields, wrong types, ranges, enums, mutually exclusive pairs), serialization of only requested fields, stable success/error envelopes and `HueError` category propagation, no rejected-value or secret echo, additive libhue API (`MutationResult::new`, public bound constants) with preserved public tool paths, deterministic fake-backend tests, comment-free sources, ownership/modes (`999:992`, files `0660`), focused `//core/tools/...` tests, lints, and `bazel run //tools:verify`.
+
+## Phase L13 — `core/harness` NgRx-style state store — 2026-12-27
+
+### L13-01
+- Severity: Low
+- Category: Cache coherence / reducer state machine
+- Status: fixed
+- Evidence: During implementation review the reducer accepted `SeedSucceeded`/`SeedFailed` whenever `generation` matched even after the seed reached `Ready` or `Failed`, and accepted `LiveFetchSucceeded`/`LiveFetchFailed` without a pending `Loading` fetch, so a late fetch result after an SSE delete could re-insert the deleted resource. Adding guards required `SeedStatus::Loading` for seed results and `FetchStatus::Loading` for live-fetch results; `//core/harness:store_test` passes 31 tests including `stale_seed_results_are_ignored`, `live_fetch_results_require_a_pending_fetch`, and `event_delete_invalidates_pending_live_fetch`.
+- Description: Out-of-order or duplicate seed/live-fetch results could mutate or resurrect cached snapshots after the seed generation advanced, the seed reached a terminal state, or an SSE event invalidated the resource.
+- Resolution or next step: Fixed in `core/harness/src/reducer.rs` by requiring a current `Loading` seed generation for seed results and a pending `Loading` fetch for live-fetch results; regression coverage added in `core/harness/tests/store_test.rs`.
+
+### L13-02
+- Severity: Low
+- Category: Bounded state / resource limits
+- Status: fixed
+- Evidence: During review the per-key live-fetch status map retained every failure for arbitrary requested resource IDs; after adding `MAX_FETCH_STATES = 64` with deterministic eviction that prefers non-`Loading` entries, `//core/harness:store_test` `fetch_state_map_is_bounded` passes and the map stays at 64 entries while preserving pending loads.
+- Description: Repeated live-fetch failures for arbitrary IDs could grow store state without bound, violating the phase's bounded-state review criterion.
+- Resolution or next step: Fixed in `core/harness/src/state.rs` and `core/harness/src/reducer.rs` with a bounded fetch-status map and deterministic eviction; regression test added in `core/harness/tests/store_test.rs`. No open Critical or High defect. Phase L13 gate: passed.
+
+### State-update logging follow-up (L13.3-L13.7) — 2026-12-27
+
+No new defects found. Checked injected append-only file state-update logging outside the pure reducer: one flushed JSONL record per `Store::dispatch` in order (including no-op, stale-generation, ignored-failure, and reentrant effect dispatches), monotonic sequence numbers and UTC timestamps from the injected clock, action/`changed`/effects/complete before-and-after `StoreState` serialization, secret-free records (no configuration credential fields), deterministic `MemoryStateLogger` sink, `FileStateLogger` create-parents + append + flush behavior, clear `StateLogError` open/write failures surfaced through `Store::dispatch`, state-lock release before logger I/O, comment-free sources, ownership/modes (`999:992`, dirs `0770`, files `0660`), focused `//core/harness/...` tests (38 pass), and `bazel run //tools:verify`. Host default log path (`HUE_STATE_LOG` otherwise `$XDG_STATE_HOME/hue-lights/state-updates.jsonl` fallback `~/.local/state/hue-lights/state-updates.jsonl`) remains for L15 wiring. No open Critical or High defect.
