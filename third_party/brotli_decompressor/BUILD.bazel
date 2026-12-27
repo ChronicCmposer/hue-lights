@@ -1,0 +1,11 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "pin.json",
+    "brotli_decompressor-module-extension.bzl",
+])
+
+alias(
+    name = "brotli_decompressor",
+    actual = "@brotli_decompressor//:brotli_decompressor",
+)

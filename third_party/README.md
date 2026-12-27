@@ -36,6 +36,30 @@ proc-macro stack is `serde_derive`, `proc_macro2`, `quote`, `syn`, and
 `CARGO_PKG_VERSION_PATCH` matches the `__private<patch>` module names produced
 by the `serde`, `serde_core`, and `serde_json` overlays.
 
+The HTTP, async, and compression closure pins `tokio` with `rt`, `net`, `time`,
+`sync`, and `io-util` (no `macros`) and `reqwest` with `default-features = false`
+plus `http2`, `gzip`, `brotli`, and `deflate`. Its transitive crates include
+`bytes`, `pin-project-lite`, `futures-*`, `mio`, `socket2`, `http`, `hyper`,
+`hyper-util`, `http-body`, `http-body-util`, `httparse`, `h2`, `tower`,
+`tower-http`, `tower-service`, `tower-layer`, `flate2`, `miniz_oxide`,
+`simd-adler32`, `adler2`, `crc32fast`, `brotli`, `brotli-decompressor`,
+`alloc-no-stdlib`, `alloc-stdlib`, `async-compression`, `compression-codecs`,
+`compression-core`, `base64`, `url` and its IDNA stack, `tracing`, `log`,
+`bitflags`, `indexmap`, `hashbrown`, `smallvec`, `slab`, `ipnet`, `fnv`,
+`percent-encoding`, `form_urlencoded`, `serde_urlencoded`, `ryu`, `want`,
+`try-lock`, `atomic-waker`, and `sync-wrapper`. The `libc` pin is updated to
+`0.2.192` for this closure. TLS (`rustls` and `ring`) is not part of this phase;
+its closure and native overlay belong to Phase L5.
+
+No new crate in this closure runs a build script. `crc32fast` and `httparse`
+replace their build-script cfg probes with static `--cfg` flags in the generated
+BUILD (`stable_arm_crc32_intrinsics`; `httparse_simd` and
+`httparse_simd_neon_intrinsics`), `libc` sets the 64-bit Linux
+`linux_time_bits64` cfg its build script would set, and `try_lock` adds the
+`-A mismatched-lifetime-syntaxes` rustc flag because its `#![deny(warnings)]`
+crate predates that rustc 1.92 lint. `fnv` compiles its root `lib.rs` directly.
+No overlay or patch files are needed for these crates.
+
 `third_party/linters` pins the precompiled Starlark and C lint archives, and
 `third_party/workspace-tools` pins the build-provenance and publish binaries.
 `third_party/starlark-go` source-vendors the `go.starlark.net/syntax` parser

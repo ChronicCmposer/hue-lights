@@ -1,0 +1,11 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "pin.json",
+    "flate2-module-extension.bzl",
+])
+
+alias(
+    name = "flate2",
+    actual = "@flate2//:flate2",
+)

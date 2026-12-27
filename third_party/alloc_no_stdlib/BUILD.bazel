@@ -1,0 +1,11 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "pin.json",
+    "alloc_no_stdlib-module-extension.bzl",
+])
+
+alias(
+    name = "alloc_no_stdlib",
+    actual = "@alloc_no_stdlib//:alloc_no_stdlib",
+)

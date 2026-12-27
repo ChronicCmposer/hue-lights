@@ -1,0 +1,11 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "pin.json",
+    "async_compression-module-extension.bzl",
+])
+
+alias(
+    name = "async_compression",
+    actual = "@async_compression//:async_compression",
+)

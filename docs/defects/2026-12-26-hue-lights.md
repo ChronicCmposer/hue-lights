@@ -49,3 +49,37 @@ Mirror entries to `/root/dev/hue-lights/.ralph/20261226T235322Z-hue-lights/defec
 - Evidence: The first `bazel test //third_party:pin_overlay_test ...` load failed while parsing `third_party/pin_overlay.bzl`: `'while' not supported, use 'for' instead`. Replaced the `while True` scan with a bounded `for _ in range(content.count("{{") + 1)` loop. `//third_party:pin_overlay_test`, `//third_party:verifier_test`, `//third_party:third_party_verification`, and `bazel run //tools:verify` then passed.
 - Description: Starlark does not support `while`, so the new shared overlay renderer could not be loaded until the token scan used a bounded `for` loop.
 - Resolution or next step: Fixed in `third_party/pin_overlay.bzl`; the deterministic token tests cover missing, malformed, unexpected, and required-token failures, and the verifier and full verify suite pass.
+
+## Phase L4 — HTTP, async, and compression dependency closure pin — 2026-12-27
+
+### L4-01
+- Severity: Low
+- Category: Pin BUILD generation / crate source layout
+- Status: fixed
+- Evidence: `bazel build --jobs=1` of the 60 new pin targets failed analysis for `//third_party/fnv:fnv` with `glob pattern 'src/**/*.rs' didn't match anything`; `fnv` ships its crate root at the archive root `lib.rs`. After generating `srcs = ["lib.rs"]` for root-level crate roots, the same build completed and `//third_party:verify_fnv` passes.
+- Description: The generated BUILD template assumed every pinned crate keeps sources under `src/`, but `fnv` 1.0.7 places `lib.rs` at the archive root, so its external repository target was not declared.
+- Resolution or next step: Fixed in `third_party/fnv/fnv-module-extension.bzl` (and the generator template) by selecting `srcs = ["lib.rs"]` when the pinned crate root is `lib.rs`; all new pin builds pass.
+
+### L4-02
+- Severity: Low
+- Category: Toolchain compatibility / generated rustc flags
+- Status: fixed
+- Evidence: `bazel build --jobs=1 //third_party/try_lock:try_lock` failed with four `mismatched_lifetime_syntaxes` errors because `try-lock` 0.2.5 carries `#![deny(warnings)]` and rustc 1.92 enables that lint. Adding `-A mismatched-lifetime-syntaxes` to the generated rustc flags made the crate build and the loopback compression smoke test link and pass.
+- Description: The pinned `try-lock` release predates rustc 1.92 and denies all warnings, so the new toolchain lint turns its elided lifetimes into hard errors without a flag.
+- Resolution or next step: Fixed in `third_party/try_lock/try_lock-module-extension.bzl` by adding `-A mismatched-lifetime-syntaxes`; no source patch is needed for this closure.
+
+### L4-03
+- Severity: Low
+- Category: Feature unification / dependency closure
+- Status: fixed
+- Evidence: Dependency comparison against Cargo metadata reported `CHILD FEATURE MISSING flate2->miniz_oxide: ['simd']`: `flate2` 1.1.4 requests `miniz_oxide` features `with-alloc` and `simd`, and `simd` enables the optional `simd-adler32` crate. The first config dropped `simd` and omitted `simd-adler32`; after restoring `simd` and pinning `simd-adler32` 0.3.10 (with `miniz_oxide` features `simd`, `simd-adler32`, `with-alloc`), the full 60-pin build and smoke test pass.
+- Description: The initial closure did not reproduce Cargo's unified features for `miniz_oxide`, so the transitive `simd-adler32` crate was missing from the pinned closure.
+- Resolution or next step: Fixed in the `miniz_oxide` pin configuration and added `third_party/simd_adler32/`; dependency/feature parity check now reports no Cargo feature mismatches for the Linux musl target.
+
+### L4-04
+- Severity: Info
+- Category: Scope / TLS feature deferral
+- Status: deferred
+- Evidence: `reqwest` 0.12.28 is pinned with `default-features = false` and features `http2`, `gzip`, `brotli`, and `deflate`; `rustls-tls` is not enabled because Phase L4's crate list excludes the TLS crates and Phase L5 explicitly owns the `rustls`/`ring` closure and ring native overlay. The build graph contains no `rustls`, `hyper-rustls`, `tokio-rustls`, `webpki-roots`, or `ring` pins yet.
+- Description: The L4.1 wording names `rustls TLS`, but TLS dependencies and the ring build-script replacement are scoped to Phase L5; enabling `rustls-tls` now would require the L5 closure and native overlay.
+- Resolution or next step: Phase L5 must add the `rustls`/`ring` pins, extend the `reqwest` feature list with the rustls provider feature, and build the ring native overlay; no open Critical or High defect.

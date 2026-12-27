@@ -1,0 +1,11 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "pin.json",
+    "compression_codecs-module-extension.bzl",
+])
+
+alias(
+    name = "compression_codecs",
+    actual = "@compression_codecs//:compression_codecs",
+)

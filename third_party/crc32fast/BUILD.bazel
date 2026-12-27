@@ -1,0 +1,11 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "pin.json",
+    "crc32fast-module-extension.bzl",
+])
+
+alias(
+    name = "crc32fast",
+    actual = "@crc32fast//:crc32fast",
+)

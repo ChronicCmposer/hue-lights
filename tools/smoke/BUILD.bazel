@@ -36,3 +36,17 @@ rust_test(
         "//third_party/serde_json:serde_json",
     ],
 )
+
+rust_test(
+    name = "http_compression_smoke_test",
+    srcs = ["http_compression_smoke_test.rs"],
+    crate_name = "http_compression_smoke_test",
+    crate_root = "http_compression_smoke_test.rs",
+    edition = "2024",
+    deps = [
+        "//third_party/brotli:brotli",
+        "//third_party/flate2:flate2",
+        "//third_party/reqwest:reqwest",
+        "//third_party/tokio:tokio",
+    ],
+)

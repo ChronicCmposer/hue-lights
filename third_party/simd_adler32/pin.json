@@ -1,0 +1,11 @@
+{
+  "name": "simd_adler32",
+  "version": "0.3.10",
+  "upstream": "https://static.crates.io/crates/simd-adler32/simd-adler32-0.3.10.crate",
+  "sha256": "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea",
+  "owner_repo": "rust-lang/crates.io",
+  "asset": "simd-adler32-0.3.10.crate",
+  "source_only": true,
+  "strip_prefix": "simd-adler32-0.3.10",
+  "license": "MIT"
+}

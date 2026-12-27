@@ -1,0 +1,11 @@
+{
+  "name": "brotli",
+  "version": "9.1.6",
+  "upstream": "https://static.crates.io/crates/brotli/brotli-9.1.6.crate",
+  "sha256": "3f0a0059e8bade81e72d4f7f1c4a13f23b8463f325e2c847b0eb144fd795d8d2",
+  "owner_repo": "rust-lang/crates.io",
+  "asset": "brotli-9.1.6.crate",
+  "source_only": true,
+  "strip_prefix": "brotli-9.1.6",
+  "license": "BSD-3-Clause AND MIT"
+}

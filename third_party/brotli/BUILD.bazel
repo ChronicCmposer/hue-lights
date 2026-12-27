@@ -1,0 +1,11 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "pin.json",
+    "brotli-module-extension.bzl",
+])
+
+alias(
+    name = "brotli",
+    actual = "@brotli//:brotli",
+)

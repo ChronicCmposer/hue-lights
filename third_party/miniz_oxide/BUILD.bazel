@@ -1,0 +1,11 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "pin.json",
+    "miniz_oxide-module-extension.bzl",
+])
+
+alias(
+    name = "miniz_oxide",
+    actual = "@miniz_oxide//:miniz_oxide",
+)

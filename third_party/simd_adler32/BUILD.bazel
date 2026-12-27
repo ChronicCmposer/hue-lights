@@ -1,0 +1,11 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "pin.json",
+    "simd_adler32-module-extension.bzl",
+])
+
+alias(
+    name = "simd_adler32",
+    actual = "@simd_adler32//:simd_adler32",
+)

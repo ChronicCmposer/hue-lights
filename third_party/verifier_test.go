@@ -1187,6 +1187,36 @@ rust_proc_macro(
 	}
 }
 
+func TestValidateGeneratedBuildRustLibraryFlags(t *testing.T) {
+	template := `load("@rules_rs//rs:rust_library.bzl", "rust_library")
+
+package(default_visibility = ["//visibility:public"])
+
+rust_library(
+    name = "reqwest",
+    srcs = glob(["src/**/*.rs"]),
+    crate_features = ["brotli", "deflate", "gzip", "h2", "http2"],
+    crate_name = "reqwest",
+    crate_root = "src/lib.rs",
+    edition = "2021",
+    rustc_flags = [
+        "--check-cfg=cfg(test)",
+        '--check-cfg=cfg(feature, values("brotli","deflate","gzip","http2"))',
+        "--cfg",
+        "stable_arm_crc32_intrinsics",
+    ],
+    version = "0.12.28",
+    deps = [
+        "@hyper//:hyper",
+        "@tokio//:tokio",
+    ],
+)
+`
+	if violations := validateTemplate(template); len(violations) != 0 {
+		t.Fatalf("valid rust_library BUILD rejected: %v", violations)
+	}
+}
+
 func TestValidateGeneratedBuildNativeBinary(t *testing.T) {
 	valid := `package(default_visibility = ["//visibility:public"])
 native_binary(

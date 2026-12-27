@@ -1,0 +1,11 @@
+{
+  "name": "alloc_no_stdlib",
+  "version": "3.0.0",
+  "upstream": "https://static.crates.io/crates/alloc-no-stdlib/alloc-no-stdlib-3.0.0.crate",
+  "sha256": "c2fb6cfd47bf496ff64095c20eaba0c201404ee38714d4142fcfa1dc334fcc7a",
+  "owner_repo": "rust-lang/crates.io",
+  "asset": "alloc-no-stdlib-3.0.0.crate",
+  "source_only": true,
+  "strip_prefix": "alloc-no-stdlib-3.0.0",
+  "license": "BSD-3-Clause"
+}
