@@ -9,6 +9,7 @@ implements `HueBackend` over its own cache, live client, and error mapping.
 
 | Item | Role |
 | --- | --- |
+| `Freshness` | Per-resource read freshness carrying `source`, `as_of`, and `stale` |
 | `HueBackend`, `HueResult`, `HueWriteResult` | Object-safe synchronous backend trait implemented by the host, plus the write result type with status, reason, pre/expected/post state, changed fields, affected/skipped light IDs, and `written_at` |
 | `Verification`, `VerificationAttempt` | Per-write confirmation polling control (`poll_ms`, `max_ms`, duration scaling) and one observed cache snapshot at each poll |
 | `WriteStatus`, `WriteReason` | Stable per-target write outcomes (`applied_verified`, `applied_unverified`, `partial`, `rejected`, `transport_error`) and reason codes (`confirmed`, `no_state_echo`, `verification_disabled`, `http_error`, `transport_error`) |
@@ -44,10 +45,14 @@ Every outcome is a JSON string in one of two shapes:
 Every read success `result` also carries `source` and `as_of` beside its
 payload. `source` is `"cache"` when the host served the read from its cache and
 `"live"` when the read triggered a live fetch or full refresh. `as_of` is the
-oldest snapshot update timestamp for the read, formatted as
-`YYYY-MM-DDTHH:MM:SS.mmmZ`; for a list it is the oldest timestamp among that
-list's cached resource type, and when no snapshot exists it is the read time.
-Read failures carry no freshness metadata. There is no `fresh_within_ms`
+newest snapshot update timestamp among the resource types contributing to the
+read, formatted as `YYYY-MM-DDTHH:MM:SS.mmmZ`, so a read advances when any
+contributing resource changes; when no snapshot exists it is the read time.
+Each read row or single-resource object also carries per-resource `source`,
+`as_of` (that snapshot's update timestamp), and `stale` fields; `stale` is true
+when the row's snapshot timestamp is older than the newest row in the same read
+result, surfacing mixed-age snapshots. Read failures carry no freshness
+metadata. There is no `fresh_within_ms`
 argument; unknown arguments such as it are rejected as `validation` errors.
 
 Error categories are `validation` for argument and schema failures,

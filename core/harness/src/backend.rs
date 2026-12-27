@@ -3,7 +3,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hue_tools::{
-    BrightnessAdjustment, HueBackend, HueReadResult, HueReadSource, HueResult, HueWriteResult,
+    BrightnessAdjustment, Freshness, HueBackend, HueReadResult, HueReadSource, HueResult,
+    HueWriteResult,
     SceneLightResult, SceneRecallResult, TargetKind, TargetSelector, TargetState, TargetWrite,
     TargetWriteResult, Verification, VerificationAttempt, WritePath, WriteReason, WriteStatus,
 };
@@ -612,7 +613,7 @@ impl HueStoreBackend {
         self.store
             .select(|state| {
                 state
-                    .oldest_updated_at(resource_types)
+                    .newest_updated_at(resource_types)
                     .map(str::to_owned)
             })
             .unwrap_or_else(|| self.store.now_timestamp())
@@ -632,20 +633,58 @@ impl HueStoreBackend {
     fn read_list<T>(
         &self,
         resource_types: &[&str],
-        selector: impl FnOnce(&crate::state::StoreState) -> Result<T, HueError>,
+        selector: impl FnOnce(
+            &crate::state::StoreState,
+        ) -> Result<(T, Vec<ResourceKey>), HueError>,
     ) -> HueResult<HueReadResult<T>> {
         let connected = self.connected();
         if !connected {
             self.refresh_all()?;
         }
-        let value = self.store.select(selector)?;
+        let (value, keys) = self.store.select(selector)?;
         let as_of = self.read_timestamp(resource_types);
         let source = if connected {
             HueReadSource::Cache
         } else {
             HueReadSource::Live
         };
-        Ok(HueReadResult::new(value, source, as_of))
+        let freshness = self.build_freshness(&keys, source, &as_of);
+        Ok(HueReadResult::new(value, source, as_of).with_freshness(freshness))
+    }
+
+    fn build_freshness(
+        &self,
+        keys: &[ResourceKey],
+        source: HueReadSource,
+        fallback_as_of: &str,
+    ) -> BTreeMap<String, Freshness> {
+        let entries: Vec<(String, String)> = self
+            .store
+            .select(|state| {
+                keys.iter()
+                    .map(|key| {
+                        let timestamp = state
+                            .resource(key)
+                            .map(|snapshot| snapshot.updated_at().to_owned())
+                            .filter(|value| !value.is_empty())
+                            .unwrap_or_else(|| fallback_as_of.to_owned());
+                        (key.id().as_str().to_owned(), timestamp)
+                    })
+                    .collect::<Vec<(String, String)>>()
+            });
+        let newest = entries
+            .iter()
+            .map(|(_, timestamp)| timestamp.as_str())
+            .max()
+            .unwrap_or(fallback_as_of)
+            .to_owned();
+        entries
+            .into_iter()
+            .map(|(id, timestamp)| {
+                let stale = timestamp < newest;
+                (id, Freshness::new(source, timestamp, stale))
+            })
+            .collect()
     }
 
     fn current_observed_map(&self, key: &ResourceKey) -> Option<Map<String, Value>> {
@@ -1501,25 +1540,42 @@ impl HueBackend for HueStoreBackend {
             let cached = self.store.select(|state| {
                 state.bridge_info().map(|bridge| {
                     let as_of = state
-                        .oldest_updated_at(&[ResourceType::Bridge.as_str()])
+                        .newest_updated_at(&[ResourceType::Bridge.as_str()])
                         .map(str::to_owned);
                     (bridge, as_of)
                 })
             });
             if let Ok((bridge, as_of)) = cached {
                 let as_of = as_of.unwrap_or_else(|| self.store.now_timestamp());
-                return Ok(HueReadResult::new(bridge, HueReadSource::Cache, as_of));
+                let key = ResourceKey::new(ResourceType::Bridge.as_str(), bridge.id().clone());
+                let freshness =
+                    self.build_freshness(&[key], HueReadSource::Cache, &as_of);
+                return Ok(
+                    HueReadResult::new(bridge, HueReadSource::Cache, as_of)
+                        .with_freshness(freshness),
+                );
             }
         }
         let bridge = self.service.bridge_info()?;
         let snapshot = snapshot_from_serializable(&bridge)?;
         self.store_resources(false, vec![snapshot])?;
         let as_of = self.read_timestamp(&[ResourceType::Bridge.as_str()]);
-        Ok(HueReadResult::new(bridge, HueReadSource::Live, as_of))
+        let key = ResourceKey::new(ResourceType::Bridge.as_str(), bridge.id().clone());
+        let freshness = self.build_freshness(&[key], HueReadSource::Live, &as_of);
+        Ok(HueReadResult::new(bridge, HueReadSource::Live, as_of).with_freshness(freshness))
     }
 
     fn list_lights(&self) -> HueResult<HueReadResult<Vec<LightResource>>> {
-        self.read_list(&[ResourceType::Light.as_str()], |state| state.lights())
+        self.read_list(&[ResourceType::Light.as_str()], |state| {
+            let lights = state.lights()?;
+            let keys = lights
+                .iter()
+                .map(|light| {
+                    ResourceKey::new(ResourceType::Light.as_str(), light.id().clone())
+                })
+                .collect();
+            Ok((lights, keys))
+        })
     }
 
     fn get_light(&self, id: &ResourceId) -> HueResult<HueReadResult<LightResource>> {
@@ -1537,7 +1593,12 @@ impl HueBackend for HueStoreBackend {
                 let as_of = as_of
                     .filter(|updated_at| !updated_at.is_empty())
                     .unwrap_or_else(|| self.store.now_timestamp());
-                return Ok(HueReadResult::new(light, HueReadSource::Cache, as_of));
+                let freshness =
+                    self.build_freshness(&[key.clone()], HueReadSource::Cache, &as_of);
+                return Ok(
+                    HueReadResult::new(light, HueReadSource::Cache, as_of)
+                        .with_freshness(freshness),
+                );
             }
         }
         self.dispatch(StoreAction::LiveFetchStarted { key: key.clone() })?;
@@ -1549,7 +1610,8 @@ impl HueBackend for HueStoreBackend {
         }
         let light = self.store.select(|state| state.light(id))?;
         let as_of = self.snapshot_timestamp(&key);
-        Ok(HueReadResult::new(light, HueReadSource::Live, as_of))
+        let freshness = self.build_freshness(&[key], HueReadSource::Live, &as_of);
+        Ok(HueReadResult::new(light, HueReadSource::Live, as_of).with_freshness(freshness))
     }
 
     fn list_groups(&self) -> HueResult<HueReadResult<Vec<GroupView>>> {
@@ -1560,7 +1622,14 @@ impl HueBackend for HueStoreBackend {
                 ResourceType::GroupedLight.as_str(),
                 ResourceType::Light.as_str(),
             ],
-            |state| state.groups(),
+            |state| {
+                let groups = state.groups()?;
+                let keys = groups
+                    .iter()
+                    .map(|group| ResourceKey::new(group.kind().as_str(), group.id().clone()))
+                    .collect();
+                Ok((groups, keys))
+            },
         )
     }
 
@@ -1575,24 +1644,41 @@ impl HueBackend for HueStoreBackend {
             let cached = self.store.select(|state| {
                 state.group(id).map(|group| {
                     let as_of = state
-                        .oldest_updated_at(&group_types)
+                        .newest_updated_at(&group_types)
                         .map(str::to_owned);
                     (group, as_of)
                 })
             });
             if let Ok((group, as_of)) = cached {
                 let as_of = as_of.unwrap_or_else(|| self.store.now_timestamp());
-                return Ok(HueReadResult::new(group, HueReadSource::Cache, as_of));
+                let key = ResourceKey::new(group.kind().as_str(), group.id().clone());
+                let freshness =
+                    self.build_freshness(&[key], HueReadSource::Cache, &as_of);
+                return Ok(
+                    HueReadResult::new(group, HueReadSource::Cache, as_of)
+                        .with_freshness(freshness),
+                );
             }
         }
         self.refresh_all()?;
         let group = self.store.select(|state| state.group(id))?;
         let as_of = self.read_timestamp(&group_types);
-        Ok(HueReadResult::new(group, HueReadSource::Live, as_of))
+        let key = ResourceKey::new(group.kind().as_str(), group.id().clone());
+        let freshness = self.build_freshness(&[key], HueReadSource::Live, &as_of);
+        Ok(HueReadResult::new(group, HueReadSource::Live, as_of).with_freshness(freshness))
     }
 
     fn list_scenes(&self) -> HueResult<HueReadResult<Vec<SceneResource>>> {
-        self.read_list(&[ResourceType::Scene.as_str()], |state| state.scenes())
+        self.read_list(&[ResourceType::Scene.as_str()], |state| {
+            let scenes = state.scenes()?;
+            let keys = scenes
+                .iter()
+                .map(|scene| {
+                    ResourceKey::new(ResourceType::Scene.as_str(), scene.id().clone())
+                })
+                .collect();
+            Ok((scenes, keys))
+        })
     }
 
     fn set_light(

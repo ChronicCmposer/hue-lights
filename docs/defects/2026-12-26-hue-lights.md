@@ -462,3 +462,15 @@ No other defects found. Checked write status and reason mapping, accepted-unveri
 - Resolution or next step: Fixed in `core/tools/src/schema.rs`; mutation tool schema tests pass.
 
 No other defects found. Checked `verify` parsing for defaults, boolean disable, custom bounds, invalid values, duration scaling across `set_light`, `set_group`, `hue_set`, and `hue_adjust`; poll attempts and `confirmed_at` payloads; disabled write behavior; shared confirmation deadlines; injected sleeper seam; comment-free sources; ownership and modes (`999:992`, files `0660`); focused builds and tests. Review identified F2-01 and F2-02, both fixed; no open Critical or High defect. Phase F2 gate: passed.
+
+## Phase F3 — Advancing read timestamps and per-resource freshness — 2026-12-27
+
+### F3-01
+- Severity: Low
+- Category: Harness freshness helper / test seam
+- Status: fixed
+- Evidence: The first F3 freshness helper wrapped `store.select` in `unwrap_or_default`, but `Store::select` returns its closure value directly; the build failed with `no method named unwrap_or_default found for Vec`. Removing the erroneous unwrap compiled cleanly and `//core/harness:backend_test` passes the new advancing-`as_of` and mixed-age freshness tests.
+- Description: Misread the `Store::select` return shape while adding per-resource freshness calculation.
+- Resolution or next step: Fixed in `core/harness/src/backend.rs`; build and focused tests pass.
+
+No other defects found. Checked grouped read `as_of` advancing after SSE grouped-light changes, per-resource `source`/`as_of`/`stale` on compact and detail rows and single resource reads, mixed-age stale flags, tool payload annotation for lights at least, read errors without freshness metadata, tool metrics clock unchanged, comment-free sources, ownership and modes (`999:992`, files `0660`), focused builds and tests. Review found F3-01, fixed; no open Critical or High defect. Phase F3 gate: passed.

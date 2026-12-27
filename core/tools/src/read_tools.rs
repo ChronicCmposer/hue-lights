@@ -3,12 +3,13 @@ pub use crate::outcome::ToolOutcome;
 
 use libhue::{BridgeResource, GroupView, LightResource, SceneResource};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
 use crate::arguments::{
     object, optional_bool_field, reject_unknown_fields, required_id,
 };
-use crate::backend::{HueBackend, HueReadSource};
+use crate::backend::{Freshness, HueBackend, HueReadSource};
 use crate::outcome::{ToolFailure, serialize_payload};
 use crate::schema::{
     BRIDGE_INFO_TOOL, GET_GROUP_TOOL, GET_LIGHT_TOOL, LIST_GROUPS_TOOL, LIST_LIGHTS_TOOL,
@@ -150,15 +151,16 @@ fn no_arguments(arguments: &Value) -> Result<(), ToolFailure> {
 
 fn bridge_info(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
     no_arguments(arguments)?;
-    let (bridge, source, as_of) = backend
+    let (bridge, source, as_of, freshness) = backend
         .bridge_info()
         .map_err(ToolFailure::hue)?
         .into_parts();
-    serialize_payload(&BridgePayload {
+    let body = serialize_payload(&BridgePayload {
         bridge: &bridge,
         source,
         as_of: &as_of,
-    })
+    })?;
+    Ok(attach_single_freshness(body, "bridge", &freshness))
 }
 
 fn list_lights(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
@@ -166,7 +168,7 @@ fn list_lights(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, Too
     reject_unknown_fields(map, &["on", "detail"], "")?;
     let on = optional_bool_field(map, "on")?;
     let detail = optional_bool_field(map, "detail")?.unwrap_or(false);
-    let (lights, source, as_of) = backend
+    let (lights, source, as_of, freshness) = backend
         .list_lights()
         .map_err(ToolFailure::hue)?
         .into_parts();
@@ -175,18 +177,20 @@ fn list_lights(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, Too
         .filter(|light| on.map_or(true, |wanted| light.on().on() == wanted))
         .collect();
     if detail {
-        return serialize_payload(&LightsPayload {
+        let body = serialize_payload(&LightsPayload {
             lights: &filtered,
             source,
             as_of: &as_of,
-        });
+        })?;
+        return Ok(attach_row_freshness(body, "lights", &freshness));
     }
     let rows = filtered.iter().map(compact_light).collect();
-    serialize_payload(&CompactLightsPayload {
+    let body = serialize_payload(&CompactLightsPayload {
         lights: rows,
         source,
         as_of: &as_of,
-    })
+    })?;
+    Ok(attach_row_freshness(body, "lights", &freshness))
 }
 
 fn compact_light(light: &LightResource) -> CompactLight {
@@ -216,38 +220,41 @@ fn compact_light(light: &LightResource) -> CompactLight {
 
 fn get_light(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
     let id = required_id(arguments)?;
-    let (light, source, as_of) = backend
+    let (light, source, as_of, freshness) = backend
         .get_light(&id)
         .map_err(ToolFailure::hue)?
         .into_parts();
-    serialize_payload(&LightPayload {
+    let body = serialize_payload(&LightPayload {
         light: &light,
         source,
         as_of: &as_of,
-    })
+    })?;
+    Ok(attach_single_freshness(body, "light", &freshness))
 }
 
 fn list_groups(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
     let map = object(arguments)?;
     reject_unknown_fields(map, &["detail"], "")?;
     let detail = optional_bool_field(map, "detail")?.unwrap_or(false);
-    let (groups, source, as_of) = backend
+    let (groups, source, as_of, freshness) = backend
         .list_groups()
         .map_err(ToolFailure::hue)?
         .into_parts();
     if detail {
-        return serialize_payload(&GroupsPayload {
+        let body = serialize_payload(&GroupsPayload {
             groups: &groups,
             source,
             as_of: &as_of,
-        });
+        })?;
+        return Ok(attach_row_freshness(body, "groups", &freshness));
     }
     let rows = groups.iter().map(compact_group).collect();
-    serialize_payload(&CompactGroupsPayload {
+    let body = serialize_payload(&CompactGroupsPayload {
         groups: rows,
         source,
         as_of: &as_of,
-    })
+    })?;
+    Ok(attach_row_freshness(body, "groups", &freshness))
 }
 
 fn compact_group(group: &GroupView) -> CompactGroup {
@@ -266,38 +273,41 @@ fn compact_group(group: &GroupView) -> CompactGroup {
 
 fn get_group(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
     let id = required_id(arguments)?;
-    let (group, source, as_of) = backend
+    let (group, source, as_of, freshness) = backend
         .get_group(&id)
         .map_err(ToolFailure::hue)?
         .into_parts();
-    serialize_payload(&GroupPayload {
+    let body = serialize_payload(&GroupPayload {
         group: &group,
         source,
         as_of: &as_of,
-    })
+    })?;
+    Ok(attach_single_freshness(body, "group", &freshness))
 }
 
 fn list_scenes(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
     let map = object(arguments)?;
     reject_unknown_fields(map, &["detail"], "")?;
     let detail = optional_bool_field(map, "detail")?.unwrap_or(false);
-    let (scenes, source, as_of) = backend
+    let (scenes, source, as_of, freshness) = backend
         .list_scenes()
         .map_err(ToolFailure::hue)?
         .into_parts();
     if detail {
-        return serialize_payload(&ScenesPayload {
+        let body = serialize_payload(&ScenesPayload {
             scenes: &scenes,
             source,
             as_of: &as_of,
-        });
+        })?;
+        return Ok(attach_row_freshness(body, "scenes", &freshness));
     }
     let rows = scenes.iter().map(compact_scene).collect();
-    serialize_payload(&CompactScenesPayload {
+    let body = serialize_payload(&CompactScenesPayload {
         scenes: rows,
         source,
         as_of: &as_of,
-    })
+    })?;
+    Ok(attach_row_freshness(body, "scenes", &freshness))
 }
 
 fn compact_scene(scene: &SceneResource) -> CompactScene {
@@ -306,4 +316,47 @@ fn compact_scene(scene: &SceneResource) -> CompactScene {
         name: scene.metadata().name().to_owned(),
         group_id: scene.group().rid().as_str().to_owned(),
     }
+}
+
+fn insert_freshness_fields(object: &mut Map<String, Value>, freshness: &Freshness) {
+    object.insert("source".to_owned(), serde_json::to_value(freshness.source()).unwrap_or(Value::Null));
+    object.insert("as_of".to_owned(), Value::String(freshness.as_of().to_owned()));
+    object.insert("stale".to_owned(), Value::Bool(freshness.stale()));
+}
+
+fn attach_row_freshness(
+    mut body: Value,
+    key: &str,
+    freshness: &BTreeMap<String, Freshness>,
+) -> Value {
+    if let Some(rows) = body.get_mut(key).and_then(Value::as_array_mut) {
+        for row in rows {
+            let Some(object) = row.as_object_mut() else {
+                continue;
+            };
+            let id = object
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if let Some(freshness) = id.and_then(|id| freshness.get(&id)) {
+                insert_freshness_fields(object, freshness);
+            }
+        }
+    }
+    body
+}
+
+fn attach_single_freshness(
+    mut body: Value,
+    key: &str,
+    freshness: &BTreeMap<String, Freshness>,
+) -> Value {
+    let entry = freshness.values().next();
+    if let (Some(object), Some(freshness)) = (
+        body.get_mut(key).and_then(Value::as_object_mut),
+        entry,
+    ) {
+        insert_freshness_fields(object, freshness);
+    }
+    body
 }

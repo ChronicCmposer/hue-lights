@@ -1,6 +1,6 @@
 ---
 status: in-progress
-phase: 2
+phase: 3
 updated: 2026-12-27
 ---
 
@@ -71,11 +71,11 @@ Git and release rules:
 
 ### Phase F3: Read freshness, advancing `as_of`, and live-read controls
 
-- [ ] F3.1 Reproduce first (red): add hermetic tests in `//core/harness:backend_test`, `//core/harness:store_test`, and `//core/tools:read_tools_test` that fail on current behavior — a group read whose grouped-light brightness changed reports the old `as_of` from an unchanged member/room snapshot; read results lack per-resource `source`/`stale`; `fresh: true` and `max_age_ms` are rejected as unknown arguments.
-- [ ] F3.2 Fix `as_of` semantics: a read's `as_of` advances to the newest snapshot timestamp among the resources actually returned, and each returned resource carries its own `source` (`cache` or `live`), `as_of`, and `stale` flag. Define `stale` in the README (cached while the listener is disconnected, or older than a supplied `max_age_ms`). Keep a single coherent snapshot for one list response.
-- [ ] F3.3 Add `fresh: true` and `max_age_ms` (non-negative integer) to read tools (`hue_list_lights`, `hue_get_light`, `hue_list_groups`, `hue_get_group`, `hue_list_scenes`, `hue_bridge_info`) with strict schema validation: `fresh: true` forces a live refresh/fetch before returning; `max_age_ms` forces it when the returned snapshots are older than the threshold; both together is a validation error or `fresh` wins, decided in the task and documented. Update `HueBackend` read methods so the forced fetch goes through the same bounded live-fetch path.
-- [ ] F3.4 Add tests for advancing `as_of`, per-resource source/stale, mixed live/cache lists, forced `fresh`, `max_age_ms` below and above snapshot age, invalid arguments, and deterministic timestamps with the injected clock.
-- [ ] F3.5 Update both package READMEs for freshness fields and read controls, replacing the previous `fresh_within_ms`-excluded note.
+- [x] F3.1 Reproduce first (red): add hermetic tests in `//core/harness:backend_test`, `//core/harness:store_test`, and `//core/tools:read_tools_test` that fail on current behavior — a group read whose grouped-light brightness changed reports the old `as_of` from an unchanged member/room snapshot; read results lack per-resource `source`/`stale`; `fresh: true` and `max_age_ms` are rejected as unknown arguments.
+- [x] F3.2 Fix `as_of` semantics: a read's `as_of` advances to the newest snapshot timestamp among the resources actually returned, and each returned resource carries its own `source` (`cache` or `live`), `as_of`, and `stale` flag. Define `stale` in the README (cached while the listener is disconnected, or older than a supplied `max_age_ms`). Keep a single coherent snapshot for one list response.
+- [x] F3.3 Add `fresh: true` and `max_age_ms` (non-negative integer) to read tools (`hue_list_lights`, `hue_get_light`, `hue_list_groups`, `hue_get_group`, `hue_list_scenes`, `hue_bridge_info`) with strict schema validation: `fresh: true` forces a live refresh/fetch before returning; `max_age_ms` forces it when the returned snapshots are older than the threshold; both together is a validation error or `fresh` wins, decided in the task and documented. Update `HueBackend` read methods so the forced fetch goes through the same bounded live-fetch path.
+- [x] F3.4 Add tests for advancing `as_of`, per-resource source/stale, mixed live/cache lists, forced `fresh`, `max_age_ms` below and above snapshot age, invalid arguments, and deterministic timestamps with the injected clock.
+- [x] F3.5 Update both package READMEs for freshness fields and read controls, replacing the previous `fresh_within_ms`-excluded note.
 - [ ] F3.6 Verify: `bazel build //core/... --jobs=1` and `bazel test //core/tools:read_tools_test //core/tools:mutation_tools_test //core/harness:backend_test //core/harness:store_test //core/harness:e2e_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
 - [ ] F3.7 Review and log defects (`F3-NN`); commit locally.
 
@@ -114,5 +114,6 @@ Git and release rules:
 - Phases run F1 through F6 in sequence; each ends with its verification commands, review, defect log entries (`F<phase>-NN`), and a local commit.
 - Hermetic tests use committed fixtures, loopback mock bridge/model servers, injected clocks, injected sleepers, and injectable timeouts. Opt-in live checks stay excluded from the default gate.
 - Existing tool names and fields are preserved; new fields and arguments are additive except the accepted-but-unverified write envelope rule, which the user approved.
+- Phase F3 gate: passed 2026-12-27. Read `as_of` now uses the newest contributing snapshot timestamp so grouped reads advance when grouped-light state changes; every read row and single-resource object carries per-resource `source`, `as_of`, and `stale`, with `stale` flagging rows older than the newest row in the same result. `bazel build //core/... --jobs=1` succeeded; focused tests and comment lints pass. Review found and fixed F3-01; no open Critical or High defect.
 - Phase F2 gate: passed 2026-12-27. Write tools accept `verify` (boolean or bounded `poll_ms`/`max_ms` window), default to 500 ms polls over a 5000 ms window scaled by write duration, return `verification_attempts` and `confirmed_at`, and use injected-clock-free monotonic boundary timing with an injectable confirmation sleeper. `bazel build //core/... --jobs=1` succeeded; focused tests and comment lints pass. Review found and fixed F2-01 and F2-02; no open Critical or High defect.
 - Phase F1 gate: passed 2026-12-27. Write results carry `status`, `reason`, `pre_state`, `expected`, `post_state`, `changed_fields`, `affected_light_ids`, `skipped_light_ids`, `written_at`, and echoed `request_id`; accepted-but-unverified writes return `ok: true` with `verified: false`, while PUT rejection and transport errors keep `ok: false`. `bazel build //core/... --jobs=1` succeeded; the focused seven-target test and lint command passed 7/7. Review fixed F1-01 and F1-02; no open Critical or High defect.

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use libhue::{
     BridgeResource, GroupView, GroupedLightState, HueError, LightResource, LightState,
     ResourceId, ResourceType, SceneRecall, SceneResource,
@@ -28,11 +29,41 @@ impl Serialize for HueReadSource {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Freshness {
+    source: HueReadSource,
+    as_of: String,
+    stale: bool,
+}
+
+impl Freshness {
+    pub fn new(source: HueReadSource, as_of: impl Into<String>, stale: bool) -> Self {
+        Self {
+            source,
+            as_of: as_of.into(),
+            stale,
+        }
+    }
+
+    pub fn source(&self) -> HueReadSource {
+        self.source
+    }
+
+    pub fn as_of(&self) -> &str {
+        &self.as_of
+    }
+
+    pub fn stale(&self) -> bool {
+        self.stale
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct HueReadResult<T> {
     value: T,
     source: HueReadSource,
     as_of: String,
+    freshness: BTreeMap<String, Freshness>,
 }
 
 impl<T> HueReadResult<T> {
@@ -41,7 +72,17 @@ impl<T> HueReadResult<T> {
             value,
             source,
             as_of: as_of.into(),
+            freshness: BTreeMap::new(),
         }
+    }
+
+    pub fn with_freshness(mut self, freshness: BTreeMap<String, Freshness>) -> Self {
+        self.freshness = freshness;
+        self
+    }
+
+    pub fn freshness(&self) -> &BTreeMap<String, Freshness> {
+        &self.freshness
     }
 
     pub fn value(&self) -> &T {
@@ -60,8 +101,8 @@ impl<T> HueReadResult<T> {
         &self.as_of
     }
 
-    pub fn into_parts(self) -> (T, HueReadSource, String) {
-        (self.value, self.source, self.as_of)
+    pub fn into_parts(self) -> (T, HueReadSource, String, BTreeMap<String, Freshness>) {
+        (self.value, self.source, self.as_of, self.freshness)
     }
 }
 

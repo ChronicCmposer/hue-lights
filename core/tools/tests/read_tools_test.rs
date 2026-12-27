@@ -1,8 +1,10 @@
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use hue_tools::{
     BRIDGE_INFO_TOOL, GET_GROUP_TOOL, GET_LIGHT_TOOL, LIST_GROUPS_TOOL, LIST_LIGHTS_TOOL,
-    LIST_SCENES_TOOL, BrightnessAdjustment, HueBackend, HueReadResult, HueReadSource, HueResult,
+    LIST_SCENES_TOOL, BrightnessAdjustment, Freshness, HueBackend, HueReadResult, HueReadSource,
+    HueResult,
     HueWriteResult, SceneRecallResult, TargetSelector, TargetWrite, TargetWriteResult,
     ToolDefinition, ToolOutcome, execute_tool, execute_tool_json, tool_definitions,
 };
@@ -23,6 +25,7 @@ struct FakeBackend {
     scenes: HueResult<Vec<SceneResource>>,
     source: HueReadSource,
     as_of: String,
+    freshness: BTreeMap<String, Freshness>,
     calls: Mutex<Vec<String>>,
 }
 
@@ -37,6 +40,7 @@ impl FakeBackend {
             scenes: Ok(vec![sample_scene("scene-1")]),
             source: HueReadSource::Cache,
             as_of: DEFAULT_AS_OF.to_owned(),
+            freshness: BTreeMap::new(),
             calls: Mutex::new(Vec::new()),
         }
     }
@@ -50,7 +54,10 @@ impl FakeBackend {
     }
 
     fn read<T>(&self, value: HueResult<T>) -> HueResult<HueReadResult<T>> {
-        value.map(|value| HueReadResult::new(value, self.source, self.as_of.clone()))
+        value.map(|value| {
+            HueReadResult::new(value, self.source, self.as_of.clone())
+                .with_freshness(self.freshness.clone())
+        })
     }
 }
 
@@ -867,6 +874,66 @@ fn read_tools_report_live_source_and_as_of_metadata() {
             "{tool}"
         );
     }
+}
+
+#[test]
+fn read_rows_carry_per_resource_freshness_metadata() {
+    let mut backend = FakeBackend::new();
+    backend.freshness.insert(
+        "light-1".to_owned(),
+        Freshness::new(
+            HueReadSource::Cache,
+            "2026-12-27T01:02:03.004Z",
+            false,
+        ),
+    );
+    backend.freshness.insert(
+        "light-2".to_owned(),
+        Freshness::new(
+            HueReadSource::Cache,
+            "2026-12-27T00:00:00.000Z",
+            true,
+        ),
+    );
+    let value = assert_success(&execute_tool(&backend, LIST_LIGHTS_TOOL, &json!({})));
+    let rows = value["result"]["lights"]
+        .as_array()
+        .expect("lights array");
+    assert_eq!(rows[0]["source"], "cache");
+    assert_eq!(rows[0]["as_of"], "2026-12-27T01:02:03.004Z");
+    assert_eq!(rows[0]["stale"], false);
+    assert_eq!(rows[1]["source"], "cache");
+    assert_eq!(rows[1]["as_of"], "2026-12-27T00:00:00.000Z");
+    assert_eq!(rows[1]["stale"], true);
+
+    let detail = assert_success(&execute_tool(
+        &backend,
+        LIST_LIGHTS_TOOL,
+        &json!({"detail": true}),
+    ));
+    assert_eq!(detail["result"]["lights"][1]["stale"], true);
+    assert_eq!(detail["result"]["lights"][1]["as_of"], "2026-12-27T00:00:00.000Z");
+
+    backend.freshness.clear();
+    backend.freshness.insert(
+        "light-1".to_owned(),
+        Freshness::new(
+            HueReadSource::Live,
+            "2026-12-27T02:00:00.000Z",
+            false,
+        ),
+    );
+    let light = assert_success(&execute_tool(
+        &backend,
+        GET_LIGHT_TOOL,
+        &json!({"id": "light-1"}),
+    ));
+    assert_eq!(light["result"]["light"]["source"], "live");
+    assert_eq!(
+        light["result"]["light"]["as_of"],
+        "2026-12-27T02:00:00.000Z"
+    );
+    assert_eq!(light["result"]["light"]["stale"], false);
 }
 
 #[test]

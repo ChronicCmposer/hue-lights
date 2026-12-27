@@ -2160,6 +2160,137 @@ fn set_targets_shares_one_confirmation_deadline_across_targets() {
     server.stop();
 }
 
+struct StepClock {
+    current: Mutex<u64>,
+}
+
+impl StepClock {
+    fn new(start: u64) -> Self {
+        Self {
+            current: Mutex::new(start),
+        }
+    }
+}
+
+impl Clock for StepClock {
+    fn now(&self) -> SystemTime {
+        let mut current = self.current.lock().expect("clock lock");
+        let value = *current;
+        *current += 1;
+        UNIX_EPOCH + Duration::from_millis(value)
+    }
+}
+
+#[test]
+fn group_as_of_advances_when_grouped_light_state_changes() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 20.0),
+        room_json(),
+        grouped_light_json(),
+    ]);
+    let clock = Arc::new(StepClock::new(1_000_000));
+    let harness = server.harness_with_clock(clock);
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let first = backend
+        .get_group(&resource_id("room-1"))
+        .expect("first group");
+    let first_as_of = first.as_of().to_owned();
+    let first_freshness = first
+        .freshness()
+        .get("room-1")
+        .expect("group freshness")
+        .clone();
+    assert_eq!(first_freshness.source(), HueReadSource::Cache);
+    assert!(!first_freshness.stale());
+    assert!(first_as_of >= first_freshness.as_of().to_owned());
+
+    server.state.emit_update(
+        "evt-grouped-ramp",
+        vec![json!({
+            "id": "grouped-1",
+            "type": "grouped_light",
+            "dimming": {"brightness": 77.0}
+        })],
+    );
+    wait_until("grouped brightness update", Duration::from_secs(2), || {
+        backend
+            .get_group(&resource_id("room-1"))
+            .map(|group| group.value().grouped_light().map(|light| {
+                light.dimming().map(|dimming| dimming.brightness()) == Some(77.0)
+            }).unwrap_or(false))
+            .unwrap_or(false)
+    });
+    let second = backend
+        .get_group(&resource_id("room-1"))
+        .expect("second group");
+    assert!(second.as_of() > first_as_of.as_str());
+    assert_ne!(second.as_of(), first.as_of());
+    assert_eq!(second.source(), HueReadSource::Cache);
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn list_light_rows_report_mixed_age_freshness_and_stale_flags() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 20.0),
+        light_json("light-2", "Lamp", false, 30.0),
+    ]);
+    let clock = Arc::new(StepClock::new(2_000_000));
+    let harness = server.harness_with_clock(clock);
+    wait_connected(&harness);
+    let backend = harness.backend();
+    server.state.emit_update(
+        "evt-light-1-change",
+        vec![json!({
+            "id": "light-1",
+            "type": "light",
+            "dimming": {"brightness": 60.0}
+        })],
+    );
+    wait_until("light-1 update", Duration::from_secs(2), || {
+        backend
+            .get_light(&resource_id("light-1"))
+            .map(|light| {
+                light
+                    .value()
+                    .dimming()
+                    .map(|dimming| dimming.brightness())
+                    == Some(60.0)
+            })
+            .unwrap_or(false)
+    });
+    let lights = backend.list_lights().expect("lights");
+    let freshness = lights.freshness();
+    let fresh = freshness.get("light-1").expect("light-1 freshness");
+    let stale = freshness.get("light-2").expect("light-2 freshness");
+    assert_eq!(fresh.source(), HueReadSource::Cache);
+    assert_eq!(stale.source(), HueReadSource::Cache);
+    assert!(!fresh.stale());
+    assert!(stale.stale());
+    assert!(fresh.as_of() > stale.as_of());
+    let list_as_of = lights.as_of().to_owned();
+    assert_eq!(list_as_of.as_str(), fresh.as_of());
+
+    let rows = execute_tool(
+        backend.as_ref(),
+        LIST_LIGHTS_TOOL,
+        &json!({}),
+    );
+    assert!(!rows.is_error());
+    let value: Value = serde_json::from_str(rows.content()).expect("rows json");
+    assert_eq!(value["result"]["lights"][0]["stale"], false);
+    assert_eq!(value["result"]["lights"][0]["source"], "cache");
+    assert_eq!(value["result"]["lights"][0]["as_of"], fresh.as_of());
+    assert_eq!(value["result"]["lights"][1]["stale"], true);
+    assert_eq!(value["result"]["lights"][1]["as_of"], stale.as_of());
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
 #[test]
 fn verify_false_returns_unverified_without_waiting_or_attempts() {
     let server = TestBridge::start(vec![

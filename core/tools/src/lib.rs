@@ -7,7 +7,8 @@ pub mod read_tools;
 pub mod schema;
 
 pub use backend::{
-    BrightnessAdjustment, HueBackend, HueReadResult, HueReadSource, HueResult, HueWriteResult,
+    BrightnessAdjustment, Freshness, HueBackend, HueReadResult, HueReadSource, HueResult,
+    HueWriteResult,
     SceneLightResult, SceneRecallResult, TargetKind, TargetSelector, TargetState, TargetWrite,
     TargetWriteResult, Verification, VerificationAttempt, WritePath, WriteReason, WriteStatus,
     DEFAULT_VERIFY_MAX_MS, DEFAULT_VERIFY_POLL_MS, MAX_VERIFY_MAX_MS, MAX_VERIFY_POLL_MS,

@@ -291,6 +291,18 @@ impl StoreState {
         self.resources.values()
     }
 
+    pub fn newest_updated_at(&self, resource_types: &[&str]) -> Option<&str> {
+        self.resources
+            .iter()
+            .filter(|(key, _)| {
+                let resource_type = key.resource_type();
+                resource_types.contains(&resource_type)
+            })
+            .map(|(_, snapshot)| snapshot.updated_at())
+            .filter(|updated_at| !updated_at.is_empty())
+            .max()
+    }
+
     pub fn oldest_updated_at(&self, resource_types: &[&str]) -> Option<&str> {
         self.resources
             .iter()
