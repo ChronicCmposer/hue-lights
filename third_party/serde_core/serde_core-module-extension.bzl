@@ -1,3 +1,5 @@
+load("//third_party:pin_overlay.bzl", "render_overlay")
+
 _PIN = Label("//third_party/serde_core:pin.json")
 _HEX_DIGITS = "0123456789abcdef"
 
@@ -58,27 +60,6 @@ def _parse_pin(ctx):
     return pin
 
 
-def _version_patch(version, name):
-    parts = version.split(".")
-    if len(parts) < 3:
-        fail("third_party/serde_core/pin.json: crate %r version %r has no numeric patch component" % (name, version))
-    patch = parts[2]
-    for sep in ["-", "+"]:
-        if sep in patch:
-            patch = patch.split(sep)[0]
-    if not patch.isdigit():
-        fail("third_party/serde_core/pin.json: crate %r version %r has a non-numeric patch component %r" % (name, version, patch))
-    return patch
-
-def _render_overlay(content, version, name):
-    token = "{{version_patch}}"
-    if token in content:
-        content = content.replace(token, _version_patch(version, name))
-    start = content.find("{{")
-    if start >= 0:
-        fail("third_party/serde_core/pin.json: crate %r overlay has an unresolved token at offset %d" % (name, start))
-    return content
-
 def _render_build_file(version):
     return """load("@rules_rs//rs:rust_library.bzl", "rust_library")
 
@@ -123,7 +104,11 @@ def _serde_core_archive_impl(ctx):
         type = "tar.gz",
     )
     ctx.patch(Label("//third_party/serde_core:patches/serde_core_private_include.patch"), strip = 1)
-    ctx.file("src/private_build.rs", _render_overlay(ctx.read(Label("//third_party/serde_core:overlays/private.rs")), version, pin["name"]))
+    content = ctx.read(Label("//third_party/serde_core:overlays/private.rs"))
+    rendered, problem = render_overlay(content, version, pin["name"], "third_party/serde_core/overlays/private.rs", ["version_patch"])
+    if problem != "":
+        fail(problem)
+    ctx.file("src/private_build.rs", rendered)
     ctx.file("BUILD.bazel", _render_build_file(version))
 _serde_core_archive = repository_rule(
     implementation = _serde_core_archive_impl,

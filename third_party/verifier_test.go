@@ -1163,6 +1163,30 @@ func validateTemplate(template string) []string {
 	return violations
 }
 
+func TestValidateGeneratedBuildProcMacro(t *testing.T) {
+	template := `load("@rules_rs//rs:rust_proc_macro.bzl", "rust_proc_macro")
+
+package(default_visibility = ["//visibility:public"])
+
+rust_proc_macro(
+    name = "serde_derive",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "serde_derive",
+    crate_root = "src/lib.rs",
+    edition = "2021",
+    version = "1.0.230",
+    deps = [
+        "@proc_macro2//:proc_macro2",
+        "@quote//:quote",
+        "@syn//:syn",
+    ],
+)
+`
+	if violations := validateTemplate(template); len(violations) != 0 {
+		t.Fatalf("valid rust_proc_macro BUILD rejected: %v", violations)
+	}
+}
+
 func TestValidateGeneratedBuildNativeBinary(t *testing.T) {
 	valid := `package(default_visibility = ["//visibility:public"])
 native_binary(

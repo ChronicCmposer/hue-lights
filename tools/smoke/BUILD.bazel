@@ -24,3 +24,15 @@ rust_test(
         "//third_party/serde_json:serde_json",
     ],
 )
+
+rust_test(
+    name = "serde_derive_smoke_test",
+    srcs = ["serde_derive_smoke_test.rs"],
+    crate_name = "serde_derive_smoke_test",
+    crate_root = "serde_derive_smoke_test.rs",
+    edition = "2024",
+    deps = [
+        "//third_party/serde:serde",
+        "//third_party/serde_json:serde_json",
+    ],
+)

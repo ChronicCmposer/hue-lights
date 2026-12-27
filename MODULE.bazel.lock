@@ -273,6 +273,21 @@
   },
   "selectedYankedVersions": {},
   "moduleExtensions": {
+    "//third_party/cfg_if:cfg_if-module-extension.bzl%cfg_if": {
+      "general": {
+        "bzlTransitiveDigest": "rxKeepJIg2BG8636FZjO/YHhqa1c9AC2MQIro3OgGtM=",
+        "usagesDigest": "1spM6FU00xbo1s8WAGBUrd+nb4DnluUI9yJ+yerE+xk=",
+        "recordedInputs": [],
+        "generatedRepoSpecs": {
+          "cfg_if": {
+            "repoRuleId": "@@//third_party/cfg_if:cfg_if-module-extension.bzl%_cfg_if_archive",
+            "attributes": {
+              "pin": "@@//third_party/cfg_if:pin.json"
+            }
+          }
+        }
+      }
+    },
     "//third_party/itoa:itoa-module-extension.bzl%itoa": {
       "general": {
         "bzlTransitiveDigest": "J8uwDsOYB0bWSeUFJJw3cZ1WyZUkrI2DigOwakHmaEU=",
@@ -283,6 +298,21 @@
             "repoRuleId": "@@//third_party/itoa:itoa-module-extension.bzl%_itoa_archive",
             "attributes": {
               "pin": "@@//third_party/itoa:pin.json"
+            }
+          }
+        }
+      }
+    },
+    "//third_party/libc:libc-module-extension.bzl%libc": {
+      "general": {
+        "bzlTransitiveDigest": "si38OWCkIb6fq9vb5IMEw6qfARAst4kC8jQvoZsIuo4=",
+        "usagesDigest": "YfpiSFb0Yb0PLguMrFKE5svOjWiRIs+n464zd2aiNiU=",
+        "recordedInputs": [],
+        "generatedRepoSpecs": {
+          "libc": {
+            "repoRuleId": "@@//third_party/libc:libc-module-extension.bzl%_libc_archive",
+            "attributes": {
+              "pin": "@@//third_party/libc:pin.json"
             }
           }
         }
@@ -336,9 +366,39 @@
         }
       }
     },
+    "//third_party/proc_macro2:proc_macro2-module-extension.bzl%proc_macro2": {
+      "general": {
+        "bzlTransitiveDigest": "Y4DYR2t3HqUZpe1bnqbDlbnT9kmyz0KEwJLP4dCF3vU=",
+        "usagesDigest": "gk1IXwmcE9bgHM5yFt1TqsabDIhfXQSUUg3HwIaX5qg=",
+        "recordedInputs": [],
+        "generatedRepoSpecs": {
+          "proc_macro2": {
+            "repoRuleId": "@@//third_party/proc_macro2:proc_macro2-module-extension.bzl%_proc_macro2_archive",
+            "attributes": {
+              "pin": "@@//third_party/proc_macro2:pin.json"
+            }
+          }
+        }
+      }
+    },
+    "//third_party/quote:quote-module-extension.bzl%quote": {
+      "general": {
+        "bzlTransitiveDigest": "jI9kjBvdJdo8VuiqfHqkUkueerZ9HteietrY4VRzN5k=",
+        "usagesDigest": "uHDGg6iVnXCo1yiU04VfrDDEydmFJTcwWFe0gtjyxbk=",
+        "recordedInputs": [],
+        "generatedRepoSpecs": {
+          "quote": {
+            "repoRuleId": "@@//third_party/quote:quote-module-extension.bzl%_quote_archive",
+            "attributes": {
+              "pin": "@@//third_party/quote:pin.json"
+            }
+          }
+        }
+      }
+    },
     "//third_party/serde:serde-module-extension.bzl%serde": {
       "general": {
-        "bzlTransitiveDigest": "CHVGji21pjtomtmLXayhVDLW/jd+UN3b19j/6wBM53U=",
+        "bzlTransitiveDigest": "PrOh/WdBbURNMXBfhXHjKiS8ECXq4P93XEbSfd1m3eQ=",
         "usagesDigest": "HLdP+ntky8KT82sKWtaIfvwNg+17YBrs6+lZAnAllrs=",
         "recordedInputs": [],
         "generatedRepoSpecs": {
@@ -353,7 +413,7 @@
     },
     "//third_party/serde_core:serde_core-module-extension.bzl%serde_core": {
       "general": {
-        "bzlTransitiveDigest": "O0ffnUpGWczGAy/meaR5ZiFBDTpJSO+mq5t8kWYSm3s=",
+        "bzlTransitiveDigest": "RS8kLXAlHlC7TucIY/d+Qh0YfLDmVk1ZIhHuXhJIdOQ=",
         "usagesDigest": "tBsWxwMZOMdNgc05/b9tNbNqnP69aFjBx2+s+Oej10I=",
         "recordedInputs": [],
         "generatedRepoSpecs": {
@@ -366,9 +426,24 @@
         }
       }
     },
+    "//third_party/serde_derive:serde_derive-module-extension.bzl%serde_derive": {
+      "general": {
+        "bzlTransitiveDigest": "vCOhQMeBHlsgsVSHtRt2/gk53e3yMf424rjfxuOP4zg=",
+        "usagesDigest": "iHwCHQz4Wsy3qDWfSVvgfrZZtbOfOMk6ZHefNTKobtw=",
+        "recordedInputs": [],
+        "generatedRepoSpecs": {
+          "serde_derive": {
+            "repoRuleId": "@@//third_party/serde_derive:serde_derive-module-extension.bzl%_serde_derive_archive",
+            "attributes": {
+              "pin": "@@//third_party/serde_derive:pin.json"
+            }
+          }
+        }
+      }
+    },
     "//third_party/serde_json:serde_json-module-extension.bzl%serde_json": {
       "general": {
-        "bzlTransitiveDigest": "P6gft9xQqIL4DAdD9gvCsNa/mQregtOuYFwQyPfvwNg=",
+        "bzlTransitiveDigest": "YV8Iz22AwWsV0X7DlFTvv7ct2pLgF/V7rig4AtjnsHY=",
         "usagesDigest": "pNupddpWy/f0+/Fq4OmXxWqX7fTKv4j1mvaqUpWtdwk=",
         "recordedInputs": [],
         "generatedRepoSpecs": {
@@ -391,6 +466,36 @@
             "repoRuleId": "@@//third_party/starlark-go:starlark-go-module-extension.bzl%_starlark_go_archive",
             "attributes": {
               "pin": "@@//third_party/starlark-go:pin.json"
+            }
+          }
+        }
+      }
+    },
+    "//third_party/syn:syn-module-extension.bzl%syn": {
+      "general": {
+        "bzlTransitiveDigest": "SbxJGZVZl4DTsyxEU7m7w6kYGZ/RNtsbtcl5ezGV5KU=",
+        "usagesDigest": "J8FSUdDIv8Q0/84+xp79vieoOQQnetAvNeQgotVPTjU=",
+        "recordedInputs": [],
+        "generatedRepoSpecs": {
+          "syn": {
+            "repoRuleId": "@@//third_party/syn:syn-module-extension.bzl%_syn_archive",
+            "attributes": {
+              "pin": "@@//third_party/syn:pin.json"
+            }
+          }
+        }
+      }
+    },
+    "//third_party/unicode_ident:unicode_ident-module-extension.bzl%unicode_ident": {
+      "general": {
+        "bzlTransitiveDigest": "YCYtBl5nK3wZ3Mt2kMqq/RiF5kh/zES6PSG3128wJ8Q=",
+        "usagesDigest": "kd99KebUiX7mnQSWp3KBFYTnCNCLtY5ZXeFdpOqe/vo=",
+        "recordedInputs": [],
+        "generatedRepoSpecs": {
+          "unicode_ident": {
+            "repoRuleId": "@@//third_party/unicode_ident:unicode_ident-module-extension.bzl%_unicode_ident_archive",
+            "attributes": {
+              "pin": "@@//third_party/unicode_ident:pin.json"
             }
           }
         }

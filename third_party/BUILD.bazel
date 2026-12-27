@@ -1,9 +1,14 @@
 load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
+load(":pin_overlay_test.bzl", "pin_overlay_test_suite")
 load(":verify.bzl", "third_party_verify_all")
 
 package(default_visibility = ["//visibility:public"])
 
-exports_files(["README.md"])
+exports_files([
+    "README.md",
+    "pin_overlay.bzl",
+    "pin_overlay_test.bzl",
+])
 
 go_library(
     name = "verifier_lib",
@@ -42,3 +47,5 @@ third_party_verify_all(
         "serde_json": {"extra_srcs": ["patches/serde_json_private_include.patch", "overlays/private.rs"]},
     },
 )
+
+pin_overlay_test_suite(name = "pin_overlay_test")
