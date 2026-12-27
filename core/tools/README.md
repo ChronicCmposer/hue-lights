@@ -49,10 +49,12 @@ newest snapshot update timestamp among the resource types contributing to the
 read, formatted as `YYYY-MM-DDTHH:MM:SS.mmmZ`, so a read advances when any
 contributing resource changes; when no snapshot exists it is the read time.
 Each read row or single-resource object also carries per-resource `source`,
-`as_of` (that snapshot's update timestamp), and `stale` fields; `stale` is true
+`as_of` (that snapshot's update timestamp), and `stale` fields. `stale` is true
 when the row's snapshot timestamp is older than the newest row in the same read
-result, surfacing mixed-age snapshots. Read failures carry no freshness
-metadata. All read tools accept `fresh: true` to force a live read and `max_age_ms` to
+result, when it is older than a supplied `max_age_ms` cutoff, or when a cached
+row is served while the listener is disconnected (the default read path
+refreshes live while disconnected, so that last case is a guard rather than a
+normally produced state). Read failures carry no freshness metadata. All read tools accept `fresh: true` to force a live read and `max_age_ms` to
 require cached snapshots no older than that age; an expired or missing snapshot
 triggers a live read with `source: "live"`. There is no `fresh_within_ms`
 argument; unknown arguments such as it are rejected as `validation` errors.
@@ -167,14 +169,24 @@ present, otherwise `color_temperature` when a color-temperature object exists.
 Hue brightness is the 0-100 percent scale; `min_dim_level` varies per fixture,
 `hue_adjust` results round to the nearest integer and clamp to 0-100, and there
 is no separate raw brightness unit in CLIP v2. The bridge read model exposes no
-`started_at`, `ends_at`, `remaining_ms`, brightness target, or absolute clock
-timestamp (`time_zone` only), so those values are not invented: write
-`written_at` uses the harness clock, and `dynamics` reports only the bridge's
-status/speed/duration fields. During transitions Hue may report interpolated
+absolute clock timestamp (`time_zone` only), so write `written_at` uses the
+harness clock. For a write that sets a positive `dynamics.duration` (including
+fade writes), the host records the accept instant from the same injected clock
+and derives `duration_ms`, `started_at`, `ends_at`, and `remaining_ms` while
+the transition is active; reads surface that timing on the written light,
+grouped light, and affected member lights, and omit it once `ends_at` passes or
+an immediate write replaces the transition. `status` becomes `transitioning`
+when the bridge does not supply a separate active status (or reports `none`)
+and the derived transition is active; a bridge-supplied status such as
+`dynamic_palette` is preserved. The bridge model exposes no brightness target
+or `started_at`/`ends_at`/`remaining_ms` fields of its own, so those read
+fields are derived only from observed writes rather than guessed for
+externally started transitions. During transitions Hue may report interpolated
 brightness on a grouped light while member lights report target brightness, and
 grouped-light writes skip member lights that are off. CLIP v2 writes in the
 committed model have no `cancel` field, so no cancel argument or field is
-exposed; halt a transition by writing new state.
+exposed; halt a transition by writing new state, and an immediate write clears
+the derived transition timing.
 
 `hue_get_group` addresses a room or zone; `hue_set_group` addresses the
 grouped-light resource reported in `grouped_light` of `hue_list_groups` or

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::arguments::{
     as_array, as_string, as_u32, id_field, object, optional_bool_field, reject_unknown_fields,
 };
-use crate::backend::{Freshness, HueBackend, HueReadSource};
+use crate::backend::{Freshness, HueBackend, HueReadSource, TransitionTiming};
 use crate::outcome::{ToolFailure, serialize_payload};
 use crate::schema::{
     BRIDGE_INFO_TOOL, GET_GROUP_TOOL, GET_LIGHT_TOOL, LIST_GROUPS_TOOL, LIST_LIGHTS_TOOL,
@@ -106,6 +106,14 @@ struct CompactDynamics {
     speed: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     duration: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    started_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ends_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remaining_ms: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -171,7 +179,7 @@ fn bridge_info(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, Too
     reject_unknown_fields(map, &["fresh", "max_age_ms"], "")?;
     let fresh = optional_bool_field(map, "fresh")?.unwrap_or(false);
     let max_age_ms = optional_max_age_ms(map)?;
-    let (bridge, source, as_of, freshness) = backend
+    let (bridge, source, as_of, freshness, _transitions) = backend
         .bridge_info_fresh(fresh, max_age_ms)
         .map_err(ToolFailure::hue)?
         .into_parts();
@@ -195,7 +203,7 @@ fn list_lights(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, Too
     let ids = optional_ids(map)?;
     let fresh = optional_bool_field(map, "fresh")?.unwrap_or(false);
     let max_age_ms = optional_max_age_ms(map)?;
-    let (lights, source, as_of, freshness) = backend
+    let (lights, source, as_of, freshness, transitions) = backend
         .list_lights_fresh(fresh, max_age_ms)
         .map_err(ToolFailure::hue)?
         .into_parts();
@@ -212,12 +220,21 @@ fn list_lights(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, Too
         })?;
         if let Some(rows) = body.get_mut("lights").and_then(Value::as_array_mut) {
             for row in rows {
+                let timing = row
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| transitions.get(id))
+                    .cloned();
                 attach_resource_color_mode(row);
+                attach_resource_transition_timing(row, timing.as_ref());
             }
         }
         return Ok(attach_row_freshness(body, "lights", &freshness));
     }
-    let rows = filtered.iter().map(compact_light).collect();
+    let rows = filtered
+        .iter()
+        .map(|light| compact_light(light, transitions.get(light.id().as_str())))
+        .collect();
     let body = serialize_payload(&CompactLightsPayload {
         lights: rows,
         source,
@@ -226,7 +243,7 @@ fn list_lights(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, Too
     Ok(attach_row_freshness(body, "lights", &freshness))
 }
 
-fn compact_light(light: &LightResource) -> CompactLight {
+fn compact_light(light: &LightResource, timing: Option<&TransitionTiming>) -> CompactLight {
     let brightness = light.dimming().map(|dimming| dimming.brightness());
     let color = light.color().map(|color| {
         let xy = color.xy();
@@ -253,16 +270,35 @@ fn compact_light(light: &LightResource) -> CompactLight {
         color,
         color_temperature,
         color_mode: light.color_mode(),
-        dynamics: light.dynamics().map(compact_dynamics),
+        dynamics: compact_dynamics(light.dynamics(), timing),
     }
 }
 
-fn compact_dynamics(dynamics: &libhue::LightDynamics) -> CompactDynamics {
-    CompactDynamics {
-        status: dynamics.status().map(str::to_owned),
-        speed: dynamics.speed(),
-        duration: dynamics.duration(),
+fn compact_dynamics(
+    dynamics: Option<&libhue::LightDynamics>,
+    timing: Option<&TransitionTiming>,
+) -> Option<CompactDynamics> {
+    if dynamics.is_none() && timing.is_none() {
+        return None;
     }
+    let raw_status = dynamics.and_then(|dynamics| dynamics.status()).map(str::to_owned);
+    let status = match raw_status {
+        Some(status) if timing.is_none() || status != "none" => Some(status),
+        Some(_) => Some("transitioning".to_owned()),
+        None if timing.is_some() => Some("transitioning".to_owned()),
+        None => None,
+    };
+    Some(CompactDynamics {
+        status,
+        speed: dynamics.and_then(|dynamics| dynamics.speed()),
+        duration: dynamics.and_then(|dynamics| dynamics.duration()),
+        duration_ms: timing
+            .map(TransitionTiming::duration_ms)
+            .or_else(|| dynamics.and_then(|dynamics| dynamics.duration())),
+        started_at: timing.map(|timing| timing.started_at().to_owned()),
+        ends_at: timing.map(|timing| timing.ends_at().to_owned()),
+        remaining_ms: timing.map(TransitionTiming::remaining_ms),
+    })
 }
 
 fn get_light(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
@@ -271,7 +307,7 @@ fn get_light(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolF
     let id = id_field(map)?;
     let fresh = optional_bool_field(map, "fresh")?.unwrap_or(false);
     let max_age_ms = optional_max_age_ms(map)?;
-    let (light, source, as_of, freshness) = backend
+    let (light, source, as_of, freshness, transitions) = backend
         .get_light_fresh(&id, fresh, max_age_ms)
         .map_err(ToolFailure::hue)?
         .into_parts();
@@ -282,6 +318,7 @@ fn get_light(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolF
     })?;
     if let Some(light) = body.get_mut("light") {
         attach_resource_color_mode(light);
+        attach_resource_transition_timing(light, transitions.get(id.as_str()));
     }
     Ok(attach_single_freshness(body, "light", &freshness))
 }
@@ -293,7 +330,7 @@ fn list_groups(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, Too
     let ids = optional_ids(map)?;
     let fresh = optional_bool_field(map, "fresh")?.unwrap_or(false);
     let max_age_ms = optional_max_age_ms(map)?;
-    let (groups, source, as_of, freshness) = backend
+    let (groups, source, as_of, freshness, transitions) = backend
         .list_groups_fresh(fresh, max_age_ms)
         .map_err(ToolFailure::hue)?
         .into_parts();
@@ -306,12 +343,21 @@ fn list_groups(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, Too
         })?;
         if let Some(rows) = body.get_mut("groups").and_then(Value::as_array_mut) {
             for row in rows {
+                let timing = row
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| transitions.get(id))
+                    .cloned();
                 attach_group_color_mode(row);
+                attach_group_transition_timing(row, timing.as_ref());
             }
         }
         return Ok(attach_row_freshness(body, "groups", &freshness));
     }
-    let rows = groups.iter().map(compact_group).collect();
+    let rows = groups
+        .iter()
+        .map(|group| compact_group(group, transitions.get(group.id().as_str())))
+        .collect();
     let body = serialize_payload(&CompactGroupsPayload {
         groups: rows,
         source,
@@ -320,7 +366,7 @@ fn list_groups(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, Too
     Ok(attach_row_freshness(body, "groups", &freshness))
 }
 
-fn compact_group(group: &GroupView) -> CompactGroup {
+fn compact_group(group: &GroupView, timing: Option<&TransitionTiming>) -> CompactGroup {
     let grouped_light = group.grouped_light();
     CompactGroup {
         id: group.id().as_str().to_owned(),
@@ -335,9 +381,10 @@ fn compact_group(group: &GroupView) -> CompactGroup {
             .and_then(|light| light.dimming())
             .and_then(|dimming| dimming.min_dim_level()),
         color_mode: grouped_light.and_then(|light| light.color_mode()),
-        dynamics: grouped_light
-            .and_then(|light| light.dynamics())
-            .map(compact_dynamics),
+        dynamics: compact_dynamics(
+            grouped_light.and_then(|light| light.dynamics()),
+            timing,
+        ),
     }
 }
 
@@ -347,7 +394,7 @@ fn get_group(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolF
     let id = id_field(map)?;
     let fresh = optional_bool_field(map, "fresh")?.unwrap_or(false);
     let max_age_ms = optional_max_age_ms(map)?;
-    let (group, source, as_of, freshness) = backend
+    let (group, source, as_of, freshness, transitions) = backend
         .get_group_fresh(&id, fresh, max_age_ms)
         .map_err(ToolFailure::hue)?
         .into_parts();
@@ -358,6 +405,16 @@ fn get_group(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolF
     })?;
     if let Some(group) = body.get_mut("group") {
         attach_group_color_mode(group);
+        let timing = transitions
+            .get(group.get("id").and_then(Value::as_str).unwrap_or(""))
+            .or_else(|| {
+                group
+                    .get("grouped_light")
+                    .and_then(|light| light.get("id"))
+                    .and_then(Value::as_str)
+                    .and_then(|id| transitions.get(id))
+            });
+        attach_group_transition_timing(group, timing);
     }
     Ok(attach_single_freshness(body, "group", &freshness))
 }
@@ -369,7 +426,7 @@ fn list_scenes(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, Too
     let ids = optional_ids(map)?;
     let fresh = optional_bool_field(map, "fresh")?.unwrap_or(false);
     let max_age_ms = optional_max_age_ms(map)?;
-    let (scenes, source, as_of, freshness) = backend
+    let (scenes, source, as_of, freshness, _transitions) = backend
         .list_scenes_fresh(fresh, max_age_ms)
         .map_err(ToolFailure::hue)?
         .into_parts();
@@ -436,6 +493,53 @@ fn attach_resource_color_mode(value: &mut Value) {
 fn attach_group_color_mode(group: &mut Value) {
     if let Some(grouped) = group.get_mut("grouped_light") {
         attach_resource_color_mode(grouped);
+    }
+}
+
+fn attach_resource_transition_timing(value: &mut Value, timing: Option<&TransitionTiming>) {
+    let Some(timing) = timing else {
+        return;
+    };
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    let mut dynamics = object
+        .get("dynamics")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let status_none = dynamics
+        .get("status")
+        .and_then(Value::as_str)
+        .map_or(true, |status| status == "none");
+    if status_none {
+        dynamics.insert(
+            "status".to_owned(),
+            Value::String("transitioning".to_owned()),
+        );
+    }
+    dynamics.insert(
+        "duration_ms".to_owned(),
+        Value::from(timing.duration_ms()),
+    );
+    dynamics.insert(
+        "started_at".to_owned(),
+        Value::String(timing.started_at().to_owned()),
+    );
+    dynamics.insert(
+        "ends_at".to_owned(),
+        Value::String(timing.ends_at().to_owned()),
+    );
+    dynamics.insert(
+        "remaining_ms".to_owned(),
+        Value::from(timing.remaining_ms()),
+    );
+    object.insert("dynamics".to_owned(), Value::Object(dynamics));
+}
+
+fn attach_group_transition_timing(group: &mut Value, timing: Option<&TransitionTiming>) {
+    if let Some(grouped) = group.get_mut("grouped_light") {
+        attach_resource_transition_timing(grouped, timing);
     }
 }
 

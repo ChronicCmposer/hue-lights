@@ -95,7 +95,8 @@ non-empty malformed state objects remain errors. `LightResource` and
 `GroupedLightResource` expose optional read `dynamics` (`status`, `speed`,
 `duration`) and derive `color_mode` (`xy` or `color_temperature` from color
 presence and `color_temperature.mirek_valid`). The bridge resource carries only
-`time_zone`, not an absolute clock timestamp.
+`time_zone`, not an absolute clock timestamp; transition timing fields are
+derived by the harness from observed writes and its injected clock.
 
 ### Mutation methods
 

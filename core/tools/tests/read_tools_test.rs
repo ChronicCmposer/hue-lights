@@ -6,7 +6,8 @@ use hue_tools::{
     LIST_SCENES_TOOL, BrightnessAdjustment, Freshness, HueBackend, HueReadResult, HueReadSource,
     HueResult,
     HueWriteResult, SceneRecallResult, TargetSelector, TargetWrite, TargetWriteResult,
-    ToolDefinition, ToolOutcome, execute_tool, execute_tool_json, tool_definitions,
+    ToolDefinition, ToolOutcome, TransitionTiming, execute_tool, execute_tool_json,
+    tool_definitions,
 };
 use libhue::{
     BridgeResource, GroupView, GroupedLightState, HueError, LightResource, LightState,
@@ -26,6 +27,7 @@ struct FakeBackend {
     source: HueReadSource,
     as_of: String,
     freshness: BTreeMap<String, Freshness>,
+    transitions: BTreeMap<String, TransitionTiming>,
     last_fresh: Mutex<Option<(bool, Option<u64>)>>,
     calls: Mutex<Vec<String>>,
 }
@@ -42,6 +44,7 @@ impl FakeBackend {
             source: HueReadSource::Cache,
             as_of: DEFAULT_AS_OF.to_owned(),
             freshness: BTreeMap::new(),
+            transitions: BTreeMap::new(),
             last_fresh: Mutex::new(None),
             calls: Mutex::new(Vec::new()),
         }
@@ -59,6 +62,7 @@ impl FakeBackend {
         value.map(|value| {
             HueReadResult::new(value, self.source, self.as_of.clone())
                 .with_freshness(self.freshness.clone())
+                .with_transitions(self.transitions.clone())
         })
     }
 }
@@ -735,6 +739,66 @@ fn list_tools_filter_by_ids_and_validate_id_lists() {
 }
 
 #[test]
+fn compact_and_detail_reads_surface_derived_transition_timing() {
+    let mut backend = FakeBackend::new();
+    backend.transitions.insert(
+        "light-1".to_owned(),
+        TransitionTiming::new(
+            2000,
+            "2026-12-27T00:00:00.000Z",
+            "2026-12-27T00:00:02.000Z",
+            1500,
+        ),
+    );
+    let compact = assert_success(&execute_tool(
+        &backend,
+        LIST_LIGHTS_TOOL,
+        &json!({"ids": ["light-1"]}),
+    ));
+    let dynamics = &compact["result"]["lights"][0]["dynamics"];
+    assert_eq!(dynamics["status"], "transitioning");
+    assert_eq!(dynamics["duration_ms"], 2000);
+    assert_eq!(dynamics["started_at"], "2026-12-27T00:00:00.000Z");
+    assert_eq!(dynamics["ends_at"], "2026-12-27T00:00:02.000Z");
+    assert_eq!(dynamics["remaining_ms"], 1500);
+
+    let detail = assert_success(&execute_tool(
+        &backend,
+        GET_LIGHT_TOOL,
+        &json!({"id": "light-1"}),
+    ));
+    let dynamics = &detail["result"]["light"]["dynamics"];
+    assert_eq!(dynamics["status"], "transitioning");
+    assert_eq!(dynamics["duration_ms"], 2000);
+    assert_eq!(dynamics["started_at"], "2026-12-27T00:00:00.000Z");
+    assert_eq!(dynamics["ends_at"], "2026-12-27T00:00:02.000Z");
+    assert_eq!(dynamics["remaining_ms"], 1500);
+}
+
+#[test]
+fn compact_group_reads_surface_derived_transition_timing_on_grouped_light() {
+    let mut backend = FakeBackend::new();
+    backend.transitions.insert(
+        "room-1".to_owned(),
+        TransitionTiming::new(
+            1200,
+            "2026-12-27T00:00:00.000Z",
+            "2026-12-27T00:00:01.200Z",
+            900,
+        ),
+    );
+    let value = assert_success(&execute_tool(
+        &backend,
+        LIST_GROUPS_TOOL,
+        &json!({}),
+    ));
+    let dynamics = &value["result"]["groups"][0]["dynamics"];
+    assert_eq!(dynamics["status"], "transitioning");
+    assert_eq!(dynamics["duration_ms"], 1200);
+    assert_eq!(dynamics["remaining_ms"], 900);
+}
+
+#[test]
 fn compact_group_rows_surface_dynamics_color_mode_and_min_dim_level() {
     let mut backend = FakeBackend::new();
     backend.groups = Ok(vec![group_fixture(
@@ -757,7 +821,7 @@ fn compact_group_rows_surface_dynamics_color_mode_and_min_dim_level() {
     assert_eq!(row["min_dim_level"], 0.1);
     assert_eq!(
         row["dynamics"],
-        json!({"status": "transitioning", "duration": 1200})
+        json!({"status": "transitioning", "duration": 1200, "duration_ms": 1200})
     );
 }
 
@@ -780,7 +844,12 @@ fn compact_light_rows_surface_dynamics_color_mode_and_min_dim_level() {
     assert_eq!(value["result"]["lights"][0]["min_dim_level"], 0.07);
     assert_eq!(
         value["result"]["lights"][0]["dynamics"],
-        json!({"status": "dynamic_palette", "speed": 0.5, "duration": 60000})
+        json!({
+            "status": "dynamic_palette",
+            "speed": 0.5,
+            "duration": 60000,
+            "duration_ms": 60000
+        })
     );
     let detail = assert_success(&execute_tool(
         &backend,

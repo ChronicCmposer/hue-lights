@@ -1644,6 +1644,180 @@ fn write_results_report_pre_expected_post_changed_fields_and_written_at() {
 }
 
 #[test]
+fn write_transition_timing_is_derived_from_injected_clock_and_reads_surface_it() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 20.0),
+    ]);
+    let clock = Arc::new(FixedClock::new(
+        UNIX_EPOCH + Duration::from_millis(1_577_882_096_789),
+    ));
+    let harness = server.harness_with_clock(clock);
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let write = backend
+        .set_light_with_verification(
+            &resource_id("light-1"),
+            &LightState::new()
+                .with_dimming(DimmingState::new(55.0).expect("dimming"))
+                .with_dynamics(DynamicsState::new().with_duration(2000)),
+            Verification::disabled(),
+        )
+        .expect("write");
+    assert_eq!(write.written_at(), Some("2020-01-01T12:34:56.789Z"));
+    let read = backend
+        .get_light(&resource_id("light-1"))
+        .expect("read light");
+    let timing = read.transitions().get("light-1").expect("light timing");
+    assert_eq!(timing.duration_ms(), 2000);
+    assert_eq!(timing.started_at(), "2020-01-01T12:34:56.789Z");
+    assert_eq!(timing.ends_at(), "2020-01-01T12:34:58.789Z");
+    assert_eq!(timing.remaining_ms(), 2000);
+    let compact = execute_tool(
+        backend.as_ref(),
+        LIST_LIGHTS_TOOL,
+        &json!({"ids": ["light-1"]}),
+    );
+    assert!(!compact.is_error());
+    let value: Value = serde_json::from_str(compact.content()).expect("compact json");
+    assert_eq!(
+        value["result"]["lights"][0]["dynamics"],
+        json!({
+            "status": "transitioning",
+            "duration_ms": 2000,
+            "started_at": "2020-01-01T12:34:56.789Z",
+            "ends_at": "2020-01-01T12:34:58.789Z",
+            "remaining_ms": 2000
+        })
+    );
+    let detail = execute_tool(
+        backend.as_ref(),
+        GET_LIGHT_TOOL,
+        &json!({"id": "light-1"}),
+    );
+    assert!(!detail.is_error());
+    let value: Value = serde_json::from_str(detail.content()).expect("detail json");
+    assert_eq!(value["result"]["light"]["dynamics"]["started_at"], "2020-01-01T12:34:56.789Z");
+    assert_eq!(value["result"]["light"]["dynamics"]["remaining_ms"], 2000);
+    backend
+        .set_light_with_verification(
+            &resource_id("light-1"),
+            &LightState::new()
+                .with_dimming(DimmingState::new(55.0).expect("dimming"))
+                .with_dynamics(DynamicsState::new().with_duration(0)),
+            Verification::disabled(),
+        )
+        .expect("immediate write");
+    let cleared = backend
+        .get_light(&resource_id("light-1"))
+        .expect("read after immediate write");
+    assert!(cleared.transitions().is_empty());
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn write_transition_timing_expires_from_injected_clock() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 20.0),
+    ]);
+    let clock = Arc::new(StepClock::new(1_000_000));
+    let harness = server.harness_with_clock(clock.clone());
+    wait_connected(&harness);
+    let backend = harness.backend();
+    backend
+        .set_light_with_verification(
+            &resource_id("light-1"),
+            &LightState::new()
+                .with_dimming(DimmingState::new(55.0).expect("dimming"))
+                .with_dynamics(DynamicsState::new().with_duration(50)),
+            Verification::disabled(),
+        )
+        .expect("write");
+    let active = backend
+        .get_light(&resource_id("light-1"))
+        .expect("active read");
+    assert!(active.transitions().contains_key("light-1"));
+    *clock.current.lock().expect("clock lock") = 1_010_000;
+    let expired = backend
+        .get_light(&resource_id("light-1"))
+        .expect("expired read");
+    assert!(expired.transitions().is_empty());
+    let compact = execute_tool(
+        backend.as_ref(),
+        LIST_LIGHTS_TOOL,
+        &json!({"ids": ["light-1"]}),
+    );
+    let value: Value = serde_json::from_str(compact.content()).expect("compact json");
+    assert!(value["result"]["lights"][0].get("dynamics").is_none());
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn grouped_write_transition_timing_surfaces_on_group_and_affected_member_lights() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+        light_json("light-2", "Lamp", true, 80.0),
+        room_with_lights_json("room-1", "Living Room", &["light-1", "light-2"]),
+        grouped_light_owned_json("grouped-1", "room", "room-1", true, 65.0),
+    ]);
+    let clock = Arc::new(FixedClock::new(
+        UNIX_EPOCH + Duration::from_millis(1_577_882_096_789),
+    ));
+    let harness = server.harness_with_clock(clock);
+    wait_connected(&harness);
+    let backend = harness.backend();
+    backend
+        .set_group_with_verification(
+            &resource_id("grouped-1"),
+            &GroupedLightState::new()
+                .with_dimming(DimmingState::new(40.0).expect("dimming"))
+                .with_dynamics(DynamicsState::new().with_duration(3000)),
+            Verification::disabled(),
+        )
+        .expect("group write");
+    let group = backend
+        .get_group(&resource_id("room-1"))
+        .expect("read group");
+    assert!(group.transitions().contains_key("room-1"));
+    assert!(group.transitions().contains_key("grouped-1"));
+    let affected = backend
+        .get_light(&resource_id("light-2"))
+        .expect("read affected light");
+    assert_eq!(
+        affected
+            .transitions()
+            .get("light-2")
+            .map(|timing| timing.duration_ms()),
+        Some(3000)
+    );
+    let skipped = backend
+        .get_light(&resource_id("light-1"))
+        .expect("read skipped light");
+    assert!(!skipped.transitions().contains_key("light-1"));
+    let groups = execute_tool(
+        backend.as_ref(),
+        hue_tools::LIST_GROUPS_TOOL,
+        &json!({}),
+    );
+    assert!(!groups.is_error());
+    let value: Value = serde_json::from_str(groups.content()).expect("groups json");
+    assert_eq!(
+        value["result"]["groups"][0]["dynamics"]["status"],
+        "transitioning"
+    );
+    assert_eq!(
+        value["result"]["groups"][0]["dynamics"]["duration_ms"],
+        3000
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
 fn grouped_write_results_report_affected_and_skipped_member_light_ids() {
     let server = TestBridge::start(vec![
         bridge_json(),

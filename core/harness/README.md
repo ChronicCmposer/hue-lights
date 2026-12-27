@@ -240,7 +240,8 @@ of `cache` when no live refresh happened or `live` when the method fetched or
 refreshed resources, `as_of` set to the newest snapshot `updated_at` among the
 resources read for that result, and a per-resource `Freshness` map carrying
 `source`, `as_of`, and `stale` (true when that snapshot is older than the newest
-row in the same result). A group read spans room, zone, grouped_light, and light
+row in the same result, older than a supplied `max_age_ms` cutoff, or a cached
+row served while the listener is disconnected). A group read spans room, zone, grouped_light, and light
 snapshots because all four contribute to the unified group view; light, scene,
 and bridge reads use their resource type. When no snapshot exists for an empty
 result, `as_of` falls back to the read time from the store clock. The `_fresh`
@@ -248,7 +249,14 @@ variants accept a force-live flag and an optional maximum cache age; forced,
 expired, or missing snapshots refresh live before serving. The bridge model has
 no absolute clock field (`time_zone` only), so write `written_at` uses the
 injected harness clock. Read resources carry optional `dynamics` (`status`,
-`speed`, `duration`) and derive `color_mode` (`xy` or `color_temperature`). The
+`speed`, `duration`) and derive `color_mode` (`xy` or `color_temperature`).
+Successful writes with a positive `dynamics.duration` record an observed
+transition in `HueStoreBackend` from the injected clock; reads for the written
+light, grouped light, and affected member lights return a per-resource
+`TransitionTiming` (`duration_ms`, `started_at`, `ends_at`, `remaining_ms`) in
+`HueReadResult::transitions`, and the tools layer merges it into compact and
+detailed `dynamics` fields. Expired transitions are pruned on read, and an
+immediate write clears the target's recorded transition. The
 `hue_tools` list tools turn reads into compact rows by default, accept optional
 `detail: true` for full resources, an `ids` filter, and `fresh`/`max_age_ms`, and
 `hue_list_lights` accepts an optional `on` boolean filter; row shapes and result

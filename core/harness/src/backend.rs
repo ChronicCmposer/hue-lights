@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hue_tools::{
     BrightnessAdjustment, Freshness, HueBackend, HueReadResult, HueReadSource, HueResult,
-    HueWriteResult,
+    HueWriteResult, TransitionTiming,
     SceneLightResult, SceneRecallResult, TargetKind, TargetSelector, TargetState, TargetWrite,
     TargetWriteResult, Verification, VerificationAttempt, WritePath, WriteReason, WriteStatus,
 };
@@ -545,6 +545,14 @@ pub struct HueStoreBackend {
     confirmation_timeout: Duration,
     confirmation_sleeper: ConfirmationSleeper,
     call_metrics: Arc<CallMetricsState>,
+    transitions: Mutex<BTreeMap<ResourceKey, ObservedTransition>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ObservedTransition {
+    started_at: SystemTime,
+    ends_at: SystemTime,
+    duration_ms: u32,
 }
 
 impl HueStoreBackend {
@@ -561,11 +569,105 @@ impl HueStoreBackend {
             confirmation_timeout,
             confirmation_sleeper,
             call_metrics,
+            transitions: Mutex::new(BTreeMap::new()),
         }
     }
 
-    fn mark_accept(&self) {
-        self.call_metrics.mark_accept(self.store.now());
+    fn record_transition(
+        &self,
+        keys: &[ResourceKey],
+        started_at: SystemTime,
+        duration_ms: u32,
+    ) {
+        let mut guard = self
+            .transitions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|_, transition| transition.ends_at > started_at);
+        if duration_ms == 0 {
+            for key in keys {
+                guard.remove(key);
+            }
+            return;
+        }
+        let ends_at = started_at + Duration::from_millis(u64::from(duration_ms));
+        for key in keys {
+            guard.insert(
+                key.clone(),
+                ObservedTransition {
+                    started_at,
+                    ends_at,
+                    duration_ms,
+                },
+            );
+        }
+    }
+
+    fn collect_transitions(
+        &self,
+        keys: &[ResourceKey],
+    ) -> BTreeMap<String, TransitionTiming> {
+        let mut guard = self
+            .transitions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_empty() {
+            return BTreeMap::new();
+        }
+        let now = self.store.now();
+        guard.retain(|_, transition| transition.ends_at > now);
+        keys.iter()
+            .filter_map(|key| {
+                let transition = guard.get(key)?;
+                let remaining = transition
+                    .ends_at
+                    .duration_since(now)
+                    .unwrap_or_default();
+                let remaining_ms =
+                    u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+                Some((
+                    key.id().as_str().to_owned(),
+                    TransitionTiming::new(
+                        transition.duration_ms,
+                        crate::state_log::format_timestamp(transition.started_at),
+                        crate::state_log::format_timestamp(transition.ends_at),
+                        remaining_ms,
+                    ),
+                ))
+            })
+            .collect()
+    }
+
+    fn with_group_transition_aliases(
+        mut transitions: BTreeMap<String, TransitionTiming>,
+        groups: &[GroupView],
+    ) -> BTreeMap<String, TransitionTiming> {
+        for group in groups {
+            if transitions.contains_key(group.id().as_str()) {
+                continue;
+            }
+            let alias = group
+                .grouped_light()
+                .and_then(|grouped| transitions.get(grouped.id().as_str()).cloned());
+            if let Some(alias) = alias {
+                transitions.insert(group.id().as_str().to_owned(), alias);
+            }
+        }
+        transitions
+    }
+
+    fn group_transition_keys(group: &GroupView) -> Vec<ResourceKey> {
+        let mut keys = vec![ResourceKey::new(
+            group.kind().as_str(),
+            group.id().clone(),
+        )];
+        if let Some(grouped) = group.grouped_light() {
+            keys.push(ResourceKey::new(
+                ResourceType::GroupedLight.as_str(),
+                grouped.id().clone(),
+            ));
+        }
+        keys
     }
 
     fn mark_event(&self) {
@@ -667,7 +769,14 @@ impl HueStoreBackend {
         } else {
             HueReadSource::Live
         };
-        let freshness = self.build_freshness(&keys, source, &as_of);
+        let cutoff = max_age_ms.map(|max_age| self.max_age_threshold(max_age));
+        let freshness = self.build_freshness(
+            &keys,
+            source,
+            &as_of,
+            cutoff.as_deref(),
+            connected,
+        );
         Ok(HueReadResult::new(value, source, as_of).with_freshness(freshness))
     }
 
@@ -676,6 +785,8 @@ impl HueStoreBackend {
         keys: &[ResourceKey],
         source: HueReadSource,
         fallback_as_of: &str,
+        stale_before: Option<&str>,
+        listener_connected: bool,
     ) -> BTreeMap<String, Freshness> {
         let entries: Vec<(String, String)> = self
             .store
@@ -700,7 +811,9 @@ impl HueStoreBackend {
         entries
             .into_iter()
             .map(|(id, timestamp)| {
-                let stale = timestamp < newest;
+                let stale = timestamp < newest
+                    || (source == HueReadSource::Cache && !listener_connected)
+                    || stale_before.is_some_and(|cutoff| timestamp.as_str() < cutoff);
                 (id, Freshness::new(source, timestamp, stale))
             })
             .collect()
@@ -1101,6 +1214,7 @@ impl HueStoreBackend {
         self.call_metrics.set_counts(target_count, put_count);
         let mut results = Vec::with_capacity(plans.len());
         let mut pending = Vec::new();
+        let mut pending_transitions: Vec<(Vec<ResourceKey>, u32)> = Vec::new();
         for plan in plans {
             match plan {
                 WritePlan::Skipped { id, state } => {
@@ -1137,6 +1251,10 @@ impl HueStoreBackend {
                     let requested = confirmation_fields(&state, pre_write.as_ref())?;
                     let expected = Value::Object(requested.clone());
                     let affected = vec![id.as_str().to_owned()];
+                    let transition_duration = state
+                        .dynamics()
+                        .and_then(DynamicsState::duration_ms)
+                        .unwrap_or(0);
                     match self.service.set_light(id.clone(), state.clone()) {
                         Ok(result) => {
                             let diagnostics = result.diagnostics().to_vec();
@@ -1167,6 +1285,8 @@ impl HueStoreBackend {
                         confirmed_at: None,
                         verification_disabled: false,
                             });
+                            pending_transitions
+                                .push((vec![key.clone()], transition_duration));
                             pending.push(PendingWrite {
                                 index,
                                 key,
@@ -1217,6 +1337,17 @@ impl HueStoreBackend {
                     let pre_state = value_from_map(pre_write.as_ref());
                     let requested = confirmation_fields(&state, pre_write.as_ref())?;
                     let expected = Value::Object(requested.clone());
+                    let transition_duration = state
+                        .dynamics()
+                        .and_then(DynamicsState::duration_ms)
+                        .unwrap_or(0);
+                    let mut transition_keys = vec![key.clone()];
+                    transition_keys.extend(affected_light_ids.iter().map(|member| {
+                        ResourceKey::new(
+                            ResourceType::Light.as_str(),
+                            ResourceId::parse(member).expect("member id is a resource id"),
+                        )
+                    }));
                     match self
                         .service
                         .set_group(grouped_light_id.clone(), state.clone())
@@ -1250,6 +1381,7 @@ impl HueStoreBackend {
                         confirmed_at: None,
                         verification_disabled: false,
                             });
+                            pending_transitions.push((transition_keys, transition_duration));
                             pending.push(PendingWrite {
                                 index,
                                 key,
@@ -1292,6 +1424,9 @@ impl HueStoreBackend {
             let accepted_at = self.store.now();
             let written_at = crate::state_log::format_timestamp(accepted_at);
             self.call_metrics.mark_accept(accepted_at);
+            for (keys, duration_ms) in &pending_transitions {
+                self.record_transition(keys, accepted_at, *duration_ms);
+            }
             for result in &mut results {
                 if !result.skipped {
                     result.written_at = Some(written_at.clone());
@@ -1481,7 +1616,7 @@ impl HueStoreBackend {
         fresh: bool,
         max_age_ms: Option<u64>,
     ) -> HueResult<HueReadResult<Vec<LightResource>>> {
-        self.read_list_with_freshness(
+        let result = self.read_list_with_freshness(
             &[ResourceType::Light.as_str()],
             fresh,
             max_age_ms,
@@ -1495,7 +1630,14 @@ impl HueStoreBackend {
                     .collect();
                 Ok((lights, keys))
             },
-        )
+        )?;
+        let keys: Vec<ResourceKey> = result
+            .value()
+            .iter()
+            .map(|light| ResourceKey::new(ResourceType::Light.as_str(), light.id().clone()))
+            .collect();
+        let transitions = self.collect_transitions(&keys);
+        Ok(result.with_transitions(transitions))
     }
 
     fn list_groups_with(
@@ -1503,7 +1645,7 @@ impl HueStoreBackend {
         fresh: bool,
         max_age_ms: Option<u64>,
     ) -> HueResult<HueReadResult<Vec<GroupView>>> {
-        self.read_list_with_freshness(
+        let result = self.read_list_with_freshness(
             &[
                 ResourceType::Room.as_str(),
                 ResourceType::Zone.as_str(),
@@ -1520,7 +1662,17 @@ impl HueStoreBackend {
                     .collect();
                 Ok((groups, keys))
             },
-        )
+        )?;
+        let keys: Vec<ResourceKey> = result
+            .value()
+            .iter()
+            .flat_map(Self::group_transition_keys)
+            .collect();
+        let transitions = Self::with_group_transition_aliases(
+            self.collect_transitions(&keys),
+            result.value(),
+        );
+        Ok(result.with_transitions(transitions))
     }
 
     fn list_scenes_with(
@@ -1550,7 +1702,8 @@ impl HueStoreBackend {
         fresh: bool,
         max_age_ms: Option<u64>,
     ) -> HueResult<HueReadResult<BridgeResource>> {
-        let cache_allowed = self.connected()
+        let listener_connected = self.connected();
+        let cache_allowed = listener_connected
             && !fresh
             && max_age_ms
                 .map(|max_age| {
@@ -1564,6 +1717,7 @@ impl HueStoreBackend {
                         })
                 })
                 .unwrap_or(true);
+        let cutoff = max_age_ms.map(|max_age| self.max_age_threshold(max_age));
         if cache_allowed {
             let cached = self.store.select(|state| {
                 state.bridge_info().map(|bridge| {
@@ -1576,8 +1730,13 @@ impl HueStoreBackend {
             if let Ok((bridge, as_of)) = cached {
                 let as_of = as_of.unwrap_or_else(|| self.store.now_timestamp());
                 let key = ResourceKey::new(ResourceType::Bridge.as_str(), bridge.id().clone());
-                let freshness =
-                    self.build_freshness(&[key], HueReadSource::Cache, &as_of);
+                let freshness = self.build_freshness(
+                    &[key],
+                    HueReadSource::Cache,
+                    &as_of,
+                    cutoff.as_deref(),
+                    listener_connected,
+                );
                 return Ok(
                     HueReadResult::new(bridge, HueReadSource::Cache, as_of)
                         .with_freshness(freshness),
@@ -1589,7 +1748,13 @@ impl HueStoreBackend {
         self.store_resources(false, vec![snapshot])?;
         let as_of = self.read_timestamp(&[ResourceType::Bridge.as_str()]);
         let key = ResourceKey::new(ResourceType::Bridge.as_str(), bridge.id().clone());
-        let freshness = self.build_freshness(&[key], HueReadSource::Live, &as_of);
+        let freshness = self.build_freshness(
+            &[key],
+            HueReadSource::Live,
+            &as_of,
+            cutoff.as_deref(),
+            listener_connected,
+        );
         Ok(HueReadResult::new(bridge, HueReadSource::Live, as_of).with_freshness(freshness))
     }
 
@@ -1600,11 +1765,13 @@ impl HueStoreBackend {
         max_age_ms: Option<u64>,
     ) -> HueResult<HueReadResult<LightResource>> {
         let key = ResourceKey::new(ResourceType::Light.as_str(), id.clone());
+        let listener_connected = self.connected();
         let cache_allowed = !fresh
             && max_age_ms
                 .map(|max_age| self.light_cache_is_fresh(&key, max_age))
                 .unwrap_or(true);
-        if self.connected() && cache_allowed {
+        let cutoff = max_age_ms.map(|max_age| self.max_age_threshold(max_age));
+        if listener_connected && cache_allowed {
             let cached = self.store.select(|state| {
                 state.light(id).map(|light| {
                     let as_of = state
@@ -1617,11 +1784,18 @@ impl HueStoreBackend {
                 let as_of = as_of
                     .filter(|updated_at| !updated_at.is_empty())
                     .unwrap_or_else(|| self.store.now_timestamp());
-                let freshness =
-                    self.build_freshness(&[key.clone()], HueReadSource::Cache, &as_of);
+                let freshness = self.build_freshness(
+                    &[key.clone()],
+                    HueReadSource::Cache,
+                    &as_of,
+                    cutoff.as_deref(),
+                    listener_connected,
+                );
+                let transitions = self.collect_transitions(&[key]);
                 return Ok(
                     HueReadResult::new(light, HueReadSource::Cache, as_of)
-                        .with_freshness(freshness),
+                        .with_freshness(freshness)
+                        .with_transitions(transitions),
                 );
             }
         }
@@ -1634,8 +1808,17 @@ impl HueStoreBackend {
         }
         let light = self.store.select(|state| state.light(id))?;
         let as_of = self.snapshot_timestamp(&key);
-        let freshness = self.build_freshness(&[key], HueReadSource::Live, &as_of);
-        Ok(HueReadResult::new(light, HueReadSource::Live, as_of).with_freshness(freshness))
+        let freshness = self.build_freshness(
+            &[key.clone()],
+            HueReadSource::Live,
+            &as_of,
+            cutoff.as_deref(),
+            listener_connected,
+        );
+        let transitions = self.collect_transitions(&[key]);
+        Ok(HueReadResult::new(light, HueReadSource::Live, as_of)
+            .with_freshness(freshness)
+            .with_transitions(transitions))
     }
 
     fn read_group(
@@ -1650,11 +1833,13 @@ impl HueStoreBackend {
             ResourceType::GroupedLight.as_str(),
             ResourceType::Light.as_str(),
         ];
+        let listener_connected = self.connected();
         let cache_allowed = !fresh
             && max_age_ms
                 .map(|max_age| self.group_cache_is_fresh(id, max_age))
                 .unwrap_or(true);
-        if self.connected() && cache_allowed {
+        let cutoff = max_age_ms.map(|max_age| self.max_age_threshold(max_age));
+        if listener_connected && cache_allowed {
             let cached = self.store.select(|state| {
                 state.group(id).map(|group| {
                     let as_of = state
@@ -1665,21 +1850,43 @@ impl HueStoreBackend {
             });
             if let Ok((group, as_of)) = cached {
                 let as_of = as_of.unwrap_or_else(|| self.store.now_timestamp());
-                let key = ResourceKey::new(group.kind().as_str(), group.id().clone());
-                let freshness =
-                    self.build_freshness(&[key], HueReadSource::Cache, &as_of);
+                let keys = Self::group_transition_keys(&group);
+                let freshness = self.build_freshness(
+                    &keys,
+                    HueReadSource::Cache,
+                    &as_of,
+                    cutoff.as_deref(),
+                    listener_connected,
+                );
+                let transitions = Self::with_group_transition_aliases(
+                    self.collect_transitions(&keys),
+                    std::slice::from_ref(&group),
+                );
                 return Ok(
                     HueReadResult::new(group, HueReadSource::Cache, as_of)
-                        .with_freshness(freshness),
+                        .with_freshness(freshness)
+                        .with_transitions(transitions),
                 );
             }
         }
         self.refresh_all()?;
         let group = self.store.select(|state| state.group(id))?;
         let as_of = self.read_timestamp(&group_types);
-        let key = ResourceKey::new(group.kind().as_str(), group.id().clone());
-        let freshness = self.build_freshness(&[key], HueReadSource::Live, &as_of);
-        Ok(HueReadResult::new(group, HueReadSource::Live, as_of).with_freshness(freshness))
+        let keys = Self::group_transition_keys(&group);
+        let freshness = self.build_freshness(
+            &keys,
+            HueReadSource::Live,
+            &as_of,
+            cutoff.as_deref(),
+            listener_connected,
+        );
+        let transitions = Self::with_group_transition_aliases(
+            self.collect_transitions(&keys),
+            std::slice::from_ref(&group),
+        );
+        Ok(HueReadResult::new(group, HueReadSource::Live, as_of)
+            .with_freshness(freshness)
+            .with_transitions(transitions))
     }
 
     fn write_light(
@@ -1699,6 +1906,14 @@ impl HueStoreBackend {
         let written_at = crate::state_log::format_timestamp(accepted_at);
         self.call_metrics.mark_accept(accepted_at);
         let result = result?;
+        self.record_transition(
+            &[key.clone()],
+            accepted_at,
+            state
+                .dynamics()
+                .and_then(DynamicsState::duration_ms)
+                .unwrap_or(0),
+        );
         let (verified, observed, attempts) = self.confirm_write(&key, &requested, verification)?;
         let mut confirmed_at = None;
         if verification.is_enabled() {
@@ -1758,6 +1973,22 @@ impl HueStoreBackend {
         let written_at = crate::state_log::format_timestamp(accepted_at);
         self.call_metrics.mark_accept(accepted_at);
         let result = result?;
+        let (affected, skipped) = self.grouped_light_members(grouped_light_id);
+        let mut transition_keys = vec![key.clone()];
+        transition_keys.extend(affected.iter().map(|member| {
+            ResourceKey::new(
+                ResourceType::Light.as_str(),
+                ResourceId::parse(member).expect("member id is a resource id"),
+            )
+        }));
+        self.record_transition(
+            &transition_keys,
+            accepted_at,
+            state
+                .dynamics()
+                .and_then(DynamicsState::duration_ms)
+                .unwrap_or(0),
+        );
         let (verified, observed, attempts) = self.confirm_write(&key, &requested, verification)?;
         let mut confirmed_at = None;
         if verification.is_enabled() {
@@ -1776,7 +2007,6 @@ impl HueStoreBackend {
             )
         };
         let changed = changed_fields(&pre_state, &observed, &expected);
-        let (affected, skipped) = self.grouped_light_members(grouped_light_id);
         let diagnostics = result.diagnostics().to_vec();
         let resource_id = result.resource_id().clone();
         let resource_type = result.resource_type();
@@ -1964,10 +2194,17 @@ impl HueBackend for HueStoreBackend {
                 .ok_or_else(|| HueError::not_found(format!("scene {scene_id} was not found")))
         })?;
         let expected = expected_scene_lights(&scene, recall);
+        let transition_keys: Vec<ResourceKey> = expected
+            .keys()
+            .map(|id| ResourceKey::new(ResourceType::Light.as_str(), id.clone()))
+            .collect();
+        let transition_duration = recall.duration().unwrap_or(0);
         self.call_metrics.set_counts(expected.len(), 1);
         let result = self.service.recall_scene(scene_id.clone(), *recall);
-        self.mark_accept();
+        let accepted_at = self.store.now();
+        self.call_metrics.mark_accept(accepted_at);
         let result = result?;
+        self.record_transition(&transition_keys, accepted_at, transition_duration);
         let diagnostics = result.diagnostics().to_vec();
         let resource_id = result.resource_id().clone();
         let resource_type = result.resource_type();

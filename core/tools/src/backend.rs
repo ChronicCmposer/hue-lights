@@ -58,12 +58,53 @@ impl Freshness {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TransitionTiming {
+    duration_ms: u32,
+    started_at: String,
+    ends_at: String,
+    remaining_ms: u64,
+}
+
+impl TransitionTiming {
+    pub fn new(
+        duration_ms: u32,
+        started_at: impl Into<String>,
+        ends_at: impl Into<String>,
+        remaining_ms: u64,
+    ) -> Self {
+        Self {
+            duration_ms,
+            started_at: started_at.into(),
+            ends_at: ends_at.into(),
+            remaining_ms,
+        }
+    }
+
+    pub fn duration_ms(&self) -> u32 {
+        self.duration_ms
+    }
+
+    pub fn started_at(&self) -> &str {
+        &self.started_at
+    }
+
+    pub fn ends_at(&self) -> &str {
+        &self.ends_at
+    }
+
+    pub fn remaining_ms(&self) -> u64 {
+        self.remaining_ms
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct HueReadResult<T> {
     value: T,
     source: HueReadSource,
     as_of: String,
     freshness: BTreeMap<String, Freshness>,
+    transitions: BTreeMap<String, TransitionTiming>,
 }
 
 impl<T> HueReadResult<T> {
@@ -73,6 +114,7 @@ impl<T> HueReadResult<T> {
             source,
             as_of: as_of.into(),
             freshness: BTreeMap::new(),
+            transitions: BTreeMap::new(),
         }
     }
 
@@ -81,8 +123,20 @@ impl<T> HueReadResult<T> {
         self
     }
 
+    pub fn with_transitions(
+        mut self,
+        transitions: BTreeMap<String, TransitionTiming>,
+    ) -> Self {
+        self.transitions = transitions;
+        self
+    }
+
     pub fn freshness(&self) -> &BTreeMap<String, Freshness> {
         &self.freshness
+    }
+
+    pub fn transitions(&self) -> &BTreeMap<String, TransitionTiming> {
+        &self.transitions
     }
 
     pub fn value(&self) -> &T {
@@ -101,8 +155,22 @@ impl<T> HueReadResult<T> {
         &self.as_of
     }
 
-    pub fn into_parts(self) -> (T, HueReadSource, String, BTreeMap<String, Freshness>) {
-        (self.value, self.source, self.as_of, self.freshness)
+    pub fn into_parts(
+        self,
+    ) -> (
+        T,
+        HueReadSource,
+        String,
+        BTreeMap<String, Freshness>,
+        BTreeMap<String, TransitionTiming>,
+    ) {
+        (
+            self.value,
+            self.source,
+            self.as_of,
+            self.freshness,
+            self.transitions,
+        )
     }
 }
 

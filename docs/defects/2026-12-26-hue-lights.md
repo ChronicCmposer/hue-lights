@@ -510,3 +510,23 @@ No other defects found. Checked optional read `dynamics` deserialization on ligh
 - Resolution or next step: Updated `core/tools/README.md`, `core/harness/README.md`, and `core/libhue/README.md`; final verification passed.
 
 No other defects found. Final audit checked comment-free changed sources, no `WORKSPACE`, no secret literals, ownership `999:992`, directories `0770`, files `0660`, and no unrelated edits. `bazel build //... --jobs=1` succeeded, `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors` passed 124/124 tests, and `bazel run //tools:verify --jobs=1` passed. No open Critical or High defects. Plan complete; local commit only, no push, tag, publish, or deploy.
+
+## Phase F4 follow-up — Transition timing derivation and stale alignment — 2026-12-27
+
+### F4-02
+- Severity: High
+- Category: Spec gap / read transition model
+- Status: fixed
+- Evidence: Final spec audit found F4.3/F4.6 required `started_at`/`ends_at`/`remaining_ms` derived from the injected clock and observed writes when the bridge does not supply them, but the implementation only exposed raw bridge `dynamics` and the READMEs declared those fields absent. F3.2 defined `stale` as cached-while-disconnected or older than supplied `max_age_ms`, while the implementation and README defined it only as older than the newest row in the same result. New hermetic tests `write_transition_timing_is_derived_from_injected_clock_and_reads_surface_it`, `write_transition_timing_expires_from_injected_clock`, and `grouped_write_transition_timing_surfaces_on_group_and_affected_member_lights` cover derived timing on observed writes, reads, compact/detail/group rows, member-light propagation, expiry, and clearing; `//core/tools:read_tools_test` and `//core/harness:backend_test` pass.
+- Description: Missing transition timing derivation and incomplete `stale` semantics left the implemented surface narrower than the plan spec.
+- Resolution or next step: Added `TransitionTiming` to `hue_tools`, per-resource transitions to `HueReadResult`, observed-write recording in `HueStoreBackend` for light/grouped/composite/scene writes, tools-layer attachment to compact and detailed `dynamics`, F3.2 `stale` conditions in `build_freshness`, and README updates. Follow-up focused/full verification passed.
+
+### F4-03
+- Severity: Low
+- Category: Test isolation / injected clock call count
+- Status: fixed
+- Evidence: `tool_metrics_records_live_read_total_time_without_write_counts` failed with `elapsed_ms` 0 instead of 400 after the first implementation called `store.now()` unconditionally in `collect_transitions` even when no transition was recorded, consuming a `SequenceClock` entry. Skipping the clock read when the transition map is empty restored the existing clock-consumption contract and the test passes.
+- Description: Eager clock reads on read paths changed deterministic clock-call sequencing for unrelated metrics tests.
+- Resolution or next step: `collect_transitions` returns immediately when the transition map is empty; focused and full tests pass.
+
+No other defects found. Checked derived timing for single light, grouped, fan-out, and scene writes; active/expired/cleared transitions; compact, detailed, group, and member-light read surfaces; `stale` cutoff/disconnected/mixed-age conditions; README alignment; comment-free sources; ownership and modes (`999:992`, files `0660`); focused tests and full verification. Review found F4-02 and F4-03, fixed; no open Critical or High defect.
