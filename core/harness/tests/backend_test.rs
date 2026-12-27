@@ -1457,35 +1457,40 @@ fn unconfirmed_timeout_reports_observed_cache_and_advisory_diagnostics() {
             "state": {"on": {"on": true}, "dimming": {"brightness": 55.0}}
         }),
     );
-    assert!(outcome.is_error());
+    assert!(!outcome.is_error());
     let value: Value = serde_json::from_str(outcome.content()).expect("outcome json");
+    assert_eq!(value["ok"], true);
+    let result = &value["result"];
+    let observed = json!({
+        "on": {"on": false},
+        "dimming": {"brightness": 20.0, "min_dim_level": 1.0},
+        "color_temperature": {
+            "mirek": 300,
+            "mirek_valid": true,
+            "mirek_schema": {"mirek_minimum": 153, "mirek_maximum": 500}
+        },
+        "color": {"xy": {"x": 0.3, "y": 0.4}, "gamut_type": "C"}
+    });
+    assert_eq!(result["resource_id"], json!("light-1"));
+    assert_eq!(result["resource_type"], json!("light"));
+    assert_eq!(result["verified"], json!(false));
+    assert_eq!(result["status"], json!("applied_unverified"));
+    assert_eq!(result["reason"], json!("no_state_echo"));
+    assert_eq!(result["observed"], observed);
+    assert_eq!(result["pre_state"], observed);
     assert_eq!(
-        value,
-        json!({
-            "ok": false,
-            "error": {
-                "category": "unconfirmed",
-                "message": "light light-1 write was not confirmed",
-                "results": [{
-                    "resource_id": "light-1",
-                    "resource_type": "light",
-                    "verified": false,
-                    "observed": {
-                        "on": {"on": false},
-                        "dimming": {"brightness": 20.0, "min_dim_level": 1.0},
-                        "color_temperature": {
-                            "mirek": 300,
-                            "mirek_valid": true,
-                            "mirek_schema": {"mirek_minimum": 153, "mirek_maximum": 500}
-                        },
-                        "color": {"xy": {"x": 0.3, "y": 0.4}, "gamut_type": "C"}
-                    }
-                }],
-                "diagnostics": ["bridge reported communication issues"]
-            }
-        })
+        result["expected"],
+        json!({"on": {"on": true}, "dimming": {"brightness": 55.0}})
     );
-    assert!(!outcome.content().contains("55.0"));
+    assert_eq!(result["post_state"], observed);
+    assert_eq!(result["changed_fields"], json!([]));
+    assert_eq!(result["affected_light_ids"], json!(["light-1"]));
+    assert_eq!(result["skipped_light_ids"], json!([]));
+    assert!(result["written_at"].is_string());
+    assert_eq!(
+        result["diagnostics"],
+        json!(["bridge reported communication issues"])
+    );
     harness.shutdown().expect("shutdown");
     server.stop();
 }
@@ -1542,6 +1547,139 @@ fn shutdown_cancels_listener_and_joins_without_stream_leak() {
     });
     std::thread::sleep(Duration::from_millis(150));
     assert_eq!(server.state.stream_connects(), 1);
+    server.stop();
+}
+
+#[test]
+fn write_results_report_pre_expected_post_changed_fields_and_written_at() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+    ]);
+    let clock = Arc::new(FixedClock::new(
+        UNIX_EPOCH + Duration::from_millis(1_577_882_096_789),
+    ));
+    let harness = server.harness_with_clock(clock);
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("light put request", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/light/light-1") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-light-on",
+            vec![json!({
+                "id": "light-1",
+                "type": "light",
+                "on": {"on": true},
+                "dimming": {"brightness": 55.0}
+            })],
+        );
+    });
+    let outcome = execute_tool(
+        backend.as_ref(),
+        SET_LIGHT_TOOL,
+        &json!({
+            "id": "light-1",
+            "state": {"on": {"on": true}, "dimming": {"brightness": 55.0}},
+            "request_id": "req-123"
+        }),
+    );
+    emitter.join().expect("join emitter");
+    assert!(!outcome.is_error());
+    let value: Value = serde_json::from_str(outcome.content()).expect("outcome json");
+    let result = &value["result"];
+    assert_eq!(result["verified"], json!(true));
+    assert_eq!(result["status"], json!("applied_verified"));
+    assert_eq!(result["reason"], json!("confirmed"));
+    assert_eq!(
+        result["pre_state"],
+        json!({
+            "on": {"on": false},
+            "dimming": {"brightness": 20.0, "min_dim_level": 1.0},
+            "color_temperature": {
+                "mirek": 300,
+                "mirek_valid": true,
+                "mirek_schema": {"mirek_minimum": 153, "mirek_maximum": 500}
+            },
+            "color": {"xy": {"x": 0.3, "y": 0.4}, "gamut_type": "C"}
+        })
+    );
+    assert_eq!(
+        result["expected"],
+        json!({"on": {"on": true}, "dimming": {"brightness": 55.0}})
+    );
+    assert_eq!(
+        result["post_state"],
+        json!({
+            "on": {"on": true},
+            "dimming": {"brightness": 55.0, "min_dim_level": 1.0},
+            "color_temperature": {
+                "mirek": 300,
+                "mirek_valid": true,
+                "mirek_schema": {"mirek_minimum": 153, "mirek_maximum": 500}
+            },
+            "color": {"xy": {"x": 0.3, "y": 0.4}, "gamut_type": "C"}
+        })
+    );
+    assert_eq!(result["changed_fields"], json!(["dimming", "on"]));
+    assert_eq!(result["affected_light_ids"], json!(["light-1"]));
+    assert_eq!(result["skipped_light_ids"], json!([]));
+    assert_eq!(result["written_at"], json!("2020-01-01T12:34:56.789Z"));
+    assert_eq!(result["request_id"], json!("req-123"));
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn grouped_write_results_report_affected_and_skipped_member_light_ids() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+        light_json("light-2", "Lamp", true, 80.0),
+        room_with_lights_json("room-1", "Living Room", &["light-1", "light-2"]),
+        grouped_light_owned_json("grouped-1", "room", "room-1", true, 65.0),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("grouped put request", Duration::from_secs(2), || {
+            state_for_emitter.count_requests(
+                "PUT",
+                "/clip/v2/resource/grouped_light/grouped-1",
+            ) == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-grouped-dim",
+            vec![json!({
+                "id": "grouped-1",
+                "type": "grouped_light",
+                "dimming": {"brightness": 40.0}
+            })],
+        );
+    });
+    let results = backend
+        .set_targets(&[write_name(
+            "Living Room",
+            Some(TargetKind::Room),
+            LightState::new().with_dimming(DimmingState::new(40.0).expect("dimming")),
+        )])
+        .expect("set group");
+    emitter.join().expect("join emitter");
+    assert_eq!(results.len(), 1);
+    let result = &results[0];
+    assert!(result.verified());
+    assert_eq!(result.path(), WritePath::GroupedLight);
+    assert_eq!(result.status().as_str(), "applied_verified");
+    assert_eq!(result.reason().as_str(), "confirmed");
+    assert_eq!(result.affected_light_ids(), &["light-2".to_owned()]);
+    assert_eq!(result.skipped_light_ids(), &["light-1".to_owned()]);
+    assert_eq!(result.changed_fields(), &["dimming".to_owned()]);
+    assert!(result.written_at().is_some());
+    harness.shutdown().expect("shutdown");
     server.stop();
 }
 
@@ -2710,26 +2848,24 @@ fn recall_scene_unconfirmed_timeout_reports_observed_light_and_advisory_diagnost
         RECALL_SCENE_TOOL,
         &json!({"id": "scene-1", "recall": {"action": "active"}}),
     );
-    assert!(outcome.is_error());
+    assert!(!outcome.is_error());
     let value: Value = serde_json::from_str(outcome.content()).expect("outcome json");
-    assert_eq!(value["ok"], false);
-    assert_eq!(value["error"]["category"], "unconfirmed");
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["result"]["verified"], false);
+    assert_eq!(value["result"]["status"], "applied_unverified");
+    assert_eq!(value["result"]["results"][0]["resource_id"], "light-1");
+    assert_eq!(value["result"]["results"][0]["verified"], false);
+    assert_eq!(value["result"]["results"][0]["status"], "applied_unverified");
+    assert_eq!(value["result"]["results"][0]["reason"], "no_state_echo");
+    assert_eq!(value["result"]["results"][0]["observed"]["on"]["on"], false);
     assert_eq!(
-        value["error"]["message"],
-        "scene scene-1 recall was not confirmed for 1 of 1 lights"
-    );
-    assert_eq!(value["error"]["results"][0]["resource_id"], "light-1");
-    assert_eq!(value["error"]["results"][0]["verified"], false);
-    assert_eq!(value["error"]["results"][0]["observed"]["on"]["on"], false);
-    assert_eq!(
-        value["error"]["results"][0]["observed"]["dimming"]["brightness"],
+        value["result"]["results"][0]["observed"]["dimming"]["brightness"],
         20.0
     );
     assert_eq!(
-        value["error"]["diagnostics"],
+        value["result"]["diagnostics"],
         json!(["bridge reported communication issues"])
     );
-    assert!(!outcome.content().contains("55.0"));
     harness.shutdown().expect("shutdown");
     server.stop();
 }

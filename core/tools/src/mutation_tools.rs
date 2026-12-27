@@ -4,19 +4,19 @@ use libhue::state::{
     AlertState, ColorState, ColorTemperatureState, DimmingDelta, DimmingState, DynamicsState,
     EffectsState, GradientPoint, GradientState, SignalingState, XyColor,
 };
-use libhue::{GroupedLightState, LightState, ResourceId, ResourceType, SceneRecall};
+use libhue::{GroupedLightState, LightState, ResourceId, SceneRecall};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::arguments::{
     as_array, as_bool, as_f64, as_string, as_u16, as_u32, as_variant, id_field, join_path,
-    nested_object, object, reject_unknown_fields, required_field,
+    nested_object, object, optional_request_id, reject_unknown_fields, required_field,
 };
 use crate::backend::{
     BrightnessAdjustment, HueBackend, HueWriteResult, SceneRecallResult, TargetKind,
-    TargetSelector, TargetState, TargetWrite, TargetWriteResult, WritePath,
+    TargetSelector, TargetWrite, TargetWriteResult, WriteStatus,
 };
-use crate::outcome::{ToolFailure, serialize_payload};
+use crate::outcome::ToolFailure;
 use crate::schema::{
     ALERT_ACTION_VARIANTS, DELTA_ACTION_VARIANTS, EFFECT_VARIANTS, GRADIENT_MODE_VARIANTS,
     HUE_ADJUST_TOOL, HUE_SET_TOOL, MAX_SET_TARGETS, RECALL_ACTION_VARIANTS, RECALL_SCENE_TOOL,
@@ -56,42 +56,104 @@ const GROUPED_LIGHT_STATE_FIELDS: &[&str] = &[
     "signaling",
 ];
 
-#[derive(Serialize)]
-struct StateMutationPayload<'a, S: Serialize> {
-    resource_id: &'a ResourceId,
-    resource_type: ResourceType,
-    state: &'a S,
-    verified: bool,
-    observed: &'a Value,
+fn insert_string_list(map: &mut Map<String, Value>, key: &str, values: &[String]) {
+    map.insert(
+        key.to_owned(),
+        Value::Array(values.iter().cloned().map(Value::String).collect()),
+    );
 }
 
-#[derive(Serialize)]
-struct SceneRecallPayload<'a> {
-    resource_id: &'a ResourceId,
-    resource_type: ResourceType,
-    recall: &'a SceneRecall,
-    verified: bool,
-    results: Vec<Value>,
+fn aggregate_status(results: &[TargetWriteResult]) -> WriteStatus {
+    let active: Vec<&TargetWriteResult> = results.iter().filter(|item| !item.skipped()).collect();
+    let verified = active.iter().filter(|item| item.verified()).count();
+    if verified == active.len() {
+        WriteStatus::AppliedVerified
+    } else if verified == 0 {
+        WriteStatus::AppliedUnverified
+    } else {
+        WriteStatus::Partial
+    }
 }
 
-#[derive(Serialize)]
-struct SetTargetResultPayload<'a> {
-    resource_id: &'a ResourceId,
-    resource_type: ResourceType,
-    path: WritePath,
-    state: &'a TargetState,
-    verified: bool,
-    observed: &'a Value,
+fn target_result_json(result: &TargetWriteResult, include_state: bool) -> Value {
+    let mut map = Map::new();
+    map.insert(
+        "resource_id".to_owned(),
+        json!(result.resource_id().as_str()),
+    );
+    map.insert(
+        "resource_type".to_owned(),
+        json!(result.resource_type().as_str()),
+    );
+    map.insert("path".to_owned(), json!(result.path().as_str()));
+    map.insert("skipped".to_owned(), json!(result.skipped()));
+    if !result.skipped() {
+        map.insert("status".to_owned(), json!(result.status().as_str()));
+        map.insert("reason".to_owned(), json!(result.reason().as_str()));
+        if include_state {
+            if let Ok(state) = serde_json::to_value(result.state()) {
+                map.insert("state".to_owned(), state);
+            }
+        }
+        map.insert("verified".to_owned(), json!(result.verified()));
+    }
+    map.insert("observed".to_owned(), result.observed().clone());
+    map.insert("pre_state".to_owned(), result.pre_state().clone());
+    map.insert("expected".to_owned(), result.expected().clone());
+    map.insert("post_state".to_owned(), result.post_state().clone());
+    insert_string_list(&mut map, "changed_fields", result.changed_fields());
+    insert_string_list(
+        &mut map,
+        "affected_light_ids",
+        result.affected_light_ids(),
+    );
+    insert_string_list(&mut map, "skipped_light_ids", result.skipped_light_ids());
+    if let Some(written_at) = result.written_at() {
+        map.insert("written_at".to_owned(), json!(written_at));
+    }
+    if let Some(error) = result.error() {
+        map.insert(
+            "error".to_owned(),
+            json!({
+                "category": error.category().as_str(),
+                "message": error.context(),
+            }),
+        );
+    }
+    Value::Object(map)
 }
 
-#[derive(Serialize)]
-struct SetTargetsPayload<'a> {
-    results: Vec<SetTargetResultPayload<'a>>,
+fn scene_light_json(light: &crate::backend::SceneLightResult) -> Value {
+    let mut map = Map::new();
+    map.insert(
+        "resource_id".to_owned(),
+        json!(light.resource_id().as_str()),
+    );
+    map.insert("verified".to_owned(), json!(light.verified()));
+    map.insert("status".to_owned(), json!(light.status().as_str()));
+    map.insert("reason".to_owned(), json!(light.reason().as_str()));
+    map.insert("observed".to_owned(), light.observed().clone());
+    if let Some(error) = light.error() {
+        map.insert(
+            "error".to_owned(),
+            json!({
+                "category": error.category().as_str(),
+                "message": error.context(),
+            }),
+        );
+    }
+    Value::Object(map)
 }
 
-#[derive(Serialize)]
-struct AdjustTargetsPayload {
-    results: Vec<Value>,
+fn aggregate_scene_status(lights: &[crate::backend::SceneLightResult]) -> WriteStatus {
+    let verified = lights.iter().filter(|light| light.verified()).count();
+    if verified == lights.len() {
+        WriteStatus::AppliedVerified
+    } else if verified == 0 {
+        WriteStatus::AppliedUnverified
+    } else {
+        WriteStatus::Partial
+    }
 }
 
 pub(crate) fn dispatch(
@@ -111,28 +173,35 @@ pub(crate) fn dispatch(
 
 fn set_light(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
     let map = object(arguments)?;
-    reject_unknown_fields(map, &["id", STATE_ARGUMENT], "")?;
+    reject_unknown_fields(map, &["id", STATE_ARGUMENT, "request_id"], "")?;
     let id = id_field(map)?;
     let state = parse_light_state(required_field(map, STATE_ARGUMENT, "")?, STATE_ARGUMENT)?;
+    let request_id = optional_request_id(map)?;
     let result = backend.set_light(&id, &state).map_err(ToolFailure::hue)?;
-    write_payload(&result)
+    write_payload(&result, request_id)
 }
 
 fn set_group(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
     let map = object(arguments)?;
-    reject_unknown_fields(map, &["id", STATE_ARGUMENT], "")?;
+    reject_unknown_fields(map, &["id", STATE_ARGUMENT, "request_id"], "")?;
     let id = id_field(map)?;
     let state = parse_grouped_light_state(
         required_field(map, STATE_ARGUMENT, "")?,
         STATE_ARGUMENT,
     )?;
+    let request_id = optional_request_id(map)?;
     let result = backend.set_group(&id, &state).map_err(ToolFailure::hue)?;
-    write_payload(&result)
+    write_payload(&result, request_id)
 }
 
 fn set_targets(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
     let map = object(arguments)?;
-    reject_unknown_fields(map, &[TARGETS_ARGUMENT, DURATION_ARGUMENT], "")?;
+    reject_unknown_fields(
+        map,
+        &[TARGETS_ARGUMENT, DURATION_ARGUMENT, "request_id"],
+        "",
+    )?;
+    let request_id = optional_request_id(map)?;
     let target_values = as_array(
         required_field(map, TARGETS_ARGUMENT, "")?,
         TARGETS_ARGUMENT,
@@ -185,7 +254,7 @@ fn set_targets(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, Too
         writes.push(TargetWrite::new(selector, state));
     }
     let results = backend.set_targets(&writes).map_err(ToolFailure::hue)?;
-    set_targets_payload(&results)
+    set_targets_payload(&results, request_id)
 }
 
 fn adjust_brightness(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
@@ -198,9 +267,11 @@ fn adjust_brightness(backend: &dyn HueBackend, arguments: &Value) -> Result<Valu
             BRIGHTNESS_DELTA_ARGUMENT,
             DURATION_ARGUMENT,
             INCLUDE_OFF_ARGUMENT,
+            "request_id",
         ],
         "",
     )?;
+    let request_id = optional_request_id(map)?;
     let target_values = as_array(
         required_field(map, TARGETS_ARGUMENT, "")?,
         TARGETS_ARGUMENT,
@@ -267,76 +338,60 @@ fn adjust_brightness(backend: &dyn HueBackend, arguments: &Value) -> Result<Valu
     let results = backend
         .adjust_brightness(&targets, adjustment, duration, include_off)
         .map_err(ToolFailure::hue)?;
-    adjust_payload(&results)
+    adjust_payload(&results, request_id)
 }
 
-fn adjust_payload(results: &[TargetWriteResult]) -> Result<Value, ToolFailure> {
-    let failed = results
+fn adjust_payload(
+    results: &[TargetWriteResult],
+    request_id: Option<String>,
+) -> Result<Value, ToolFailure> {
+    let has_error = results
         .iter()
-        .filter(|result| !result.skipped() && !result.verified())
-        .count();
-    if failed == 0 {
-        let entries = results
+        .any(|result| !result.skipped() && result.error().is_some());
+    if !has_error {
+        let entries: Vec<Value> = results
             .iter()
-            .map(|result| {
-                if result.skipped() {
-                    json!({
-                        "resource_id": result.resource_id(),
-                        "resource_type": result.resource_type(),
-                        "path": result.path(),
-                        "skipped": true,
-                        "observed": result.observed(),
-                    })
-                } else {
-                    json!({
-                        "resource_id": result.resource_id(),
-                        "resource_type": result.resource_type(),
-                        "path": result.path(),
-                        "skipped": false,
-                        "state": result.state(),
-                        "verified": result.verified(),
-                        "observed": result.observed(),
-                    })
-                }
-            })
+            .map(|result| target_result_json(result, true))
             .collect();
-        return serialize_payload(&AdjustTargetsPayload { results: entries });
+        let verified = results
+            .iter()
+            .filter(|result| !result.skipped())
+            .all(TargetWriteResult::verified);
+        let mut map = Map::new();
+        map.insert("results".to_owned(), Value::Array(entries));
+        map.insert("verified".to_owned(), json!(verified));
+        map.insert("status".to_owned(), json!(aggregate_status(results).as_str()));
+        if !verified {
+            let diagnostics: Vec<String> = results
+                .iter()
+                .filter(|result| !result.skipped() && !result.verified())
+                .flat_map(|result| result.diagnostics().iter().cloned())
+                .collect();
+            if !diagnostics.is_empty() {
+                map.insert("diagnostics".to_owned(), json!(diagnostics));
+            }
+        }
+        if let Some(request_id) = request_id {
+            map.insert("request_id".to_owned(), json!(request_id));
+        }
+        return Ok(Value::Object(map));
     }
     let mut failure_results = Vec::with_capacity(results.len());
     let mut diagnostics = Vec::new();
     for result in results {
-        let mut value = json!({
-            "resource_id": result.resource_id(),
-            "resource_type": result.resource_type(),
-            "path": result.path().as_str(),
-            "skipped": result.skipped(),
-            "observed": result.observed(),
-        });
-        if !result.skipped() {
-            if let Some(map) = value.as_object_mut() {
-                map.insert("verified".to_owned(), json!(result.verified()));
-            }
-            if let Some(error) = result.error() {
-                if let Some(map) = value.as_object_mut() {
-                    map.insert(
-                        "error".to_owned(),
-                        json!({
-                            "category": error.category().as_str(),
-                            "message": error.context(),
-                        }),
-                    );
-                }
-            }
-            if !result.verified() {
-                diagnostics.extend(result.diagnostics().iter().cloned());
-            }
+        failure_results.push(target_result_json(result, false));
+        if !result.skipped() && !result.verified() {
+            diagnostics.extend(result.diagnostics().iter().cloned());
         }
-        failure_results.push(value);
     }
     let first_error = results
         .iter()
         .filter(|result| !result.skipped())
         .find_map(|result| result.error());
+    let failed = results
+        .iter()
+        .filter(|result| !result.skipped() && result.error().is_some())
+        .count();
     let (category, message) = match first_error {
         Some(error) => (
             error.category().as_str(),
@@ -359,7 +414,8 @@ fn adjust_payload(results: &[TargetWriteResult]) -> Result<Value, ToolFailure> {
         message,
         failure_results,
         diagnostics,
-    ))
+    )
+    .with_request_id(request_id))
 }
 
 fn selector_key(selector: &TargetSelector) -> String {
@@ -411,51 +467,49 @@ fn parse_target_selector(value: &Value, path: &str) -> Result<TargetSelector, To
     }
 }
 
-fn set_targets_payload(results: &[TargetWriteResult]) -> Result<Value, ToolFailure> {
-    if results.iter().all(TargetWriteResult::verified) {
-        let payload = SetTargetsPayload {
-            results: results
+fn set_targets_payload(
+    results: &[TargetWriteResult],
+    request_id: Option<String>,
+) -> Result<Value, ToolFailure> {
+    let has_error = results.iter().any(|result| result.error().is_some());
+    if !has_error {
+        let entries: Vec<Value> = results
+            .iter()
+            .map(|result| target_result_json(result, true))
+            .collect();
+        let verified = results.iter().all(TargetWriteResult::verified);
+        let mut map = Map::new();
+        map.insert("results".to_owned(), Value::Array(entries));
+        map.insert("verified".to_owned(), json!(verified));
+        map.insert("status".to_owned(), json!(aggregate_status(results).as_str()));
+        if !verified {
+            let diagnostics: Vec<String> = results
                 .iter()
-                .map(|result| SetTargetResultPayload {
-                    resource_id: result.resource_id(),
-                    resource_type: result.resource_type(),
-                    path: result.path(),
-                    state: result.state(),
-                    verified: result.verified(),
-                    observed: result.observed(),
-                })
-                .collect(),
-        };
-        return serialize_payload(&payload);
+                .filter(|result| !result.verified())
+                .flat_map(|result| result.diagnostics().iter().cloned())
+                .collect();
+            if !diagnostics.is_empty() {
+                map.insert("diagnostics".to_owned(), json!(diagnostics));
+            }
+        }
+        if let Some(request_id) = request_id {
+            map.insert("request_id".to_owned(), json!(request_id));
+        }
+        return Ok(Value::Object(map));
     }
-    let failed = results.iter().filter(|result| !result.verified()).count();
     let mut failure_results = Vec::with_capacity(results.len());
     let mut diagnostics = Vec::new();
     for result in results {
-        let mut value = json!({
-            "resource_id": result.resource_id(),
-            "resource_type": result.resource_type(),
-            "path": result.path().as_str(),
-            "verified": result.verified(),
-            "observed": result.observed(),
-        });
-        if let Some(error) = result.error() {
-            if let Some(map) = value.as_object_mut() {
-                map.insert(
-                    "error".to_owned(),
-                    json!({
-                        "category": error.category().as_str(),
-                        "message": error.context(),
-                    }),
-                );
-            }
-        }
+        failure_results.push(target_result_json(result, false));
         if !result.verified() {
             diagnostics.extend(result.diagnostics().iter().cloned());
         }
-        failure_results.push(value);
     }
     let first_error = results.iter().find_map(|result| result.error());
+    let failed = results
+        .iter()
+        .filter(|result| result.error().is_some())
+        .count();
     let (category, message) = match first_error {
         Some(error) => (
             error.category().as_str(),
@@ -478,65 +532,93 @@ fn set_targets_payload(results: &[TargetWriteResult]) -> Result<Value, ToolFailu
         message,
         failure_results,
         diagnostics,
-    ))
+    )
+    .with_request_id(request_id))
 }
 
-fn write_payload<S: Serialize>(result: &HueWriteResult<S>) -> Result<Value, ToolFailure> {
-    if !result.verified() {
-        let target = json!({
-            "resource_id": result.resource_id(),
-            "resource_type": result.resource_type(),
-            "verified": false,
-            "observed": result.observed(),
-        });
-        return Err(ToolFailure::unconfirmed(
-            format!(
-                "{} {} write was not confirmed",
-                result.resource_type(),
-                result.resource_id()
-            ),
-            vec![target],
-            result.diagnostics().to_vec(),
-        ));
+fn write_payload<S: Serialize>(
+    result: &HueWriteResult<S>,
+    request_id: Option<String>,
+) -> Result<Value, ToolFailure> {
+    let state = serde_json::to_value(result.state())
+        .map_err(|_| ToolFailure::internal("failed to encode tool result"))?;
+    let mut map = Map::new();
+    map.insert("resource_id".to_owned(), json!(result.resource_id().as_str()));
+    map.insert(
+        "resource_type".to_owned(),
+        json!(result.resource_type().as_str()),
+    );
+    map.insert("state".to_owned(), state);
+    map.insert("verified".to_owned(), json!(result.verified()));
+    map.insert("status".to_owned(), json!(result.status().as_str()));
+    map.insert("reason".to_owned(), json!(result.reason().as_str()));
+    map.insert("observed".to_owned(), result.observed().clone());
+    map.insert("pre_state".to_owned(), result.pre_state().clone());
+    map.insert("expected".to_owned(), result.expected().clone());
+    map.insert("post_state".to_owned(), result.post_state().clone());
+    insert_string_list(&mut map, "changed_fields", result.changed_fields());
+    insert_string_list(
+        &mut map,
+        "affected_light_ids",
+        result.affected_light_ids(),
+    );
+    insert_string_list(&mut map, "skipped_light_ids", result.skipped_light_ids());
+    if let Some(written_at) = result.written_at() {
+        map.insert("written_at".to_owned(), json!(written_at));
     }
-    serialize_payload(&StateMutationPayload {
-        resource_id: result.resource_id(),
-        resource_type: result.resource_type(),
-        state: result.state(),
-        verified: true,
-        observed: result.observed(),
-    })
+    if !result.verified() && !result.diagnostics().is_empty() {
+        map.insert("diagnostics".to_owned(), json!(result.diagnostics()));
+    }
+    if let Some(request_id) = request_id {
+        map.insert("request_id".to_owned(), json!(request_id));
+    }
+    Ok(Value::Object(map))
 }
 
 fn recall_scene(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
     let map = object(arguments)?;
-    reject_unknown_fields(map, &["id", RECALL_ARGUMENT], "")?;
+    reject_unknown_fields(map, &["id", RECALL_ARGUMENT, "request_id"], "")?;
     let id = id_field(map)?;
     let recall = parse_scene_recall(required_field(map, RECALL_ARGUMENT, "")?)?;
+    let request_id = optional_request_id(map)?;
     let result = backend.recall_scene(&id, &recall).map_err(ToolFailure::hue)?;
-    recall_payload(&result)
+    recall_payload(&result, request_id)
 }
 
-fn recall_payload(result: &SceneRecallResult) -> Result<Value, ToolFailure> {
-    if result.verified() {
-        let results = result
-            .lights()
-            .iter()
-            .map(|light| {
-                json!({
-                    "resource_id": light.resource_id(),
-                    "verified": light.verified(),
-                    "observed": light.observed(),
-                })
-            })
-            .collect();
-        return serialize_payload(&SceneRecallPayload {
-            resource_id: result.resource_id(),
-            resource_type: result.resource_type(),
-            recall: result.recall(),
-            verified: true,
-            results,
-        });
+fn recall_payload(
+    result: &SceneRecallResult,
+    request_id: Option<String>,
+) -> Result<Value, ToolFailure> {
+    let has_error = result.lights().iter().any(|light| light.error().is_some());
+    if !has_error {
+        let results: Vec<Value> = result.lights().iter().map(scene_light_json).collect();
+        let mut map = Map::new();
+        map.insert(
+            "resource_id".to_owned(),
+            json!(result.resource_id().as_str()),
+        );
+        map.insert(
+            "resource_type".to_owned(),
+            json!(result.resource_type().as_str()),
+        );
+        map.insert(
+            "recall".to_owned(),
+            serde_json::to_value(result.recall())
+                .map_err(|_| ToolFailure::internal("failed to encode tool result"))?,
+        );
+        map.insert("verified".to_owned(), json!(result.verified()));
+        map.insert(
+            "status".to_owned(),
+            json!(aggregate_scene_status(result.lights()).as_str()),
+        );
+        map.insert("results".to_owned(), Value::Array(results));
+        if !result.verified() && !result.diagnostics().is_empty() {
+            map.insert("diagnostics".to_owned(), json!(result.diagnostics()));
+        }
+        if let Some(request_id) = request_id {
+            map.insert("request_id".to_owned(), json!(request_id));
+        }
+        return Ok(Value::Object(map));
     }
     let failed = result
         .lights()
@@ -545,23 +627,7 @@ fn recall_payload(result: &SceneRecallResult) -> Result<Value, ToolFailure> {
         .count();
     let mut failure_results = Vec::with_capacity(result.lights().len());
     for light in result.lights() {
-        let mut value = json!({
-            "resource_id": light.resource_id(),
-            "verified": light.verified(),
-            "observed": light.observed(),
-        });
-        if let Some(error) = light.error() {
-            if let Some(map) = value.as_object_mut() {
-                map.insert(
-                    "error".to_owned(),
-                    json!({
-                        "category": error.category().as_str(),
-                        "message": error.context(),
-                    }),
-                );
-            }
-        }
-        failure_results.push(value);
+        failure_results.push(scene_light_json(light));
     }
     let first_error = result.lights().iter().find_map(|light| light.error());
     let (category, message) = match first_error {
@@ -583,12 +649,15 @@ fn recall_payload(result: &SceneRecallResult) -> Result<Value, ToolFailure> {
             ),
         ),
     };
-    Err(ToolFailure::with_results(
-        category,
-        message,
-        failure_results,
-        result.diagnostics().to_vec(),
-    ))
+    Err(
+        ToolFailure::with_results(
+            category,
+            message,
+            failure_results,
+            result.diagnostics().to_vec(),
+        )
+        .with_request_id(request_id),
+    )
 }
 
 fn parse_light_state(value: &Value, path: &str) -> Result<LightState, ToolFailure> {

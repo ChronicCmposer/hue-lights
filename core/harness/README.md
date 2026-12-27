@@ -230,7 +230,7 @@ single-threaded `HueService` that owns the async Hue client runtime.
 | `list_lights`, `list_groups`, `list_scenes` | Refreshes all resources when disconnected; then reads from the cache |
 | `get_light` | Uses the cache when connected and present; otherwise starts a live fetch and returns the fetched light or the fetch error |
 | `get_group` | Uses the cache when connected and present; otherwise refreshes all resources and reads the group |
-| `set_light`, `set_group` | Sends the Hue mutation without an optimistic cache update, then waits for the cache to match the requested fields from a confirming event, cached no-op match, or disconnected-listener live GET; returns `verified`, `observed`, and advisory diagnostics |
+| `set_light`, `set_group` | Sends the Hue mutation without an optimistic cache update, then waits for the cache to match the requested fields from a confirming event, cached no-op match, or disconnected-listener live GET; returns `verified`, `status`, `reason`, `pre_state`, `expected`, `post_state`, `changed_fields`, `affected_light_ids`, `skipped_light_ids`, `written_at`, `observed`, and advisory diagnostics |
 | `set_targets` | Resolves target selectors by explicit ID or case-insensitive exact name with optional kind; chooses one `grouped_light` PUT or member-light fan-out; sends sequential PUTs and waits for all confirmations under one shared deadline; returns per-target best-effort results with their `path` |
 | `adjust_brightness` | Resolves selectors, expands rooms and zones to member lights, reads each light's confirmed cached brightness, computes `factor` multiplication or signed `brightness_delta` addition, rounds to the nearest integer, clamps to 0–100, skips off lights unless `include_off` is set, and sends member-light PUTs through the sequential PUT and shared confirmation pipeline |
 | `recall_scene` | Derives expected member-light state from the scene's stored actions (with recall `dimming` overriding expected brightness), sends the recall mutation, confirms matching cached lights immediately or waits for confirming light events under the shared deadline, falls back to per-light live GETs when disconnected, and returns per-light verification and observations |
@@ -251,11 +251,17 @@ The write-confirmation timeout defaults to 1 second and can be injected through
 `HarnessOptions::with_write_confirmation_timeout` for tests. A write whose
 requested fields are already present in the cache confirms immediately. If the
 listener is disconnected after the PUT, the backend performs one live GET and
-reports the fresh observed state. When the timeout expires without a match, the
-backend returns `verified: false` with the current cached observed state and any
-redacted advisory bridge diagnostics; the tools layer converts that result to
-an `unconfirmed` error envelope. HTTP 2xx mutation responses that carry an
-`errors` array remain advisory successes instead of hard failures.
+reports the fresh observed state. The backend captures the pre-write state, the
+confirmation expectation, the post-verdict observed state, the expected keys
+that changed, affected and skipped member light IDs for grouped-light writes,
+and an injected-clock `written_at` timestamp. When the timeout expires without a
+match, the backend returns `verified: false`, `status: applied_unverified`,
+`reason: no_state_echo`, the current cached observed state, and any redacted
+advisory bridge diagnostics; the tools layer keeps that as an `ok: true` result.
+PUT rejection and transport errors keep `status: rejected` or
+`transport_error` with `http_error` or `transport_error` reasons and a failure
+envelope. HTTP 2xx mutation responses that carry an `errors` array remain
+advisory successes instead of hard failures.
 `recall_scene` uses the same confirmation timeout and live-GET fallback for each
 scene member light under one shared deadline. Confirmation ignores transient
 `alert`, `dynamics`, and `signaling` fields. A relative `dimming_delta` with

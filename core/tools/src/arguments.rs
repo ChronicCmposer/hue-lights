@@ -146,3 +146,25 @@ pub(crate) fn as_variant<T: Copy>(
 fn invalid_type(path: &str, expected: &str) -> ToolFailure {
     ToolFailure::validation(format!("argument {path} must be {expected}"))
 }
+
+pub(crate) fn optional_request_id(
+    map: &Map<String, Value>,
+) -> Result<Option<String>, ToolFailure> {
+    match map.get("request_id") {
+        None => Ok(None),
+        Some(value) => {
+            let text = as_string(value, "request_id")?;
+            if text.is_empty()
+                || text.len() > 128
+                || !text
+                    .chars()
+                    .all(|item| item.is_ascii_alphanumeric() || item == '_' || item == '-')
+            {
+                return Err(ToolFailure::validation(
+                    "argument request_id must be 1 to 128 characters of letters, digits, underscore, or hyphen",
+                ));
+            }
+            Ok(Some(text.to_owned()))
+        }
+    }
+}

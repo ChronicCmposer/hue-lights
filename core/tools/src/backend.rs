@@ -73,6 +73,15 @@ pub struct HueWriteResult<S> {
     verified: bool,
     observed: Value,
     diagnostics: Vec<String>,
+    status: WriteStatus,
+    reason: WriteReason,
+    pre_state: Value,
+    expected: Value,
+    post_state: Value,
+    changed_fields: Vec<String>,
+    affected_light_ids: Vec<String>,
+    skipped_light_ids: Vec<String>,
+    written_at: Option<String>,
 }
 
 impl<S> HueWriteResult<S> {
@@ -84,14 +93,68 @@ impl<S> HueWriteResult<S> {
         observed: Value,
         diagnostics: Vec<String>,
     ) -> Self {
+        let status = if verified {
+            WriteStatus::AppliedVerified
+        } else {
+            WriteStatus::AppliedUnverified
+        };
+        let reason = if verified {
+            WriteReason::Confirmed
+        } else {
+            WriteReason::NoStateEcho
+        };
         Self {
             resource_id,
             resource_type,
             state,
             verified,
-            observed,
+            observed: observed.clone(),
             diagnostics,
+            status,
+            reason,
+            pre_state: Value::Null,
+            expected: Value::Null,
+            post_state: observed,
+            changed_fields: Vec::new(),
+            affected_light_ids: Vec::new(),
+            skipped_light_ids: Vec::new(),
+            written_at: None,
         }
+    }
+
+    pub fn with_status_reason(mut self, status: WriteStatus, reason: WriteReason) -> Self {
+        self.status = status;
+        self.reason = reason;
+        self
+    }
+
+    pub fn with_states(
+        mut self,
+        pre_state: Value,
+        expected: Value,
+        post_state: Value,
+        changed_fields: Vec<String>,
+    ) -> Self {
+        self.pre_state = pre_state;
+        self.expected = expected;
+        self.post_state = post_state;
+        self.changed_fields = changed_fields;
+        self
+    }
+
+    pub fn with_light_ids(
+        mut self,
+        affected_light_ids: Vec<String>,
+        skipped_light_ids: Vec<String>,
+    ) -> Self {
+        self.affected_light_ids = affected_light_ids;
+        self.skipped_light_ids = skipped_light_ids;
+        self
+    }
+
+    pub fn with_written_at(mut self, written_at: impl Into<String>) -> Self {
+        self.written_at = Some(written_at.into());
+        self
     }
 
     pub fn resource_id(&self) -> &ResourceId {
@@ -116,6 +179,42 @@ impl<S> HueWriteResult<S> {
 
     pub fn diagnostics(&self) -> &[String] {
         &self.diagnostics
+    }
+
+    pub fn status(&self) -> WriteStatus {
+        self.status
+    }
+
+    pub fn reason(&self) -> WriteReason {
+        self.reason
+    }
+
+    pub fn pre_state(&self) -> &Value {
+        &self.pre_state
+    }
+
+    pub fn expected(&self) -> &Value {
+        &self.expected
+    }
+
+    pub fn post_state(&self) -> &Value {
+        &self.post_state
+    }
+
+    pub fn changed_fields(&self) -> &[String] {
+        &self.changed_fields
+    }
+
+    pub fn affected_light_ids(&self) -> &[String] {
+        &self.affected_light_ids
+    }
+
+    pub fn skipped_light_ids(&self) -> &[String] {
+        &self.skipped_light_ids
+    }
+
+    pub fn written_at(&self) -> Option<&str> {
+        self.written_at.as_deref()
     }
 }
 
@@ -210,6 +309,50 @@ pub enum BrightnessAdjustment {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+pub enum WriteStatus {
+    AppliedVerified,
+    AppliedUnverified,
+    Partial,
+    Rejected,
+    TransportError,
+}
+
+impl WriteStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AppliedVerified => "applied_verified",
+            Self::AppliedUnverified => "applied_unverified",
+            Self::Partial => "partial",
+            Self::Rejected => "rejected",
+            Self::TransportError => "transport_error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteReason {
+    Confirmed,
+    NoStateEcho,
+    VerificationDisabled,
+    HttpError,
+    TransportError,
+}
+
+impl WriteReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirmed => "confirmed",
+            Self::NoStateEcho => "no_state_echo",
+            Self::VerificationDisabled => "verification_disabled",
+            Self::HttpError => "http_error",
+            Self::TransportError => "transport_error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WritePath {
     GroupedLight,
     Lights,
@@ -250,6 +393,15 @@ pub struct TargetWriteResult {
     error: Option<HueError>,
     diagnostics: Vec<String>,
     skipped: bool,
+    status: WriteStatus,
+    reason: WriteReason,
+    pre_state: Value,
+    expected: Value,
+    post_state: Value,
+    changed_fields: Vec<String>,
+    affected_light_ids: Vec<String>,
+    skipped_light_ids: Vec<String>,
+    written_at: Option<String>,
 }
 
 impl TargetWriteResult {
@@ -264,21 +416,75 @@ impl TargetWriteResult {
         error: Option<HueError>,
         diagnostics: Vec<String>,
     ) -> Self {
+        let (status, reason) = if let Some(error) = &error {
+            match error.category().as_str() {
+                "http" => (WriteStatus::Rejected, WriteReason::HttpError),
+                _ => (WriteStatus::TransportError, WriteReason::TransportError),
+            }
+        } else if verified {
+            (WriteStatus::AppliedVerified, WriteReason::Confirmed)
+        } else {
+            (WriteStatus::AppliedUnverified, WriteReason::NoStateEcho)
+        };
         Self {
             resource_id,
             resource_type,
             path,
             state,
             verified,
-            observed,
+            observed: observed.clone(),
             error,
             diagnostics,
             skipped: false,
+            status,
+            reason,
+            pre_state: Value::Null,
+            expected: Value::Null,
+            post_state: observed,
+            changed_fields: Vec::new(),
+            affected_light_ids: Vec::new(),
+            skipped_light_ids: Vec::new(),
+            written_at: None,
         }
     }
 
     pub fn with_skipped(mut self) -> Self {
         self.skipped = true;
+        self
+    }
+
+    pub fn with_status_reason(mut self, status: WriteStatus, reason: WriteReason) -> Self {
+        self.status = status;
+        self.reason = reason;
+        self
+    }
+
+    pub fn with_states(
+        mut self,
+        pre_state: Value,
+        expected: Value,
+        post_state: Value,
+        changed_fields: Vec<String>,
+    ) -> Self {
+        self.pre_state = pre_state;
+        self.expected = expected;
+        self.post_state = post_state;
+        self.changed_fields = changed_fields;
+        self
+    }
+
+    pub fn with_light_ids(
+        mut self,
+        affected_light_ids: Vec<String>,
+        skipped_light_ids: Vec<String>,
+    ) -> Self {
+        self.affected_light_ids = affected_light_ids;
+        self.skipped_light_ids = skipped_light_ids;
+        self
+    }
+
+    pub fn with_written_at(mut self, written_at: impl Into<String>) -> Self {
+        self.written_at = Some(written_at.into());
         self
     }
 
@@ -317,6 +523,42 @@ impl TargetWriteResult {
     pub fn skipped(&self) -> bool {
         self.skipped
     }
+
+    pub fn status(&self) -> WriteStatus {
+        self.status
+    }
+
+    pub fn reason(&self) -> WriteReason {
+        self.reason
+    }
+
+    pub fn pre_state(&self) -> &Value {
+        &self.pre_state
+    }
+
+    pub fn expected(&self) -> &Value {
+        &self.expected
+    }
+
+    pub fn post_state(&self) -> &Value {
+        &self.post_state
+    }
+
+    pub fn changed_fields(&self) -> &[String] {
+        &self.changed_fields
+    }
+
+    pub fn affected_light_ids(&self) -> &[String] {
+        &self.affected_light_ids
+    }
+
+    pub fn skipped_light_ids(&self) -> &[String] {
+        &self.skipped_light_ids
+    }
+
+    pub fn written_at(&self) -> Option<&str> {
+        self.written_at.as_deref()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -325,6 +567,8 @@ pub struct SceneLightResult {
     verified: bool,
     observed: Value,
     error: Option<HueError>,
+    status: WriteStatus,
+    reason: WriteReason,
 }
 
 impl SceneLightResult {
@@ -334,12 +578,30 @@ impl SceneLightResult {
         observed: Value,
         error: Option<HueError>,
     ) -> Self {
+        let (status, reason) = if let Some(error) = &error {
+            match error.category().as_str() {
+                "http" => (WriteStatus::Rejected, WriteReason::HttpError),
+                _ => (WriteStatus::TransportError, WriteReason::TransportError),
+            }
+        } else if verified {
+            (WriteStatus::AppliedVerified, WriteReason::Confirmed)
+        } else {
+            (WriteStatus::AppliedUnverified, WriteReason::NoStateEcho)
+        };
         Self {
             resource_id,
             verified,
             observed,
             error,
+            status,
+            reason,
         }
+    }
+
+    pub fn with_status_reason(mut self, status: WriteStatus, reason: WriteReason) -> Self {
+        self.status = status;
+        self.reason = reason;
+        self
     }
 
     pub fn resource_id(&self) -> &ResourceId {
@@ -356,6 +618,14 @@ impl SceneLightResult {
 
     pub fn error(&self) -> Option<&HueError> {
         self.error.as_ref()
+    }
+
+    pub fn status(&self) -> WriteStatus {
+        self.status
+    }
+
+    pub fn reason(&self) -> WriteReason {
+        self.reason
     }
 }
 

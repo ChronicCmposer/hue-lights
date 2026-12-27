@@ -31,6 +31,7 @@ pub(crate) struct ToolFailure {
     message: String,
     results: Option<Vec<Value>>,
     diagnostics: Option<Vec<String>>,
+    request_id: Option<String>,
 }
 
 impl ToolFailure {
@@ -40,6 +41,7 @@ impl ToolFailure {
             message,
             results: None,
             diagnostics: None,
+            request_id: None,
         }
     }
 
@@ -55,14 +57,6 @@ impl ToolFailure {
         Self::plain(error.category().as_str(), error.context().to_owned())
     }
 
-    pub(crate) fn unconfirmed(
-        message: impl Into<String>,
-        results: Vec<Value>,
-        diagnostics: Vec<String>,
-    ) -> Self {
-        Self::with_results("unconfirmed", message, results, diagnostics)
-    }
-
     pub(crate) fn with_results(
         category: &'static str,
         message: impl Into<String>,
@@ -74,7 +68,13 @@ impl ToolFailure {
             message: message.into(),
             results: Some(results),
             diagnostics: Some(diagnostics),
+            request_id: None,
         }
+    }
+
+    pub(crate) fn with_request_id(mut self, request_id: Option<String>) -> Self {
+        self.request_id = request_id;
+        self
     }
 
     pub(crate) fn internal(message: impl Into<String>) -> Self {
@@ -101,7 +101,7 @@ pub(crate) fn success_outcome(result: Value) -> ToolOutcome {
 
 pub(crate) fn failure_outcome(failure: ToolFailure) -> ToolOutcome {
     let category = failure.category;
-    let error = match (failure.results, failure.diagnostics) {
+    let mut error = match (failure.results, failure.diagnostics) {
         (Some(results), Some(diagnostics)) => json!({
             "category": category,
             "message": failure.message,
@@ -113,6 +113,11 @@ pub(crate) fn failure_outcome(failure: ToolFailure) -> ToolOutcome {
             "message": failure.message,
         }),
     };
+    if let Some(request_id) = failure.request_id {
+        if let Some(map) = error.as_object_mut() {
+            map.insert("request_id".to_owned(), Value::String(request_id));
+        }
+    }
     let envelope = json!({
         "ok": false,
         "error": error,

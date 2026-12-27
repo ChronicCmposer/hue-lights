@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use hue_tools::{
     BrightnessAdjustment, HueBackend, HueReadResult, HueReadSource, HueResult, HueWriteResult,
     SceneLightResult, SceneRecallResult, TargetKind, TargetSelector, TargetState, TargetWrite,
-    TargetWriteResult, WritePath,
+    TargetWriteResult, WritePath, WriteReason, WriteStatus,
 };
 use libhue::state::{BRIGHTNESS_MAX, BRIGHTNESS_MIN, DimmingState, DynamicsState};
 use libhue::{
@@ -151,6 +151,51 @@ fn matches_requested(observed: &Map<String, Value>, requested: &Map<String, Valu
             .get(name)
             .is_some_and(|actual| values_match(actual, expected))
     })
+}
+
+fn value_from_map(map: Option<&Map<String, Value>>) -> Value {
+    map.map(|fields| Value::Object(fields.clone()))
+        .unwrap_or(Value::Null)
+}
+
+fn field_value<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
+    value.as_object().and_then(|map| map.get(name))
+}
+
+fn changed_fields(pre: &Value, post: &Value, expected: &Value) -> Vec<String> {
+    let Some(expected_map) = expected.as_object() else {
+        return Vec::new();
+    };
+    let mut names: Vec<&String> = expected_map.keys().collect();
+    names.sort();
+    names
+        .into_iter()
+        .filter(|name| {
+            let before = field_value(pre, name);
+            let after = field_value(post, name);
+            match (before, after) {
+                (Some(left), Some(right)) => !values_match(left, right),
+                (None, Some(_)) => true,
+                _ => false,
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+fn error_status_reason(error: &HueError) -> (WriteStatus, WriteReason) {
+    match error.category().as_str() {
+        "http" => (WriteStatus::Rejected, WriteReason::HttpError),
+        _ => (WriteStatus::TransportError, WriteReason::TransportError),
+    }
+}
+
+fn verified_status_reason(verified: bool) -> (WriteStatus, WriteReason) {
+    if verified {
+        (WriteStatus::AppliedVerified, WriteReason::Confirmed)
+    } else {
+        (WriteStatus::AppliedUnverified, WriteReason::NoStateEcho)
+    }
 }
 
 fn expected_dimming_brightness(
@@ -370,6 +415,8 @@ enum WritePlan {
     Grouped {
         grouped_light_id: ResourceId,
         state: GroupedLightState,
+        affected_light_ids: Vec<String>,
+        skipped_light_ids: Vec<String>,
     },
     Skipped {
         id: ResourceId,
@@ -393,6 +440,15 @@ struct WorkingResult {
     error: Option<HueError>,
     diagnostics: Vec<String>,
     skipped: bool,
+    status: WriteStatus,
+    reason: WriteReason,
+    pre_state: Value,
+    expected: Value,
+    post_state: Value,
+    changed_fields: Vec<String>,
+    affected_light_ids: Vec<String>,
+    skipped_light_ids: Vec<String>,
+    written_at: Option<String>,
 }
 
 fn adjusted_brightness(current: f64, adjustment: BrightnessAdjustment) -> f64 {
@@ -696,9 +752,21 @@ impl HueStoreBackend {
                                 HueError::validation("duplicate target: grouped_light"),
                             ));
                         }
+                        let mut affected_light_ids = Vec::new();
+                        let mut skipped_light_ids = Vec::new();
+                        for member in &members {
+                            let member_id = member.id().as_str().to_owned();
+                            if member.on().on() {
+                                affected_light_ids.push(member_id);
+                            } else {
+                                skipped_light_ids.push(member_id);
+                            }
+                        }
                         plans.push(WritePlan::Grouped {
                             grouped_light_id: id,
                             state: grouped_state,
+                            affected_light_ids,
+                            skipped_light_ids,
                         });
                     } else {
                         if members.is_empty() {
@@ -891,6 +959,40 @@ impl HueStoreBackend {
             .collect()
     }
 
+    fn grouped_light_members(&self, grouped_light_id: &ResourceId) -> (Vec<String>, Vec<String>) {
+        let collected = self.store.select(|state| -> HueResult<(Vec<String>, Vec<String>)> {
+            let groups = state.groups()?;
+            let lights = state.lights()?;
+            let by_id: BTreeMap<ResourceId, LightResource> = lights
+                .into_iter()
+                .map(|light| (light.id().clone(), light))
+                .collect();
+            let mut affected = Vec::new();
+            let mut skipped = Vec::new();
+            for group in groups {
+                let Some(grouped) = group.grouped_light() else {
+                    continue;
+                };
+                if grouped.id() != grouped_light_id {
+                    continue;
+                }
+                for member_id in group.child_light_ids() {
+                    let Some(light) = by_id.get(member_id) else {
+                        continue;
+                    };
+                    if light.on().on() {
+                        affected.push(member_id.as_str().to_owned());
+                    } else {
+                        skipped.push(member_id.as_str().to_owned());
+                    }
+                }
+                break;
+            }
+            Ok((affected, skipped))
+        });
+        collected.unwrap_or_default()
+    }
+
     fn execute_plans(&self, plans: Vec<WritePlan>) -> HueResult<Vec<TargetWriteResult>> {
         let target_count = plans.len();
         let put_count = plans
@@ -906,21 +1008,33 @@ impl HueStoreBackend {
                     let key = ResourceKey::new(ResourceType::Light.as_str(), id.clone());
                     let observed = self.current_observed(&key);
                     results.push(WorkingResult {
-                        resource_id: id,
+                        resource_id: id.clone(),
                         resource_type: ResourceType::Light,
                         path: WritePath::Lights,
                         state: TargetState::Light(state),
                         verified: false,
-                        observed,
+                        observed: observed.clone(),
                         error: None,
                         diagnostics: Vec::new(),
                         skipped: true,
+                        status: WriteStatus::AppliedUnverified,
+                        reason: WriteReason::NoStateEcho,
+                        pre_state: observed.clone(),
+                        expected: Value::Null,
+                        post_state: observed,
+                        changed_fields: Vec::new(),
+                        affected_light_ids: Vec::new(),
+                        skipped_light_ids: vec![id.as_str().to_owned()],
+                        written_at: None,
                     });
                 }
                 WritePlan::Light { id, state } => {
                     let key = ResourceKey::new(ResourceType::Light.as_str(), id.clone());
                     let pre_write = self.current_observed_map(&key);
+                    let pre_state = value_from_map(pre_write.as_ref());
                     let requested = confirmation_fields(&state, pre_write.as_ref())?;
+                    let expected = Value::Object(requested.clone());
+                    let affected = vec![id.as_str().to_owned()];
                     match self.service.set_light(id.clone(), state.clone()) {
                         Ok(result) => {
                             let diagnostics = result.diagnostics().to_vec();
@@ -938,6 +1052,15 @@ impl HueStoreBackend {
                                 error: None,
                                 diagnostics,
                                 skipped: false,
+                                status: WriteStatus::AppliedUnverified,
+                                reason: WriteReason::NoStateEcho,
+                                pre_state,
+                                expected,
+                                post_state: Value::Null,
+                                changed_fields: Vec::new(),
+                                affected_light_ids: affected,
+                                skipped_light_ids: Vec::new(),
+                                written_at: None,
                             });
                             pending.push(PendingWrite {
                                 index,
@@ -947,16 +1070,27 @@ impl HueStoreBackend {
                         }
                         Err(error) => {
                             let observed = self.current_observed(&key);
+                            let (status, reason) = error_status_reason(&error);
+                            let diff = changed_fields(&pre_state, &observed, &expected);
                             results.push(WorkingResult {
                                 resource_id: id,
                                 resource_type: ResourceType::Light,
                                 path: WritePath::Lights,
                                 state: TargetState::Light(state),
                                 verified: false,
-                                observed,
+                                observed: observed.clone(),
                                 error: Some(error),
                                 diagnostics: Vec::new(),
                                 skipped: false,
+                                status,
+                                reason,
+                                pre_state,
+                                expected,
+                                post_state: observed,
+                                changed_fields: diff,
+                                affected_light_ids: Vec::new(),
+                                skipped_light_ids: Vec::new(),
+                                written_at: None,
                             });
                         }
                     }
@@ -964,13 +1098,17 @@ impl HueStoreBackend {
                 WritePlan::Grouped {
                     grouped_light_id,
                     state,
+                    affected_light_ids,
+                    skipped_light_ids,
                 } => {
                     let key = ResourceKey::new(
                         ResourceType::GroupedLight.as_str(),
                         grouped_light_id.clone(),
                     );
                     let pre_write = self.current_observed_map(&key);
+                    let pre_state = value_from_map(pre_write.as_ref());
                     let requested = confirmation_fields(&state, pre_write.as_ref())?;
+                    let expected = Value::Object(requested.clone());
                     match self
                         .service
                         .set_group(grouped_light_id.clone(), state.clone())
@@ -991,6 +1129,15 @@ impl HueStoreBackend {
                                 error: None,
                                 diagnostics,
                                 skipped: false,
+                                status: WriteStatus::AppliedUnverified,
+                                reason: WriteReason::NoStateEcho,
+                                pre_state,
+                                expected,
+                                post_state: Value::Null,
+                                changed_fields: Vec::new(),
+                                affected_light_ids,
+                                skipped_light_ids,
+                                written_at: None,
                             });
                             pending.push(PendingWrite {
                                 index,
@@ -1000,16 +1147,27 @@ impl HueStoreBackend {
                         }
                         Err(error) => {
                             let observed = self.current_observed(&key);
+                            let (status, reason) = error_status_reason(&error);
+                            let diff = changed_fields(&pre_state, &observed, &expected);
                             results.push(WorkingResult {
                                 resource_id: grouped_light_id,
                                 resource_type: ResourceType::GroupedLight,
                                 path: WritePath::GroupedLight,
                                 state: TargetState::Grouped(state),
                                 verified: false,
-                                observed,
+                                observed: observed.clone(),
                                 error: Some(error),
                                 diagnostics: Vec::new(),
                                 skipped: false,
+                                status,
+                                reason,
+                                pre_state,
+                                expected,
+                                post_state: observed,
+                                changed_fields: diff,
+                                affected_light_ids,
+                                skipped_light_ids,
+                                written_at: None,
                             });
                         }
                     }
@@ -1017,7 +1175,14 @@ impl HueStoreBackend {
             }
         }
         if put_count > 0 {
-            self.mark_accept();
+            let accepted_at = self.store.now();
+            let written_at = crate::state_log::format_timestamp(accepted_at);
+            self.call_metrics.mark_accept(accepted_at);
+            for result in &mut results {
+                if !result.skipped {
+                    result.written_at = Some(written_at.clone());
+                }
+            }
         }
         if !pending.is_empty() {
             let started = Instant::now();
@@ -1069,8 +1234,23 @@ impl HueStoreBackend {
         }
         Ok(results
             .into_iter()
-            .map(|result| {
+            .map(|mut result| {
                 let skipped = result.skipped;
+                if !skipped {
+                    result.post_state = result.observed.clone();
+                    result.changed_fields =
+                        changed_fields(&result.pre_state, &result.post_state, &result.expected);
+                    if let Some(error) = &result.error {
+                        let (status, reason) = error_status_reason(error);
+                        result.status = status;
+                        result.reason = reason;
+                    } else {
+                        let (status, reason) = verified_status_reason(result.verified);
+                        result.status = status;
+                        result.reason = reason;
+                    }
+                }
+                let written_at = result.written_at;
                 let built = TargetWriteResult::new(
                     result.resource_id,
                     result.resource_type,
@@ -1080,7 +1260,20 @@ impl HueStoreBackend {
                     result.observed,
                     result.error,
                     result.diagnostics,
-                );
+                )
+                .with_status_reason(result.status, result.reason)
+                .with_states(
+                    result.pre_state,
+                    result.expected,
+                    result.post_state,
+                    result.changed_fields,
+                )
+                .with_light_ids(result.affected_light_ids, result.skipped_light_ids);
+                let built = if let Some(written_at) = written_at {
+                    built.with_written_at(written_at)
+                } else {
+                    built
+                };
                 if skipped {
                     built.with_skipped()
                 } else {
@@ -1198,14 +1391,20 @@ impl HueBackend for HueStoreBackend {
     ) -> HueResult<HueWriteResult<LightState>> {
         let key = ResourceKey::new(ResourceType::Light.as_str(), id.clone());
         let pre_write = self.current_observed_map(&key);
+        let pre_state = value_from_map(pre_write.as_ref());
         let requested = confirmation_fields(state, pre_write.as_ref())?;
+        let expected = Value::Object(requested.clone());
         self.call_metrics.set_counts(1, 1);
         let result = self.service.set_light(id.clone(), state.clone());
-        self.mark_accept();
+        let accepted_at = self.store.now();
+        let written_at = crate::state_log::format_timestamp(accepted_at);
+        self.call_metrics.mark_accept(accepted_at);
         let result = result?;
         let confirmation = self.confirm_write(&key, &requested);
         self.mark_event();
         let (verified, observed) = confirmation?;
+        let (status, reason) = verified_status_reason(verified);
+        let changed = changed_fields(&pre_state, &observed, &expected);
         let diagnostics = result.diagnostics().to_vec();
         let resource_id = result.resource_id().clone();
         let resource_type = result.resource_type();
@@ -1215,9 +1414,13 @@ impl HueBackend for HueStoreBackend {
             resource_type,
             applied,
             verified,
-            observed,
+            observed.clone(),
             diagnostics,
-        ))
+        )
+        .with_status_reason(status, reason)
+        .with_states(pre_state, expected, observed, changed)
+        .with_light_ids(vec![id.as_str().to_owned()], Vec::new())
+        .with_written_at(written_at))
     }
 
     fn set_group(
@@ -1230,16 +1433,23 @@ impl HueBackend for HueStoreBackend {
             grouped_light_id.clone(),
         );
         let pre_write = self.current_observed_map(&key);
+        let pre_state = value_from_map(pre_write.as_ref());
         let requested = confirmation_fields(state, pre_write.as_ref())?;
+        let expected = Value::Object(requested.clone());
         self.call_metrics.set_counts(1, 1);
         let result = self
             .service
             .set_group(grouped_light_id.clone(), state.clone());
-        self.mark_accept();
+        let accepted_at = self.store.now();
+        let written_at = crate::state_log::format_timestamp(accepted_at);
+        self.call_metrics.mark_accept(accepted_at);
         let result = result?;
         let confirmation = self.confirm_write(&key, &requested);
         self.mark_event();
         let (verified, observed) = confirmation?;
+        let (status, reason) = verified_status_reason(verified);
+        let changed = changed_fields(&pre_state, &observed, &expected);
+        let (affected, skipped) = self.grouped_light_members(grouped_light_id);
         let diagnostics = result.diagnostics().to_vec();
         let resource_id = result.resource_id().clone();
         let resource_type = result.resource_type();
@@ -1249,9 +1459,13 @@ impl HueBackend for HueStoreBackend {
             resource_type,
             applied,
             verified,
-            observed,
+            observed.clone(),
             diagnostics,
-        ))
+        )
+        .with_status_reason(status, reason)
+        .with_states(pre_state, expected, observed, changed)
+        .with_light_ids(affected, skipped)
+        .with_written_at(written_at))
     }
 
     fn set_targets(&self, targets: &[TargetWrite]) -> HueResult<Vec<TargetWriteResult>> {

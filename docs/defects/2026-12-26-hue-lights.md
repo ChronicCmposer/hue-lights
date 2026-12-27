@@ -422,3 +422,23 @@ No other defects found. Checked all changed files for comments in Starlark, Rust
 - Evidence: Added seven hermetic `//core/harness:backend_test` regressions that failed before the fix: derived `dimming_delta` `up` and clamped `down`, `stop` without a brightness event, transient-only `alert`/`dynamics`/`signaling`, `set_group` derived delta, and light and grouped composite `set_targets` derived deltas. All seven pass after the fix, along with the full `backend_test`, `store_test`, `e2e_test`, `read_tools_test`, and `mutation_tools_test` targets.
 - Description: Literal light and group writes and composite writes that requested relative `dimming_delta` or transient `alert`/`signaling` fields timed out as `unconfirmed` even when the bridge accepted the PUT, because confirmation matched only persisted cached state.
 - Resolution or next step: Fixed in `core/harness/src/backend.rs`. Confirmation fields now omit transient `alert`, `dynamics`, and `signaling`; `dimming_delta` with action `up` or `down` and an explicit `brightness_delta` is converted to expected absolute `dimming.brightness` from the pre-write cached brightness, clamped to 0–100; `stop` and omitted `brightness_delta` are treated as transient. A write whose remaining confirmation fields are empty confirms once the PUT is accepted and the resource exists in the cache. README and plan known-limitations notes updated.
+
+## Phase F1 — Write outcome taxonomy and explicit write state — 2026-12-27
+
+### F1-01
+- Severity: Medium
+- Category: Metrics / injected clock consumption
+- Status: fixed
+- Evidence: Adding a separate `store.now_timestamp()` call for `written_at` consumed an extra `SequenceClock` tick in `//core/harness:backend_test`, shifting `accept_ms`, `event_ms`, and `total_ms` expectations and leaving skipped `hue_adjust` total time at `0` instead of `300`. `set_light`, `set_group`, and `execute_plans` now read the injected clock once for the accept timestamp and reuse `format_timestamp` for `written_at`; skipped-only plans do not read the clock. `tool_metrics_records_single_write_phases_from_injected_clock`, `tool_metrics_records_composite_target_and_put_counts`, and `tool_metrics_records_skipped_adjust_target_without_put` pass.
+- Description: The first implementation consumed an additional clock sample for `written_at`, making phase timings non-deterministic against the existing ordered clock fixtures.
+- Resolution or next step: Fixed by reusing the accept clock read for `written_at` and skipping the clock read when no PUT is issued; existing metrics regressions pass.
+
+### F1-02
+- Severity: Low
+- Category: Result reporting / grouped target error path
+- Status: fixed
+- Evidence: Review found the grouped-write PUT error branch of `execute_plans` discarded the `affected_light_ids` and `skipped_light_ids` computed by `build_plans`, returning empty arrays for a rejected grouped-light write. The branch now carries both lists; `bazel build //core/... --jobs=1` and `//core/harness:backend_test` plus `//core/tools:mutation_tools_test` pass.
+- Description: Rejected grouped-light writes omitted the member light IDs that the success path reports.
+- Resolution or next step: Fixed by moving the computed member lists into the error result alongside the other state fields.
+
+No other defects found. Checked write status and reason mapping, accepted-unverified `ok: true` behavior, PUT rejection and transport error envelopes, pre/expected/post state capture and changed-field calculation, grouped member affected/skipped IDs, harness-clock `written_at`, `request_id` validation and echo without rejected-value echo, recall per-light status/reason, secret handling, comment-free sources, ownership and modes (`999:992`, files `0660`), focused build and seven-target test/lint run. Review identified F1-01 and F1-02, both fixed; no open Critical or High defect. Phase F1 gate: passed.

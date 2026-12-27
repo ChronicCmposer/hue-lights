@@ -9,8 +9,9 @@ implements `HueBackend` over its own cache, live client, and error mapping.
 
 | Item | Role |
 | --- | --- |
-| `HueBackend`, `HueResult`, `HueWriteResult` | Object-safe synchronous backend trait implemented by the host, plus the confirmed-write result type |
-| `SceneRecallResult`, `SceneLightResult` | Event-confirmed scene recall result with per-light verification, observations, errors, and advisory diagnostics |
+| `HueBackend`, `HueResult`, `HueWriteResult` | Object-safe synchronous backend trait implemented by the host, plus the write result type with status, reason, pre/expected/post state, changed fields, affected/skipped light IDs, and `written_at` |
+| `WriteStatus`, `WriteReason` | Stable per-target write outcomes (`applied_verified`, `applied_unverified`, `partial`, `rejected`, `transport_error`) and reason codes (`confirmed`, `no_state_echo`, `verification_disabled`, `http_error`, `transport_error`) |
+| `SceneRecallResult`, `SceneLightResult` | Event-confirmed scene recall result with per-light verification, status, reason, observations, errors, and advisory diagnostics |
 | `HueReadResult`, `HueReadSource` | Read value plus freshness metadata: `source` (`cache` or `live`) and `as_of` snapshot timestamp |
 | `TargetKind`, `TargetSelector`, `TargetWrite`, `TargetState`, `TargetWriteResult`, `WritePath` | Composite write inputs and per-target results for `set_targets` and `adjust_brightness`; results expose `skipped()` |
 | `BrightnessAdjustment` | Relative brightness input for `adjust_brightness`: `Factor(f64)` or `Delta(f64)` |
@@ -33,9 +34,11 @@ Every outcome is a JSON string in one of two shapes:
 - Failure: `{"ok":false,"error":{"category":"<category>","message":"<message>"}}`
   with `is_error() == true`.
 - Per-target write failure:
-  `{"ok":false,"error":{"category":"<category>","message":"...","results":[{...}],"diagnostics":["..."]}}`
-  with `is_error() == true`. The category is `unconfirmed` when no target had
-  an error or the first failed target's error category when one did.
+  `{"ok":false,"error":{"category":"<category>","message":"...","results":[{...}],"diagnostics":["..."],"request_id":"..."}}`
+  with `is_error() == true`. The category is the first failed target's error
+  category. A write whose PUTs were accepted but not echoed is not a failure:
+  it returns `ok: true` with `verified: false` and per-target `status` and
+  `reason` values (see below).
 
 Every read success `result` also carries `source` and `as_of` beside its
 payload. `source` is `"cache"` when the host served the read from its cache and
@@ -48,38 +51,54 @@ argument; unknown arguments such as it are rejected as `validation` errors.
 
 Error categories are `validation` for argument and schema failures,
 `unknown_tool` for an unknown tool name, `internal` for result-encoding
-failures, `unconfirmed` when a write times out awaiting confirmation, and the
-`libhue::ErrorCategory` strings `config`, `tls`, `timeout`, `http`,
-`discovery`, `protocol`, and `not_found` when a backend call fails.
+failures, `unconfirmed` when a backend call reports that category, and the
+`libhue::ErrorCategory` strings `config`, `tls`, `timeout`, `http`, `discovery`,
+`protocol`, and `not_found` when a backend call fails.
+
+Write results carry `verified`, `status`, `reason`, `pre_state`, `expected`,
+`post_state`, `changed_fields`, `affected_light_ids`, `skipped_light_ids`,
+`observed`, and `written_at`. `status` is `applied_verified` when the write was
+confirmed, `applied_unverified` when the bridge accepted the PUT but no
+confirming echo arrived, `rejected` when the bridge rejected the PUT,
+`transport_error` when the request failed in transport, and `partial` on a
+multi-target result that mixes confirmed and unconfirmed targets. `pre_state` is
+the cached state before the write, `expected` is the confirmation expectation,
+and `post_state` is the state observed at the verdict. `changed_fields` lists
+the expected keys whose post-write value differs from `pre_state`.
+`affected_light_ids` and `skipped_light_ids` describe member lights for a
+grouped-light write (off members are skipped by the bridge) or the written light
+and skipped off lights for `hue_adjust`. `written_at` is the harness-clock
+accept timestamp formatted as `YYYY-MM-DDTHH:MM:SS.mmmZ`. Write tools also
+accept an optional `request_id` (1 to 128 characters of letters, digits,
+underscore, or hyphen) and echo it at the top level of the result or error
+object.
 
 `hue_set_light` and `hue_set_group` return one result with `resource_id`,
-`resource_type`, `verified: false`, and the currently `observed` state when
-confirmation fails. `hue_set` returns one result per target: each has
-`resource_id`, `resource_type`, `path` (`"grouped_light"` or `"lights"`),
-`verified`, and `observed`, and a target whose PUT failed also has
-`error: {"category": "...", "message": "..."}`. The top-level `diagnostics`
-array carries redacted advisory bridge messages from unverified targets.
-Success `hue_set` results include each target's `state` beside those fields;
-failure results omit `state`. Rejected requested values and secrets are never
-echoed in the failure envelope.
+`resource_type`, `state`, `verified`, `status`, `reason`, `observed`, the state
+fields above, and advisory `diagnostics` only when the write is unverified.
+`hue_set` returns one result per target: each has `resource_id`,
+`resource_type`, `path` (`"grouped_light"` or `"lights"`), `skipped`, `status`,
+`reason`, `verified` (non-skipped), `observed`, the state fields, and `state` on
+success; a target whose PUT failed also has
+`error: {"category": "...", "message": "..."}` and omits `state`. Success
+results include top-level `verified` and `status`; unverified targets add
+`diagnostics`. Rejected requested values and secrets are never echoed in the
+failure envelope.
 
-`hue_adjust` returns one result per resolved light. Adjusted results have
-`resource_id`, `resource_type`, `path` (`"lights"`), `skipped: false`,
-`state`, `verified`, and `observed`. Skipped off lights have `resource_id`,
-`resource_type`, `path`, `skipped: true`, and `observed`, with no `state` or
-`verified`. Failure results keep `skipped`; non-skipped entries carry
-`verified`, `observed`, and an optional `error`, and omit `state`. A skipped
-target does not make the call fail; the top-level outcome fails only when a
-non-skipped target is unverified, with the same `unconfirmed` or first-error
-category and shared diagnostics as `hue_set`.
+`hue_adjust` returns one result per resolved light with the same fields.
+Skipped off lights have `resource_id`, `resource_type`, `path`, `skipped: true`,
+and the state fields, with no `state`, `verified`, `status`, or `reason`. A
+skipped target does not make the call fail; the top-level outcome fails only
+when a non-skipped target has an error, with the first-error category and
+shared diagnostics.
 
-`hue_recall_scene` returns `resource_id`, `resource_type`, `recall`,
-`verified: true`, and a `results` array with one per-member-light entry:
-`resource_id`, `verified`, and `observed`, ordered by light ID. When any member
-light is not confirmed, the tool returns `ok: false` with category
-`unconfirmed` (or the first per-light confirmation error category), a
-`results` array with every member's `verified`, `observed`, and optional
-`error`, and the redacted advisory diagnostics from the recall request.
+`hue_recall_scene` returns `resource_id`, `resource_type`, `recall`, `verified`,
+`status`, and a `results` array with one per-member-light entry: `resource_id`,
+`verified`, `status`, `reason`, and `observed`, ordered by light ID. When a
+member light has a confirmation error, the tool returns `ok: false` with the
+first per-light error category, per-light `results`, and the recall request's
+advisory diagnostics. Accepted-but-unverified recall returns `ok: true` with
+`verified: false`, per-light statuses, and diagnostics.
 
 Validation rejects non-object arguments, unknown fields, missing required
 fields, wrong JSON types, out-of-range values, unknown enum values, and
@@ -94,14 +113,14 @@ arguments JSON returns the `validation` message `arguments must be valid JSON`.
 | `hue_bridge_info` | `{}` | `{"bridge": BridgeResource, "source", "as_of"}` | Reads bridge metadata |
 | `hue_list_lights` | `{"on"?: boolean, "detail"?: boolean}` | `{"lights": [CompactLight \| LightResource], "source", "as_of"}` | Lists lights as compact rows by default, optionally filtered by `on` |
 | `hue_get_light` | `{"id": string}` | `{"light": LightResource, "source", "as_of"}` | Gets one full light by resource ID |
-| `hue_set_light` | `{"id": string, "state": LightState}` | `{"resource_id", "resource_type", "state", "verified", "observed"}` | Sends a light state patch and waits for confirmation |
+| `hue_set_light` | `{"id": string, "state": LightState, "request_id"?: string}` | `{"resource_id", "resource_type", "state", "verified", "observed"}` | Sends a light state patch and waits for confirmation |
 | `hue_list_groups` | `{"detail"?: boolean}` | `{"groups": [CompactGroup \| GroupView], "source", "as_of"}` | Lists unified rooms and zones as compact rows by default |
 | `hue_get_group` | `{"id": string}` | `{"group": GroupView, "source", "as_of"}` | Gets one full room or zone by its room/zone resource ID |
-| `hue_set_group` | `{"id": string, "state": GroupedLightState}` | `{"resource_id", "resource_type", "state", "verified", "observed"}` | Sets a grouped light by grouped-light resource ID and waits for confirmation |
+| `hue_set_group` | `{"id": string, "state": GroupedLightState, "request_id"?: string}` | `{"resource_id", "resource_type", "state", "verified", "observed"}` | Sets a grouped light by grouped-light resource ID and waits for confirmation |
 | `hue_list_scenes` | `{"detail"?: boolean}` | `{"scenes": [CompactScene \| SceneResource], "source", "as_of"}` | Lists scenes as compact rows by default |
-| `hue_recall_scene` | `{"id": string, "recall": SceneRecall}` | `{"resource_id", "resource_type", "recall", "verified", "results"}` | Recalls a scene with optional duration and brightness and waits for member-light confirmation |
-| `hue_set` | `{"targets": [{"target": TargetSelector, "state": LightState}], "duration"?: integer}` | `{"results": [{"resource_id", "resource_type", "path", "state", "verified", "observed"}]}` | Resolves targets, applies the group policy, and writes one or more targets |
-| `hue_adjust` | `{"targets": [TargetSelector], "factor"?: number, "brightness_delta"?: number, "duration"?: integer, "include_off"?: boolean}` | `{"results": [AdjustResult]}` | Adjusts each resolved light's brightness relative to its confirmed cached brightness |
+| `hue_recall_scene` | `{"id": string, "recall": SceneRecall, "request_id"?: string}` | `{"resource_id", "resource_type", "recall", "verified", "results"}` | Recalls a scene with optional duration and brightness and waits for member-light confirmation |
+| `hue_set` | `{"targets": [{"target": TargetSelector, "state": LightState}], "duration"?: integer, "request_id"?: string}` | `{"results": [{"resource_id", "resource_type", "path", "state", "verified", "observed"}]}` | Resolves targets, applies the group policy, and writes one or more targets |
+| `hue_adjust` | `{"targets": [TargetSelector], "factor"?: number, "brightness_delta"?: number, "duration"?: integer, "include_off"?: boolean, "request_id"?: string}` | `{"results": [AdjustResult]}` | Adjusts each resolved light's brightness relative to its confirmed cached brightness |
 
 The three list tools return compact rows when `detail` is absent or `false`,
 and the original full resource shape when `detail` is `true`. `hue_get_light`
@@ -120,9 +139,10 @@ nothing from the underlying resource shape.
 `hue_get_group` addresses a room or zone; `hue_set_group` addresses the
 grouped-light resource reported in `grouped_light` of `hue_list_groups` or
 `hue_get_group`. `hue_recall_scene` returns `recall` and per-light confirmation
-results instead of `state`. Successful light and group state writes report
-`verified: true` and the fresh `observed` state alongside `state`; advisory
-bridge diagnostics are returned only in failure envelopes.
+results instead of `state`. Confirmed light and group state writes report
+`verified: true`, `status: "applied_verified"`, and the fresh `observed` state
+alongside `state`; accepted-but-unverified writes report `verified: false`,
+`status: "applied_unverified"`, and advisory `diagnostics` with `ok: true`.
 
 ### Declarative writes with `hue_set`
 
@@ -252,7 +272,8 @@ callback.
 ## Known limitations
 
 - Write confirmation waits up to a fixed 1-second deadline (injectable only in
-  tests) and has no tool argument to extend it. Relative `dimming_delta` is
+  tests) and has no tool argument to extend it. `written_at` comes from the
+  harness clock; the bridge exposes no clock field in the current model. Relative `dimming_delta` is
   confirmed from an absolute expected brightness only for `up`/`down` actions
   with `brightness_delta`; `stop`, omitted `brightness_delta`, `alert`,
   `dynamics`, and `signaling` are transient and do not wait for a state event.

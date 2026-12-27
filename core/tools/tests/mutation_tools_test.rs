@@ -393,7 +393,10 @@ fn mutation_schemas_require_id_and_payload_object() {
         assert_eq!(parameters["type"], "object");
         assert_eq!(parameters["additionalProperties"], false);
         assert_eq!(parameters["required"], json!(["id", field]));
-        assert_eq!(sorted_keys(&parameters["properties"]), sorted(&["id", field]));
+        assert_eq!(
+            sorted_keys(&parameters["properties"]),
+            sorted(&["id", field, "request_id"])
+        );
         let id = &parameters["properties"]["id"];
         assert_eq!(id["type"], "string");
         assert_eq!(id["minLength"], 1);
@@ -703,7 +706,15 @@ fn set_light_accepts_each_writable_field_and_serializes_only_requested_state() {
                     "resource_type": "light",
                     "state": expected,
                     "verified": true,
+                    "status": "applied_verified",
+                    "reason": "confirmed",
                     "observed": expected,
+                    "pre_state": null,
+                    "expected": null,
+                    "post_state": expected,
+                    "changed_fields": [],
+                    "affected_light_ids": [],
+                    "skipped_light_ids": [],
                 }
             })
         );
@@ -1051,7 +1062,15 @@ fn set_group_accepts_grouped_light_state_and_serializes_requested_fields() {
                     "resource_type": "grouped_light",
                     "state": expected,
                     "verified": true,
+                    "status": "applied_verified",
+                    "reason": "confirmed",
                     "observed": expected,
+                    "pre_state": null,
+                    "expected": null,
+                    "post_state": expected,
+                    "changed_fields": [],
+                    "affected_light_ids": [],
+                    "skipped_light_ids": [],
                 }
             })
         );
@@ -1144,6 +1163,7 @@ fn recall_scene_accepts_action_duration_and_dimming() {
                     "resource_type": "scene",
                     "recall": expected,
                     "verified": true,
+                    "status": "applied_verified",
                     "results": [],
                 }
             })
@@ -1196,15 +1216,20 @@ fn recall_scene_returns_verified_per_light_observations() {
                 "resource_type": "scene",
                 "recall": {"action": "active"},
                 "verified": true,
+                "status": "applied_verified",
                 "results": [
                     {
                         "resource_id": "light-1",
                         "verified": true,
+                        "status": "applied_verified",
+                        "reason": "confirmed",
                         "observed": {"on": {"on": true}, "dimming": {"brightness": 42.0}},
                     },
                     {
                         "resource_id": "light-2",
                         "verified": true,
+                        "status": "applied_verified",
+                        "reason": "confirmed",
                         "observed": {"on": {"on": true}, "dimming": {"brightness": 42.0}},
                     },
                 ],
@@ -1214,7 +1239,7 @@ fn recall_scene_returns_verified_per_light_observations() {
 }
 
 #[test]
-fn recall_scene_unconfirmed_returns_partial_light_results_and_diagnostics() {
+fn recall_scene_unconfirmed_returns_accepted_partial_light_results_and_diagnostics() {
     let mut backend = FakeBackend::new();
     backend.recall_scene_verified = false;
     backend.recall_scene_lights = vec![
@@ -1231,23 +1256,29 @@ fn recall_scene_unconfirmed_returns_partial_light_results_and_diagnostics() {
         RECALL_SCENE_TOOL,
         &json!({"id": "scene-1", "recall": {"action": "active"}}),
     );
-    assert!(outcome.is_error());
     assert_eq!(
-        outcome_json(&outcome),
+        assert_success(&outcome),
         json!({
-            "ok": false,
-            "error": {
-                "category": "unconfirmed",
-                "message": "scene scene-1 recall was not confirmed for 1 of 2 lights",
+            "ok": true,
+            "result": {
+                "resource_id": "scene-1",
+                "resource_type": "scene",
+                "recall": {"action": "active"},
+                "verified": false,
+                "status": "partial",
                 "results": [
                     {
                         "resource_id": "light-1",
                         "verified": true,
+                        "status": "applied_verified",
+                        "reason": "confirmed",
                         "observed": {"on": {"on": true}},
                     },
                     {
                         "resource_id": "light-2",
                         "verified": false,
+                        "status": "applied_unverified",
+                        "reason": "no_state_echo",
                         "observed": {"on": {"on": false}, "dimming": {"brightness": 20.0}},
                     },
                 ],
@@ -1283,6 +1314,8 @@ fn recall_scene_live_confirmation_error_reports_per_light_error_category() {
                 "results": [{
                     "resource_id": "light-1",
                     "verified": false,
+                    "status": "rejected",
+                    "reason": "http_error",
                     "observed": {"on": {"on": false}},
                     "error": {
                         "category": "http",
@@ -1507,7 +1540,15 @@ fn execute_tool_json_parses_mutation_arguments_and_rejects_malformed_json() {
                 "resource_type": "light",
                 "state": {"dimming": {"brightness": 12.5}},
                 "verified": true,
+                "status": "applied_verified",
+                "reason": "confirmed",
                 "observed": {"dimming": {"brightness": 12.5}},
+                "pre_state": null,
+                "expected": null,
+                "post_state": {"dimming": {"brightness": 12.5}},
+                "changed_fields": [],
+                "affected_light_ids": [],
+                "skipped_light_ids": [],
             }
         })
     );
@@ -1693,7 +1734,7 @@ fn malformed_mutation_values_produce_error_envelopes_without_panicking() {
 }
 
 #[test]
-fn unconfirmed_writes_return_target_results_and_diagnostics_without_echoing_requested_values() {
+fn accepted_unverified_writes_return_ok_with_status_reason_and_diagnostics() {
     let mut backend = FakeBackend::new();
     backend.set_light_verified = false;
     backend.set_light_observed = Some(json!({"on": {"on": false}}));
@@ -1706,25 +1747,28 @@ fn unconfirmed_writes_return_target_results_and_diagnostics_without_echoing_requ
             "state": {"on": {"on": true}, "dimming": {"brightness": 55.0}}
         }),
     );
-    assert!(outcome.is_error());
     assert_eq!(
-        outcome_json(&outcome),
+        assert_success(&outcome),
         json!({
-            "ok": false,
-            "error": {
-                "category": "unconfirmed",
-                "message": "light light-1 write was not confirmed",
-                "results": [{
-                    "resource_id": "light-1",
-                    "resource_type": "light",
-                    "verified": false,
-                    "observed": {"on": {"on": false}}
-                }],
-                "diagnostics": ["bridge reported communication issues"]
+            "ok": true,
+            "result": {
+                "resource_id": "light-1",
+                "resource_type": "light",
+                "state": {"on": {"on": true}, "dimming": {"brightness": 55.0}},
+                "verified": false,
+                "status": "applied_unverified",
+                "reason": "no_state_echo",
+                "observed": {"on": {"on": false}},
+                "pre_state": null,
+                "expected": null,
+                "post_state": {"on": {"on": false}},
+                "changed_fields": [],
+                "affected_light_ids": [],
+                "skipped_light_ids": [],
+                "diagnostics": ["bridge reported communication issues"],
             }
         })
     );
-    assert!(!outcome.content().contains("55.0"));
 
     let mut backend = FakeBackend::new();
     backend.set_group_verified = false;
@@ -1737,25 +1781,65 @@ fn unconfirmed_writes_return_target_results_and_diagnostics_without_echoing_requ
             "state": {"on": {"on": true}, "dimming": {"brightness": 70.0}}
         }),
     );
-    assert!(outcome.is_error());
     assert_eq!(
-        outcome_json(&outcome),
+        assert_success(&outcome),
         json!({
-            "ok": false,
-            "error": {
-                "category": "unconfirmed",
-                "message": "grouped_light grouped-1 write was not confirmed",
-                "results": [{
-                    "resource_id": "grouped-1",
-                    "resource_type": "grouped_light",
-                    "verified": false,
-                    "observed": {"on": {"on": false}}
-                }],
-                "diagnostics": []
+            "ok": true,
+            "result": {
+                "resource_id": "grouped-1",
+                "resource_type": "grouped_light",
+                "state": {"on": {"on": true}, "dimming": {"brightness": 70.0}},
+                "verified": false,
+                "status": "applied_unverified",
+                "reason": "no_state_echo",
+                "observed": {"on": {"on": false}},
+                "pre_state": null,
+                "expected": null,
+                "post_state": {"on": {"on": false}},
+                "changed_fields": [],
+                "affected_light_ids": [],
+                "skipped_light_ids": [],
             }
         })
     );
-    assert!(!outcome.content().contains("70.0"));
+}
+
+#[test]
+fn write_tools_echo_valid_request_id_and_reject_invalid_ids_without_echo() {
+    let backend = FakeBackend::new();
+    let outcome = execute_tool(
+        &backend,
+        SET_LIGHT_TOOL,
+        &json!({
+            "id": "light-1",
+            "state": {"on": {"on": true}},
+            "request_id": "req_42-ok"
+        }),
+    );
+    let value = assert_success(&outcome);
+    assert_eq!(value["result"]["request_id"], json!("req_42-ok"));
+    assert_eq!(value["result"]["status"], json!("applied_verified"));
+    assert_eq!(value["result"]["reason"], json!("confirmed"));
+
+    for bad in ["", "has space", "SECRET!"] {
+        let outcome = execute_tool(
+            &backend,
+            SET_LIGHT_TOOL,
+            &json!({
+                "id": "light-1",
+                "state": {"on": {"on": true}},
+                "request_id": bad
+            }),
+        );
+        assert_error(
+            &outcome,
+            "validation",
+            "argument request_id must be 1 to 128 characters of letters, digits, underscore, or hyphen",
+        );
+        if !bad.is_empty() {
+            assert!(!outcome.content().contains(bad));
+        }
+    }
 }
 
 #[test]
@@ -1793,7 +1877,10 @@ fn hue_set_schema_defines_targets_selector_duration_and_state() {
     assert_eq!(parameters["type"], "object");
     assert_eq!(parameters["additionalProperties"], false);
     assert_eq!(parameters["required"], json!(["targets"]));
-    assert_eq!(sorted_keys(&parameters["properties"]), sorted(&["targets", "duration"]));
+    assert_eq!(
+        sorted_keys(&parameters["properties"]),
+        sorted(&["targets", "duration", "request_id"])
+    );
     let duration = &parameters["properties"]["duration"];
     assert_eq!(duration["type"], "integer");
     assert_eq!(duration["minimum"], json!(0));
@@ -1988,22 +2075,42 @@ fn hue_set_returns_per_target_results_with_path_state_verified_and_observed() {
     assert_eq!(
         value["result"],
         json!({
+            "verified": true,
+            "status": "applied_verified",
             "results": [
                 {
                     "resource_id": "light-1",
                     "resource_type": "light",
                     "path": "lights",
+                    "skipped": false,
+                    "status": "applied_verified",
+                    "reason": "confirmed",
                     "state": {"on": {"on": true}, "dynamics": {"duration": 0}},
                     "verified": true,
                     "observed": {"on": {"on": true}, "dynamics": {"duration": 0}},
+                    "pre_state": null,
+                    "expected": null,
+                    "post_state": {"on": {"on": true}, "dynamics": {"duration": 0}},
+                    "changed_fields": [],
+                    "affected_light_ids": [],
+                    "skipped_light_ids": [],
                 },
                 {
                     "resource_id": "grouped-1",
                     "resource_type": "grouped_light",
                     "path": "grouped_light",
+                    "skipped": false,
+                    "status": "applied_verified",
+                    "reason": "confirmed",
                     "state": {"dimming": {"brightness": 50.0}},
                     "verified": true,
                     "observed": {"dimming": {"brightness": 50.0}},
+                    "pre_state": null,
+                    "expected": null,
+                    "post_state": {"dimming": {"brightness": 50.0}},
+                    "changed_fields": [],
+                    "affected_light_ids": [],
+                    "skipped_light_ids": [],
                 }
             ]
         })
@@ -2230,35 +2337,17 @@ fn hue_set_unconfirmed_and_partial_failures_return_per_target_results() {
             ]
         }),
     );
-    assert!(outcome.is_error());
+    let value = assert_success(&outcome);
+    assert_eq!(value["result"]["verified"], false);
+    assert_eq!(value["result"]["status"], "partial");
     assert_eq!(
-        outcome_json(&outcome),
-        json!({
-            "ok": false,
-            "error": {
-                "category": "unconfirmed",
-                "message": "hue_set write was not confirmed for 1 of 2 targets",
-                "results": [
-                    {
-                        "resource_id": "light-1",
-                        "resource_type": "light",
-                        "path": "lights",
-                        "verified": true,
-                        "observed": {"on": {"on": true}, "dynamics": {"duration": 0}},
-                    },
-                    {
-                        "resource_id": "light-2",
-                        "resource_type": "light",
-                        "path": "lights",
-                        "verified": false,
-                        "observed": {"on": {"on": false}, "dimming": {"brightness": 20.0}},
-                    }
-                ],
-                "diagnostics": ["bridge reported communication issues"],
-            }
-        })
+        value["result"]["diagnostics"],
+        json!(["bridge reported communication issues"])
     );
-    assert!(!outcome.content().contains("55.0"));
+    assert_eq!(value["result"]["results"][0]["status"], "applied_verified");
+    assert_eq!(value["result"]["results"][1]["status"], "applied_unverified");
+    assert_eq!(value["result"]["results"][1]["reason"], "no_state_echo");
+    assert_eq!(value["result"]["results"][1]["observed"], json!({"on": {"on": false}, "dimming": {"brightness": 20.0}}));
 
     let mut backend = FakeBackend::new();
     backend.set_targets_results = vec![
@@ -2290,34 +2379,21 @@ fn hue_set_unconfirmed_and_partial_failures_return_per_target_results() {
         }),
     );
     assert!(outcome.is_error());
+    let failure = outcome_json(&outcome);
+    assert_eq!(failure["ok"], false);
+    assert_eq!(failure["error"]["category"], "http");
     assert_eq!(
-        outcome_json(&outcome),
-        json!({
-            "ok": false,
-            "error": {
-                "category": "http",
-                "message": "hue_set write failed for 1 of 2 targets: bridge unavailable",
-                "results": [
-                    {
-                        "resource_id": "light-1",
-                        "resource_type": "light",
-                        "path": "lights",
-                        "verified": false,
-                        "observed": {"on": {"on": false}},
-                        "error": {"category": "http", "message": "bridge unavailable"},
-                    },
-                    {
-                        "resource_id": "light-2",
-                        "resource_type": "light",
-                        "path": "lights",
-                        "verified": true,
-                        "observed": {"on": {"on": true}, "dynamics": {"duration": 0}},
-                    }
-                ],
-                "diagnostics": [],
-            }
-        })
+        failure["error"]["message"],
+        "hue_set write failed for 1 of 2 targets: bridge unavailable"
     );
+    assert_eq!(failure["error"]["results"][0]["status"], "rejected");
+    assert_eq!(failure["error"]["results"][0]["reason"], "http_error");
+    assert_eq!(
+        failure["error"]["results"][0]["error"],
+        json!({"category": "http", "message": "bridge unavailable"})
+    );
+    assert_eq!(failure["error"]["results"][1]["status"], "applied_verified");
+    assert!(failure["error"]["results"][0].get("state").is_none());
 }
 
 #[test]
@@ -2384,7 +2460,8 @@ fn hue_adjust_schema_defines_targets_adjustment_duration_and_include_off() {
             "factor",
             "brightness_delta",
             "duration",
-            "include_off"
+            "include_off",
+            "request_id"
         ])
     );
     let targets = &parameters["properties"]["targets"];
@@ -2437,19 +2514,13 @@ fn hue_adjust_forwards_selectors_adjustment_and_defaults() {
         }),
     );
     let success = assert_success(&outcome);
+    assert_eq!(success["result"]["verified"], true);
+    assert_eq!(success["result"]["status"], "applied_verified");
+    assert_eq!(success["result"]["results"][0]["resource_id"], "light-1");
+    assert_eq!(success["result"]["results"][0]["status"], "applied_verified");
     assert_eq!(
-        success["result"],
-        json!({
-            "results": [{
-                "resource_id": "light-1",
-                "resource_type": "light",
-                "path": "lights",
-                "skipped": false,
-                "state": {"dimming": {"brightness": 50.0}, "dynamics": {"duration": 0}},
-                "verified": true,
-                "observed": {"dimming": {"brightness": 50.0}, "dynamics": {"duration": 0}},
-            }]
-        })
+        success["result"]["results"][0]["state"],
+        json!({"dimming": {"brightness": 50.0}, "dynamics": {"duration": 0}})
     );
 
     backend.adjust_results = vec![skipped_write_result(
@@ -2468,17 +2539,12 @@ fn hue_adjust_forwards_selectors_adjustment_and_defaults() {
         }),
     );
     let success = assert_success(&outcome);
+    assert_eq!(success["result"]["verified"], true);
+    assert_eq!(success["result"]["results"][0]["skipped"], true);
+    assert_eq!(success["result"]["results"][0]["resource_id"], "light-2");
     assert_eq!(
-        success["result"],
-        json!({
-            "results": [{
-                "resource_id": "light-2",
-                "resource_type": "light",
-                "path": "lights",
-                "skipped": true,
-                "observed": {"on": {"on": false}, "dimming": {"brightness": 50.0}},
-            }]
-        })
+        success["result"]["results"][0]["observed"],
+        json!({"on": {"on": false}, "dimming": {"brightness": 50.0}})
     );
     assert_eq!(
         backend.calls(),
@@ -2673,42 +2739,16 @@ fn hue_adjust_unconfirmed_and_partial_failures_return_per_target_results() {
             "factor": 0.5
         }),
     );
-    assert!(outcome.is_error());
+    let value = assert_success(&outcome);
+    assert_eq!(value["result"]["verified"], false);
+    assert_eq!(value["result"]["status"], "partial");
+    assert_eq!(value["result"]["results"][0]["skipped"], true);
+    assert_eq!(value["result"]["results"][1]["status"], "applied_verified");
+    assert_eq!(value["result"]["results"][2]["status"], "applied_unverified");
+    assert_eq!(value["result"]["results"][2]["reason"], "no_state_echo");
     assert_eq!(
-        outcome_json(&outcome),
-        json!({
-            "ok": false,
-            "error": {
-                "category": "unconfirmed",
-                "message": "hue_adjust write was not confirmed for 1 of 3 targets",
-                "results": [
-                    {
-                        "resource_id": "light-skip",
-                        "resource_type": "light",
-                        "path": "lights",
-                        "skipped": true,
-                        "observed": {"on": {"on": false}, "dimming": {"brightness": 50.0}},
-                    },
-                    {
-                        "resource_id": "light-ok",
-                        "resource_type": "light",
-                        "path": "lights",
-                        "skipped": false,
-                        "verified": true,
-                        "observed": {"dimming": {"brightness": 20.0}, "dynamics": {"duration": 0}},
-                    },
-                    {
-                        "resource_id": "light-bad",
-                        "resource_type": "light",
-                        "path": "lights",
-                        "skipped": false,
-                        "verified": false,
-                        "observed": {"on": {"on": true}, "dimming": {"brightness": 40.0}},
-                    }
-                ],
-                "diagnostics": ["bridge reported communication issues"],
-            }
-        })
+        value["result"]["diagnostics"],
+        json!(["bridge reported communication issues"])
     );
 
     let mut backend = FakeBackend::new();
@@ -2731,36 +2771,12 @@ fn hue_adjust_unconfirmed_and_partial_failures_return_per_target_results() {
         &json!({"targets": [{"id": "light-1"}, {"id": "light-2"}], "factor": 0.5}),
     );
     assert!(outcome.is_error());
-    assert_eq!(
-        outcome_json(&outcome),
-        json!({
-            "ok": false,
-            "error": {
-                "category": "http",
-                "message": "hue_adjust write failed for 1 of 2 targets: bridge unavailable",
-                "results": [
-                    {
-                        "resource_id": "light-1",
-                        "resource_type": "light",
-                        "path": "lights",
-                        "skipped": false,
-                        "verified": false,
-                        "observed": {"on": {"on": true}, "dimming": {"brightness": 20.0}},
-                        "error": {"category": "http", "message": "bridge unavailable"},
-                    },
-                    {
-                        "resource_id": "light-2",
-                        "resource_type": "light",
-                        "path": "lights",
-                        "skipped": false,
-                        "verified": true,
-                        "observed": {"dimming": {"brightness": 30.0}, "dynamics": {"duration": 0}},
-                    }
-                ],
-                "diagnostics": [],
-            }
-        })
-    );
+    let failure = outcome_json(&outcome);
+    assert_eq!(failure["ok"], false);
+    assert_eq!(failure["error"]["category"], "http");
+    assert_eq!(failure["error"]["results"][0]["status"], "rejected");
+    assert_eq!(failure["error"]["results"][0]["reason"], "http_error");
+    assert_eq!(failure["error"]["results"][1]["status"], "applied_verified");
 }
 
 #[test]

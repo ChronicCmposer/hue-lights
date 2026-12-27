@@ -175,10 +175,21 @@ fn id_arguments_schema(description: &str) -> Value {
     })
 }
 
+fn request_id_schema() -> Value {
+    json!({
+        "type": "string",
+        "description": "Optional correlation ID echoed in the write result.",
+        "minLength": 1,
+        "maxLength": 128,
+        "pattern": "^[A-Za-z0-9_-]+$",
+    })
+}
+
 fn mutation_arguments_schema(id_description: &str, field: &str, field_schema: Value) -> Value {
     let mut properties = Map::new();
     properties.insert("id".to_owned(), id_property(id_description));
     properties.insert(field.to_owned(), field_schema);
+    properties.insert("request_id".to_owned(), request_id_schema());
     json!({
         "type": "object",
         "properties": Value::Object(properties),
@@ -509,6 +520,7 @@ fn hue_set_arguments_schema() -> Value {
                 "minimum": 0,
                 "maximum": u32::MAX,
             },
+            "request_id": request_id_schema(),
         },
         "required": ["targets"],
         "additionalProperties": false,
@@ -545,6 +557,7 @@ fn hue_adjust_arguments_schema() -> Value {
                 "type": "boolean",
                 "description": "Adjust off lights without turning them on; defaults to false, which skips off lights.",
             },
+            "request_id": request_id_schema(),
         },
         "required": ["targets"],
         "additionalProperties": false,
