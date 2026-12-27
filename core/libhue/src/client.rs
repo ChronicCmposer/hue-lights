@@ -1,7 +1,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::endpoint::BridgeEndpoint;
@@ -204,6 +204,7 @@ impl HueResponse {
 
 pub struct HueClient {
     client: reqwest::Client,
+    stream_client: reqwest::Client,
     endpoint: BridgeEndpoint,
     application_key: String,
     timeouts: HttpTimeouts,
@@ -238,27 +239,25 @@ impl HueClient {
         })?;
         let mut default_headers = HeaderMap::new();
         default_headers.insert(HeaderName::from_static(APPLICATION_KEY_HEADER), header_value);
-        let client = reqwest::Client::builder()
-            .use_preconfigured_tls(tls_config)
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .connect_timeout(options.timeouts().connect())
-            .read_timeout(options.timeouts().read())
-            .timeout(options.timeouts().total())
-            .gzip(true)
-            .brotli(true)
-            .deflate(true)
-            .default_headers(default_headers)
-            .build()
-            .map_err(|error| {
-                HueError::config(redact_secret(
-                    &format!("failed to build HTTP client: {error}"),
-                    &application_key,
-                ))
-            })?;
+        let client = build_http_client(
+            tls_config.clone(),
+            default_headers.clone(),
+            options.timeouts().connect(),
+            options.timeouts().read(),
+            Some(options.timeouts().total()),
+            &application_key,
+        )?;
+        let stream_client = build_http_client(
+            tls_config,
+            default_headers,
+            options.timeouts().connect(),
+            options.timeouts().read(),
+            None,
+            &application_key,
+        )?;
         Ok(Self {
             client,
+            stream_client,
             endpoint,
             application_key,
             timeouts: *options.timeouts(),
@@ -319,6 +318,43 @@ impl HueClient {
         redact_secret(text, &self.application_key)
     }
 
+    pub(crate) fn application_key_secret(&self) -> &str {
+        &self.application_key
+    }
+
+    pub(crate) async fn open_event_stream(&self) -> Result<reqwest::Response, HueError> {
+        let path = crate::events::EVENTSTREAM_PATH;
+        let url = self.request_url(path);
+        let response = self
+            .stream_client
+            .get(&url)
+            .header(ACCEPT, "text/event-stream")
+            .send()
+            .await
+            .map_err(|error| self.map_reqwest_error(&reqwest::Method::GET, path, &error))?;
+        let status = response.status().as_u16();
+        if !(200..=299).contains(&status) {
+            return Err(HueError::http_status(
+                status,
+                self.redact(&format!("GET {path} returned HTTP {status}")),
+            ));
+        }
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.split(';').next().unwrap_or_default().trim());
+        if !content_type
+            .map(|value| value.eq_ignore_ascii_case("text/event-stream"))
+            .unwrap_or(false)
+        {
+            return Err(HueError::protocol(
+                self.redact(&format!("GET {path} response is not text/event-stream")),
+            ));
+        }
+        Ok(response)
+    }
+
     async fn execute_once(
         &self,
         method: reqwest::Method,
@@ -366,23 +402,63 @@ impl HueClient {
         path: &str,
         error: &reqwest::Error,
     ) -> HueError {
-        let redacted = self.redact(&format!("{method} {path}: {error}"));
-        if is_fingerprint_mismatch(error) {
-            return HueError::tls(self.redact(&format!(
-                "{method} {path}: bridge certificate fingerprint mismatch"
-            )));
-        }
-        if error.is_timeout() {
-            return HueError::timeout(redacted);
-        }
-        if error.is_builder() {
-            return HueError::config(redacted);
-        }
-        if is_tls_failure(error) {
-            return HueError::tls(redacted);
-        }
-        HueError::http(redacted)
+        map_reqwest_error(&self.application_key, method.as_str(), path, error)
     }
+}
+
+fn build_http_client(
+    tls_config: rustls::ClientConfig,
+    default_headers: HeaderMap,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    total_timeout: Option<Duration>,
+    application_key: &str,
+) -> Result<reqwest::Client, HueError> {
+    let mut builder = reqwest::Client::builder()
+        .use_preconfigured_tls(tls_config)
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .connect_timeout(connect_timeout)
+        .read_timeout(read_timeout)
+        .gzip(true)
+        .brotli(true)
+        .deflate(true)
+        .default_headers(default_headers);
+    if let Some(total) = total_timeout {
+        builder = builder.timeout(total);
+    }
+    builder.build().map_err(|error| {
+        HueError::config(redact_secret(
+            &format!("failed to build HTTP client: {error}"),
+            application_key,
+        ))
+    })
+}
+
+pub(crate) fn map_reqwest_error(
+    application_key: &str,
+    method: &str,
+    path: &str,
+    error: &reqwest::Error,
+) -> HueError {
+    let redacted = redact_secret(&format!("{method} {path}: {error}"), application_key);
+    if is_fingerprint_mismatch(error) {
+        return HueError::tls(redact_secret(
+            &format!("{method} {path}: bridge certificate fingerprint mismatch"),
+            application_key,
+        ));
+    }
+    if error.is_timeout() {
+        return HueError::timeout(redacted);
+    }
+    if error.is_builder() {
+        return HueError::config(redacted);
+    }
+    if is_tls_failure(error) {
+        return HueError::tls(redacted);
+    }
+    HueError::http(redacted)
 }
 
 fn is_retryable(error: &HueError) -> bool {
@@ -396,7 +472,7 @@ fn is_retryable(error: &HueError) -> bool {
     }
 }
 
-fn redact_secret(text: &str, secret: &str) -> String {
+pub(crate) fn redact_secret(text: &str, secret: &str) -> String {
     if secret.is_empty() {
         return text.to_owned();
     }

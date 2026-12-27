@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use libhue::{
     BridgeTrustConfig, HueClient, ResourceType, discover_bridge, resolve_bridge_override,
 };
@@ -67,6 +69,31 @@ fn live_groups_and_scenes_are_readable() {
         let scenes = client.list_scenes().await.expect("live list scenes");
         for scene in &scenes {
             assert_eq!(scene.resource_type(), ResourceType::Scene);
+        }
+    });
+}
+
+#[test]
+#[ignore]
+fn live_event_stream_connects_and_decodes() {
+    runtime().block_on(async {
+        let Some(client) = live_client().await else {
+            return;
+        };
+        let mut stream = client.event_stream().await.expect("live event stream");
+        match tokio::time::timeout(Duration::from_secs(5), stream.next_batch()).await {
+            Ok(Ok(Some(batch))) => {
+                for message in batch.messages() {
+                    assert!(!message.id().is_empty());
+                    assert!(!message.creationtime().is_empty());
+                    for resource in message.resources() {
+                        assert!(!resource.resource_type().is_empty());
+                    }
+                }
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(error)) => panic!("live SSE stream failed: {error}"),
+            Err(_) => {}
         }
     });
 }

@@ -1,6 +1,7 @@
 pub mod client;
 pub mod endpoint;
 pub mod error;
+pub mod events;
 pub mod models;
 pub mod mutations;
 pub mod resources;
@@ -12,6 +13,10 @@ pub mod trust;
 pub use client::{HttpTimeouts, HueClient, HueClientOptions, HueResponse, RetryPolicy};
 pub use endpoint::{BRIDGE_HOST_ENV, BridgeEndpoint, BridgeHost, resolve_bridge_override};
 pub use error::{ErrorCategory, FingerprintError, HueError};
+pub use events::{
+    EVENTSTREAM_PATH, EventBatch, EventMessage, EventOperation, EventResource, EventStream,
+    MAX_SSE_DATA_BYTES, MAX_SSE_LINE_BYTES,
+};
 pub use models::{
     BridgeResource, BridgeTimeZone, ColorGamut, ColorState, ColorTemperatureState, DimmingState,
     GroupedLightResource, LightResource, MAX_RESOURCE_ID_LEN, MirekSchema, OnState,
