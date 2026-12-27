@@ -110,6 +110,23 @@ fn host_streams(input: &str) -> (HostStreams, SharedBuffer, SharedBuffer) {
     (streams, stdout, stderr)
 }
 
+fn run_capture_ttys<D, Fut>(
+    args: &[String],
+    input: &str,
+    env: &impl Fn(&str) -> Option<String>,
+    discover: D,
+    is_tty: bool,
+) -> (u8, String, String)
+where
+    D: FnOnce() -> Fut,
+    Fut: Future<Output = Result<BridgeEndpoint, HueError>>,
+{
+    let (mut streams, stdout, stderr) = host_streams(input);
+    streams = streams.with_tty(is_tty);
+    let code = run_host(args, env, discover, &mut streams);
+    (code, stdout.text(), stderr.text())
+}
+
 fn run_capture<D, Fut>(
     args: &[String],
     input: &str,
@@ -120,9 +137,7 @@ where
     D: FnOnce() -> Fut,
     Fut: Future<Output = Result<BridgeEndpoint, HueError>>,
 {
-    let (mut streams, stdout, stderr) = host_streams(input);
-    let code = run_host(args, env, discover, &mut streams);
-    (code, stdout.text(), stderr.text())
+    run_capture_ttys(args, input, env, discover, false)
 }
 
 fn env_lookup(entries: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
@@ -168,6 +183,27 @@ fn write_config(dir: &TempDir, name: &str, spec: &ConfigSpec<'_>) -> PathBuf {
     });
     std::fs::write(&path, document.to_string()).expect("write config");
     path
+}
+
+fn write_colored_config(dir: &TempDir, name: &str, spec: &ConfigSpec<'_>) -> PathBuf {
+    let path = write_config(dir, name, spec);
+    let mut document: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("read config"))
+            .expect("config JSON");
+    document["textColor"] = json!("#000000");
+    document["thinkingTextColor"] = json!("#ff0000");
+    document["toolCallColor"] = json!("#0000ff");
+    document["agentResponseColor"] = json!("#00ff00");
+    std::fs::write(&path, document.to_string()).expect("write colored config");
+    path
+}
+
+fn patch_config(path: &Path, key: &str, value: Value) {
+    let mut document: Value =
+        serde_json::from_str(&std::fs::read_to_string(path).expect("read config"))
+            .expect("config JSON");
+    document[key] = value;
+    std::fs::write(path, document.to_string()).expect("write config");
 }
 
 fn default_spec<'a>(base_url: &'a str) -> ConfigSpec<'a> {
@@ -914,6 +950,17 @@ fn text_events(content: &str, finish_reason: &str) -> Vec<Value> {
         json!({"choices": [{"index": 0, "delta": {"content": content}}]}),
         json!({"choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}]}),
     ]
+}
+
+fn usage_event(prompt_tokens: u64, completion_tokens: u64) -> Value {
+    json!({
+        "choices": [],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens
+        }
+    })
 }
 
 fn tool_call_events(calls: &[(&str, &str, &str)]) -> Vec<Value> {
@@ -1803,4 +1850,398 @@ fn seed_failure_fails_startup_fast_and_logs_seed_records() {
     let contents = std::fs::read_to_string(&log_path).expect("state log");
     assert!(contents.contains("seed_started"));
     assert!(contents.contains("seed_failed"));
+}
+
+#[test]
+fn color_role_parity_maps_config_colors_and_plain_non_tty() {
+    let temp = TempDir::new("color-parity");
+    let bridge = TestBridge::start(snapshot_resources());
+    let log_path = temp.path().join("state.jsonl");
+    let model = MockOpenAi::start(|index, _| match index {
+        0 | 2 => {
+            let mut events = vec![json!({
+                "choices": [{"index": 0, "delta": {"reasoning_content": "Think plan"}}]
+            })];
+            events.extend(tool_call_events(&[(
+                "call_1",
+                "hue_get_light",
+                r#"{"id":"light-a"}"#,
+            )]));
+            ResponseSpec::sse(events)
+        }
+        _ => ResponseSpec::sse(text_events("Answer text", "stop")),
+    });
+    let spec = default_spec(model.base_url());
+    let config = write_colored_config(&temp, "config.json", &spec);
+    let env = host_env(&log_path);
+    let args = host_args(&config, &bridge, None);
+
+    let (code, stdout, stderr) = run_capture_ttys(&args, "inspect\n/exit\n", &env, no_discovery, true);
+    assert_eq!(code, 0, "tty host failed: {stderr}");
+    assert!(stdout.contains("\x1b[38;5;16m[I]> \x1b[0m"), "{stdout:?}");
+    assert!(stdout.contains("\x1b[38;5;196mThink plan\x1b[0m"), "{stdout:?}");
+    assert!(
+        stdout.contains("\x1b[38;5;21m[hue_get_light] {\"id\":\"light-a\"}\x1b[0m"),
+        "{stdout:?}"
+    );
+    assert!(stdout.contains("\x1b[38;5;16m  {\"ok\":true"), "{stdout:?}");
+    assert!(stdout.contains("\x1b[38;5;46mAnswer text\x1b[0m"), "{stdout:?}");
+    assert!(stdout.contains("\x1b[38;5;16m[stats] tool step=2"), "{stdout:?}");
+    assert!(stdout.contains("\x1b[38;5;16m[stats] assistant step=1"), "{stdout:?}");
+    assert!(stdout.contains("\x1b[38;5;16m[stats] assistant step=3"), "{stdout:?}");
+    assert!(stdout.contains("\x1b[38;5;16m[stats] summary"), "{stdout:?}");
+    assert!(stderr.is_empty(), "{stderr}");
+    assert_no_secret("stdout", &stdout, MODEL_TOKEN);
+    assert_no_secret("stdout", &stdout, APP_KEY);
+
+    let (code, stdout, stderr) = run_capture_ttys(
+        &args,
+        "inspect\n/exit\n",
+        &env,
+        no_discovery,
+        false,
+    );
+    assert_eq!(code, 0, "plain host failed: {stderr}");
+    assert!(!stdout.contains("\x1b["), "{stdout:?}");
+    assert!(stdout.contains("[I]> "), "{stdout:?}");
+    assert!(stdout.contains("Think plan"), "{stdout:?}");
+    assert!(
+        stdout.contains("[hue_get_light] {\"id\":\"light-a\"}\n"),
+        "{stdout:?}"
+    );
+    assert!(stdout.contains("  {\"ok\":true"), "{stdout:?}");
+    assert!(stdout.contains("Answer text"), "{stdout:?}");
+    assert!(stdout.contains("[stats] tool step=2 hue_get_light"), "{stdout:?}");
+    assert!(stdout.contains("[stats] summary"), "{stdout:?}");
+    assert!(stderr.is_empty(), "{stderr}");
+    assert_eq!(bridge.state.count_requests("GET", "/clip/v2/resource"), 2);
+    assert_eq!(model.request_count(), 4);
+}
+
+#[test]
+fn invalid_config_color_fails_startup_with_shared_error() {
+    let temp = TempDir::new("color-invalid");
+    let bridge = TestBridge::start(snapshot_resources());
+    let log_path = temp.path().join("state.jsonl");
+    let model = MockOpenAi::start(|_, _| ResponseSpec::sse(text_events("unused", "stop")));
+    let config = write_colored_config(&temp, "config.json", &default_spec(model.base_url()));
+    patch_config(&config, "textColor", json!("#12345"));
+    let env = host_env(&log_path);
+    let args = host_args(&config, &bridge, Some("hello"));
+    let (code, stdout, stderr) = run_capture(&args, "", &env, no_discovery);
+    assert_eq!(code, 1);
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("startup failed"), "{stderr}");
+    assert!(stderr.contains("invalid config"), "{stderr}");
+    assert!(stderr.contains("textColor"), "{stderr}");
+    assert!(stderr.contains("#RRGGBB"), "{stderr}");
+    assert_no_secret("stderr", &stderr, MODEL_TOKEN);
+    assert_no_secret("stderr", &stderr, APP_KEY);
+    assert_eq!(model.request_count(), 0);
+    assert_eq!(bridge.state.count_requests("GET", "/clip/v2/resource"), 0);
+}
+
+#[test]
+fn rendering_parity_reasoning_tool_sections_stats_and_summary() {
+    let temp = TempDir::new("render-parity");
+    let bridge = TestBridge::start(snapshot_resources());
+    let log_path = temp.path().join("state.jsonl");
+    let model = MockOpenAi::start(|index, _| match index {
+        0 => {
+            let mut events = vec![
+                json!({"choices": [{"index": 0, "delta": {"reasoning_content": "plan "}}]}),
+                json!({"choices": [{"index": 0, "delta": {"reasoning_content": "light"}}]}),
+            ];
+            events.extend(tool_call_events(&[(
+                "call_1",
+                "hue_get_light",
+                r#"{"id":"light-a"}"#,
+            )]));
+            events.push(usage_event(10, 2));
+            ResponseSpec::sse(events)
+        }
+        _ => {
+            let mut events = text_events("answer text", "stop");
+            events.push(usage_event(20, 4));
+            ResponseSpec::sse(events)
+        }
+    });
+    let config = write_config(&temp, "config.json", &default_spec(model.base_url()));
+    let env = host_env(&log_path);
+    let args = host_args(&config, &bridge, None);
+    let (code, stdout, stderr) = run_capture(&args, "inspect\n/exit\n", &env, no_discovery);
+    assert_eq!(code, 0, "host failed: {stderr}");
+    assert!(
+        stdout.starts_with("[I]> \n\nplan light\n\n[stats] assistant step=1"),
+        "{stdout:?}"
+    );
+    assert!(stdout.contains("\n\n[hue_get_light] {\"id\":\"light-a\"}\n"), "{stdout:?}");
+    assert!(stdout.contains("\n  {\"ok\":true"), "{stdout:?}");
+    assert!(stdout.contains("\n\n[stats] tool step=2 hue_get_light"), "{stdout:?}");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("[stats] tool step=2 hue_get_light")
+                && line.ends_with(" ok")),
+        "{stdout:?}"
+    );
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("[stats] assistant step=1")
+                && line.contains("finish=tool_calls")),
+        "{stdout:?}"
+    );
+    assert!(stdout.contains("\n\nanswer text"), "{stdout:?}");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("[stats] assistant step=3")
+                && line.contains("finish=stop")),
+        "{stdout:?}"
+    );
+    let reasoning_at = stdout.find("plan light").expect("reasoning");
+    let tool_at = stdout.find("[hue_get_light]").expect("tool call");
+    let answer_at = stdout.find("answer text").expect("answer");
+    assert!(reasoning_at < tool_at && tool_at < answer_at, "{stdout:?}");
+    assert!(stdout.contains("\n\n[stats] summary wall="), "{stdout:?}");
+    assert!(
+        stdout.contains("turns=1 assistant_steps=2 tool_calls=1"),
+        "{stdout:?}"
+    );
+    assert!(
+        stdout.contains("in=30 cached=0 uncached=30 out=6 reasoning=0 total=36"),
+        "{stdout:?}"
+    );
+    assert!(
+        stdout.contains("[stats] tools hue_get_light x1"),
+        "{stdout:?}"
+    );
+    assert_eq!(stdout.matches("[I]> ").count(), 2, "{stdout:?}");
+    assert!(!stdout.contains("\x1b["), "{stdout:?}");
+    assert!(stderr.is_empty(), "{stderr}");
+    assert_eq!(bridge.state.count_requests("GET", "/clip/v2/resource"), 1);
+}
+
+#[test]
+fn one_shot_rendering_parity_has_stats_without_prompt_or_summary() {
+    let temp = TempDir::new("render-one-shot");
+    let bridge = TestBridge::start(snapshot_resources());
+    let log_path = temp.path().join("state.jsonl");
+    let model = MockOpenAi::start(|index, _| match index {
+        0 => {
+            let mut events = vec![json!({
+                "choices": [{"index": 0, "delta": {"reasoning_content": "plan light"}}]
+            })];
+            events.extend(tool_call_events(&[(
+                "call_1",
+                "hue_get_light",
+                r#"{"id":"light-a"}"#,
+            )]));
+            ResponseSpec::sse(events)
+        }
+        _ => ResponseSpec::sse(text_events("answer text", "stop")),
+    });
+    let config = write_config(&temp, "config.json", &default_spec(model.base_url()));
+    let env = host_env(&log_path);
+    let args = host_args(&config, &bridge, Some("inspect"));
+    let (code, stdout, stderr) = run_capture(&args, "", &env, no_discovery);
+    assert_eq!(code, 0, "host failed: {stderr}");
+    assert!(
+        stdout.starts_with("plan light\n\n[stats] assistant step=1"),
+        "{stdout:?}"
+    );
+    assert!(stdout.contains("\n  {\"ok\":true"), "{stdout:?}");
+    assert!(stdout.contains("\n\n[stats] tool step=2 hue_get_light"), "{stdout:?}");
+    assert!(stdout.contains("\n\nanswer text"), "{stdout:?}");
+    assert!(stdout.contains("[stats] assistant step=1"), "{stdout:?}");
+    assert!(stdout.contains("[stats] assistant step=3"), "{stdout:?}");
+    assert!(!stdout.contains("[stats] summary"), "{stdout:?}");
+    assert!(!stdout.contains("[I]> "), "{stdout:?}");
+    assert!(!stdout.contains("\x1b["), "{stdout:?}");
+    assert!(stderr.is_empty(), "{stderr}");
+    assert_eq!(model.request_count(), 2);
+}
+
+#[test]
+fn repl_clear_command_continues_without_turn_side_effects() {
+    let temp = TempDir::new("repl-clear");
+    let bridge = TestBridge::start(snapshot_resources());
+    let log_path = temp.path().join("state.jsonl");
+    let model = MockOpenAi::start(|_, _| ResponseSpec::sse(text_events("clear reply", "stop")));
+    let config = write_config(&temp, "config.json", &default_spec(model.base_url()));
+    let env = host_env(&log_path);
+    let args = host_args(&config, &bridge, None);
+    let (code, stdout, stderr) =
+        run_capture(&args, "/clear\nhello\n/quit\n", &env, no_discovery);
+    assert_eq!(code, 0, "host failed: {stderr}");
+    assert!(stdout.contains("clear reply"), "{stdout:?}");
+    assert!(stdout.contains("[stats] summary"), "{stdout:?}");
+    assert!(
+        stdout.contains("turns=1 assistant_steps=1 tool_calls=0"),
+        "{stdout:?}"
+    );
+    assert!(!stdout.contains("\x1b["), "{stdout:?}");
+    assert!(stderr.is_empty(), "{stderr}");
+    let requests = model.requests();
+    assert_eq!(requests.len(), 1);
+    let last = requests[0].messages().pop().expect("last message");
+    assert_eq!(last["role"], "user");
+    assert_eq!(last["content"], "hello");
+}
+
+#[test]
+fn redaction_parity_streams_tool_arguments_errors_and_state_log() {
+    let temp = TempDir::new("redaction-parity");
+    let bridge = TestBridge::start(snapshot_resources());
+    let log_path = temp.path().join("state.jsonl");
+    let split_app = APP_KEY.len() / 2;
+    let split_token = MODEL_TOKEN.len() / 2;
+    let tool_arguments = format!("{{\"id\":\"{MODEL_TOKEN} {APP_KEY}\"}}");
+    let model = MockOpenAi::start(move |index, _| match index {
+        0 => ResponseSpec::status(
+            "500 Internal Server Error",
+            json!({"error": format!("upstream rejected {MODEL_TOKEN} {APP_KEY}")}),
+        ),
+        1 => ResponseSpec::sse(tool_call_events(&[(
+            "call_secret",
+            "hue_get_light",
+            &tool_arguments,
+        )])),
+        _ => ResponseSpec::sse(vec![
+            json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {"reasoning_content": format!("thinking {}", &APP_KEY[..split_app])}
+                }]
+            }),
+            json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {"reasoning_content": format!("{} done", &APP_KEY[split_app..])}
+                }]
+            }),
+            json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": format!("alpha {}", &MODEL_TOKEN[..split_token])}
+                }]
+            }),
+            json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": format!("{} omega", &MODEL_TOKEN[split_token..])}
+                }]
+            }),
+            json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+        ]),
+    });
+    let config = write_config(&temp, "config.json", &default_spec(model.base_url()));
+    let env = host_env(&log_path);
+    let args = host_args(&config, &bridge, None);
+    let (code, stdout, stderr) =
+        run_capture(&args, "first\nsecond\n/exit\n", &env, no_discovery);
+    assert_eq!(code, 0, "host failed: {stderr}");
+    assert!(
+        stdout.contains("[hue_get_light] {\"id\":\"[REDACTED] [REDACTED]\"}"),
+        "{stdout:?}"
+    );
+    assert!(stdout.contains("thinking [REDACTED] done"), "{stdout:?}");
+    assert!(stdout.contains("alpha [REDACTED] omega"), "{stdout:?}");
+    assert!(stderr.contains("hue-harness: HTTP 500"), "{stderr:?}");
+    assert!(stderr.contains("upstream rejected"), "{stderr:?}");
+    assert!(stderr.contains("[REDACTED]"), "{stderr:?}");
+    assert_no_secret("stdout", &stdout, MODEL_TOKEN);
+    assert_no_secret("stdout", &stdout, APP_KEY);
+    assert_no_secret("stderr", &stderr, MODEL_TOKEN);
+    assert_no_secret("stderr", &stderr, APP_KEY);
+    let contents = std::fs::read_to_string(&log_path).expect("state log");
+    assert!(contents.contains("seed_succeeded"), "{contents}");
+    assert_no_secret("state log", &contents, MODEL_TOKEN);
+    assert_no_secret("state log", &contents, APP_KEY);
+    assert_eq!(model.request_count(), 3);
+}
+
+#[test]
+fn redaction_parity_startup_errors_and_tool_history() {
+    let temp = TempDir::new("redaction-startup");
+    let log_path = temp.path().join("state.jsonl");
+    let model = MockOpenAi::start(|_, _| ResponseSpec::sse(text_events("unused", "stop")));
+    let config = write_config(&temp, "config.json", &default_spec(model.base_url()));
+    let fingerprint = cert_fingerprint(SERVER_CERT_DER);
+    let env = env_lookup(&[
+        ("HUE_BRIDGE_CERT_SHA256", &fingerprint),
+        ("HUE_APPLICATION_KEY", APP_KEY),
+        (STATE_LOG_ENV, log_path.to_str().expect("path")),
+    ]);
+    let args = vec!["--config".to_owned(), config.display().to_string()];
+    let (code, stdout, stderr) = run_capture(&args, "", &env, move || async move {
+        Err(HueError::discovery(format!(
+            "no bridge answered for {APP_KEY} {MODEL_TOKEN}"
+        )))
+    });
+    assert_eq!(code, 1);
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("startup failed"), "{stderr}");
+    assert!(stderr.contains("no bridge answered"), "{stderr}");
+    assert!(stderr.contains("[REDACTED] [REDACTED]"), "{stderr}");
+    assert_no_secret("stderr", &stderr, APP_KEY);
+    assert_no_secret("stderr", &stderr, MODEL_TOKEN);
+    assert_eq!(model.request_count(), 0);
+}
+
+#[test]
+fn tool_results_are_redacted_before_model_history_and_display() {
+    let temp = TempDir::new("redaction-tool-history");
+    let mut resources = snapshot_resources();
+    let mut light = light_resource_json(
+        "light-secret",
+        &format!("Lamp {APP_KEY}"),
+        true,
+        Some(50.0),
+        None,
+        None,
+    );
+    light["metadata"]["archetype"] = json!("desk_lamp");
+    resources.push(light);
+    let bridge = TestBridge::start(resources);
+    let log_path = temp.path().join("state.jsonl");
+    let model = MockOpenAi::start(|index, _| match index {
+        0 => ResponseSpec::sse(tool_call_events(&[(
+            "call_secret_light",
+            "hue_get_light",
+            r#"{"id":"light-secret"}"#,
+        )])),
+        _ => ResponseSpec::sse(text_events("Read redacted light.", "stop")),
+    });
+    let config = write_config(&temp, "config.json", &default_spec(model.base_url()));
+    let env = host_env(&log_path);
+    let args = host_args(&config, &bridge, Some("Read the light"));
+    let (code, stdout, stderr) = run_capture(&args, "", &env, no_discovery);
+    assert_eq!(code, 0, "host failed: {stderr}");
+    assert!(stdout.contains("[hue_get_light] {\"id\":\"light-secret\"}"), "{stdout:?}");
+    assert!(stdout.contains("  {\"ok\":true"), "{stdout:?}");
+    assert!(stdout.contains("[REDACTED]"), "{stdout:?}");
+    assert_no_secret("stdout", &stdout, APP_KEY);
+    assert_no_secret("stderr", &stderr, APP_KEY);
+    assert!(stderr.is_empty(), "{stderr}");
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        let messages = serde_json::to_string(&request.messages()).expect("messages JSON");
+        assert_no_secret("model messages", &messages, APP_KEY);
+    }
+    let tool_message = requests[1]
+        .messages()
+        .into_iter()
+        .find(|message| message["role"] == "tool")
+        .expect("tool message");
+    let content = tool_message["content"].as_str().expect("tool content");
+    assert!(content.contains("\"ok\":true"), "{content}");
+    assert!(content.contains("[REDACTED]"), "{content}");
+    assert_no_secret("tool history", content, APP_KEY);
+    let log_contents = std::fs::read_to_string(&log_path).expect("state log");
+    assert!(log_contents.contains("seed_succeeded"), "{log_contents}");
+    assert!(log_contents.contains("[REDACTED]"), "{log_contents}");
+    assert_no_secret("state log", &log_contents, APP_KEY);
 }

@@ -47,6 +47,7 @@ pub struct HostStreams {
     pub stdout: SharedWriter,
     pub stderr: SharedWriter,
     injected: bool,
+    is_tty: bool,
 }
 
 impl HostStreams {
@@ -60,6 +61,7 @@ impl HostStreams {
             stdout,
             stderr,
             injected: true,
+            is_tty: false,
         }
     }
 
@@ -69,7 +71,17 @@ impl HostStreams {
             stdout: SharedWriter::stdout(),
             stderr: SharedWriter::stderr(),
             injected: false,
+            is_tty: false,
         }
+    }
+
+    pub fn with_tty(mut self, is_tty: bool) -> Self {
+        self.is_tty = is_tty;
+        self
+    }
+
+    pub fn is_tty(&self) -> bool {
+        self.is_tty
     }
 
     pub fn is_injected(&self) -> bool {

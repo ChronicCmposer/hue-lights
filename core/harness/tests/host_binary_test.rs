@@ -1,11 +1,13 @@
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown as SocketShutdown, TcpListener, TcpStream};
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use libhue::BridgeEndpoint;
 use rustls::ServerConfig;
@@ -274,16 +276,25 @@ struct MockOpenAi {
 
 impl MockOpenAi {
     fn start() -> Self {
+        Self::start_with(|_| {
+            (
+                200,
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Binary reply\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                    .to_owned(),
+            )
+        })
+    }
+
+    fn start_with<H>(mut handler: H) -> Self
+    where
+        H: FnMut(usize) -> (u16, String) + Send + 'static,
+    {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let address = listener.local_addr().expect("local addr");
         let requests = Arc::new(Mutex::new(Vec::new()));
         let requests_thread = Arc::clone(&requests);
         thread::spawn(move || {
-            let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Binary reply\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
-                body.len()
-            );
+            let mut index = 0usize;
             loop {
                 let Ok((mut stream, _)) = listener.accept() else {
                     return;
@@ -296,6 +307,17 @@ impl MockOpenAi {
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .push(value);
                 }
+                let (status, body) = handler(index);
+                index += 1;
+                let (status_line, content_type) = match status {
+                    200 => ("200 OK", "text/event-stream"),
+                    500 => ("500 Internal Server Error", "application/json"),
+                    _ => ("400 Bad Request", "application/json"),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status_line}\r\nConnection: close\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
                 if stream.write_all(head.as_bytes()).is_err() {
                     continue;
                 }
@@ -322,6 +344,24 @@ impl MockOpenAi {
 
 struct BridgeState {
     resources: Vec<Value>,
+    active_streams: Arc<AtomicUsize>,
+}
+
+struct ActiveStream {
+    count: Arc<AtomicUsize>,
+}
+
+impl ActiveStream {
+    fn enter(count: Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self { count }
+    }
+}
+
+impl Drop for ActiveStream {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn binary_resources() -> Vec<Value> {
@@ -364,6 +404,7 @@ fn binary_resources() -> Vec<Value> {
 
 struct MockBridge {
     endpoint: BridgeEndpoint,
+    state: Arc<BridgeState>,
     stop: Arc<AtomicBool>,
     join: Mutex<Option<thread::JoinHandle<()>>>,
 }
@@ -372,10 +413,12 @@ impl MockBridge {
     fn start() -> Self {
         let state = Arc::new(BridgeState {
             resources: binary_resources(),
+            active_streams: Arc::new(AtomicUsize::new(0)),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
         let (sender, receiver) = std::sync::mpsc::channel();
+        let state_thread = Arc::clone(&state);
         let join = thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -393,7 +436,7 @@ impl MockBridge {
                     match tokio::time::timeout(Duration::from_millis(20), listener.accept()).await {
                         Ok(Ok((socket, _))) => {
                             let acceptor = acceptor.clone();
-                            let state = Arc::clone(&state);
+                            let state = Arc::clone(&state_thread);
                             tokio::spawn(async move {
                                 let _ = serve_bridge_connection(socket, acceptor, state).await;
                             });
@@ -409,9 +452,14 @@ impl MockBridge {
             BridgeEndpoint::parse(&format!("127.0.0.1:{}", address.port())).expect("endpoint");
         Self {
             endpoint,
+            state,
             stop,
             join: Mutex::new(Some(join)),
         }
+    }
+
+    fn active_streams(&self) -> usize {
+        self.state.active_streams.load(Ordering::SeqCst)
     }
 }
 
@@ -464,6 +512,7 @@ async fn serve_bridge_connection(
             let method = parts.next().unwrap_or_default().to_owned();
             let target = parts.next().unwrap_or_default().to_owned();
             if method == "GET" && target == "/eventstream/clip/v2" {
+                let _active = ActiveStream::enter(Arc::clone(&state.active_streams));
                 let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
                 tls.write_all(header.as_bytes()).await?;
                 tls.flush().await?;
@@ -525,6 +574,19 @@ fn write_binary_config(dir: &TempDir, base_url: &str) -> PathBuf {
         "maxToolRounds": 4
     });
     std::fs::write(&path, document.to_string()).expect("write config");
+    path
+}
+
+fn write_binary_colored_config(dir: &TempDir, base_url: &str) -> PathBuf {
+    let path = write_binary_config(dir, base_url);
+    let mut document: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("read config"))
+            .expect("config JSON");
+    document["textColor"] = json!("#000000");
+    document["thinkingTextColor"] = json!("#ff0000");
+    document["toolCallColor"] = json!("#0000ff");
+    document["agentResponseColor"] = json!("#00ff00");
+    std::fs::write(&path, document.to_string()).expect("write colored config");
     path
 }
 
@@ -620,4 +682,423 @@ fn binary_one_shot_and_repl_use_loopback_services_and_inject_snapshot() {
     assert!(log_contents.contains("seed_started"));
     assert_no_secret("state log", &log_contents, MODEL_TOKEN);
     assert_no_secret("state log", &log_contents, APP_KEY);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TerminalFlags {
+    iflag: u32,
+    oflag: u32,
+    cflag: u32,
+    lflag: u32,
+    vmin: u8,
+    vtime: u8,
+}
+
+fn terminal_flags(fd: i32) -> TerminalFlags {
+    let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { libc::tcgetattr(fd, &mut termios) },
+        0,
+        "tcgetattr failed"
+    );
+    TerminalFlags {
+        iflag: termios.c_iflag,
+        oflag: termios.c_oflag,
+        cflag: termios.c_cflag,
+        lflag: termios.c_lflag,
+        vmin: termios.c_cc[libc::VMIN as usize],
+        vtime: termios.c_cc[libc::VTIME as usize],
+    }
+}
+
+fn open_pty() -> Option<(File, File)> {
+    unsafe {
+        let master_fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        if master_fd < 0 {
+            return None;
+        }
+        if libc::grantpt(master_fd) != 0 || libc::unlockpt(master_fd) != 0 {
+            libc::close(master_fd);
+            return None;
+        }
+        let mut name = [0 as libc::c_char; 128];
+        if libc::ptsname_r(master_fd, name.as_mut_ptr(), name.len()) != 0 {
+            libc::close(master_fd);
+            return None;
+        }
+        let slave_fd = libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
+        if slave_fd < 0 {
+            libc::close(master_fd);
+            return None;
+        }
+        let mut termios: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(slave_fd, &mut termios) != 0 {
+            libc::close(slave_fd);
+            libc::close(master_fd);
+            return None;
+        }
+        termios.c_lflag &= !libc::ECHO;
+        if libc::tcsetattr(slave_fd, libc::TCSANOW, &termios) != 0 {
+            libc::close(slave_fd);
+            libc::close(master_fd);
+            return None;
+        }
+        Some((
+            File::from_raw_fd(master_fd),
+            File::from_raw_fd(slave_fd),
+        ))
+    }
+}
+
+fn after_last<'a>(text: &'a str, marker: &str) -> &'a str {
+    text.rsplit_once(marker)
+        .map(|(_, tail)| tail)
+        .unwrap_or(text)
+}
+
+struct PtySession {
+    master: File,
+    control_slave: File,
+    child: Child,
+    output: Vec<u8>,
+    before: TerminalFlags,
+}
+
+impl PtySession {
+    fn spawn(args: &[String], envs: &[(&str, &str)]) -> Option<Self> {
+        let (master, slave) = open_pty()?;
+        let before = terminal_flags(slave.as_raw_fd());
+        let stdin = slave.try_clone().ok()?;
+        let stdout = slave.try_clone().ok()?;
+        let stderr = slave.try_clone().ok()?;
+        let mut command = Command::new(binary_path());
+        command.args(args);
+        command.env_clear();
+        for (name, value) in envs {
+            command.env(name, value);
+        }
+        command.stdin(Stdio::from(stdin));
+        command.stdout(Stdio::from(stdout));
+        command.stderr(Stdio::from(stderr));
+        let child = command.spawn().expect("spawn harness binary in pty");
+        Some(Self {
+            master,
+            control_slave: slave,
+            child,
+            output: Vec::new(),
+            before,
+        })
+    }
+
+    fn output(&self) -> String {
+        String::from_utf8_lossy(&self.output).into_owned()
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) {
+        self.master.write_all(bytes).expect("write pty");
+    }
+
+    fn pump(&mut self, timeout: Duration) {
+        let fd = self.master.as_raw_fd();
+        let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+        let mut pollfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+        if ready <= 0 {
+            return;
+        }
+        let mut buffer = [0_u8; 4096];
+        let read = unsafe {
+            libc::read(
+                fd,
+                buffer.as_mut_ptr().cast::<libc::c_void>(),
+                buffer.len(),
+            )
+        };
+        if read > 0 {
+            self
+                .output
+                .extend_from_slice(&buffer[..read as usize]);
+        }
+    }
+
+    fn read_until<F>(&mut self, timeout: Duration, label: &str, predicate: F) -> String
+    where
+        F: Fn(&str) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let text = self.output();
+            if predicate(&text) {
+                return text;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                panic!("timed out waiting for {label}; output: {text:?}");
+            }
+            self.pump((deadline - now).min(Duration::from_millis(50)));
+        }
+    }
+
+    fn wait_exit(&mut self, timeout: Duration) -> i32 {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("try_wait") {
+                for _ in 0..4 {
+                    self.pump(Duration::from_millis(10));
+                }
+                return status.code().unwrap_or(-1);
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                panic!("child did not exit; output: {}", self.output());
+            }
+            self.pump(Duration::from_millis(20));
+        }
+    }
+
+    fn restored(&self) -> bool {
+        terminal_flags(self.control_slave.as_raw_fd()) == self.before
+    }
+}
+
+impl Drop for PtySession {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+#[test]
+fn pty_default_binary_editor_modes_multiline_search_history_clear_exit() {
+    let temp = TempDir::new("pty-editor");
+    let fingerprint = cert_fingerprint(SERVER_CERT_DER);
+    let model = MockOpenAi::start();
+    let bridge = MockBridge::start();
+    let config = write_binary_colored_config(&temp, &model.base_url);
+    let log_path = temp.path().join("state.jsonl");
+    let log_text = log_path.to_string_lossy().into_owned();
+    let mut envs = binary_env(&fingerprint, &log_text, None);
+    envs.push(("TERM", "xterm-256color"));
+    let args = vec![
+        "--config".to_owned(),
+        config.display().to_string(),
+        "--bridge".to_owned(),
+        bridge.endpoint.to_string(),
+    ];
+    let Some(mut pty) = PtySession::spawn(&args, &envs) else {
+        eprintln!("environment-blocked: PTY creation is not available");
+        return;
+    };
+
+    let initial = pty.read_until(Duration::from_secs(10), "initial prompt", |text| {
+        text.contains("[I]> ")
+    });
+    assert!(initial.contains("\x1b[38;5;16m[I]> \x1b[0m"), "{initial:?}");
+
+    pty.write_all(b"alpha beta");
+    pty.read_until(Duration::from_secs(10), "typed text", |text| {
+        text.contains("alpha beta")
+    });
+    pty.write_all(b"\x1b");
+    pty.read_until(Duration::from_secs(10), "normal mode", |text| {
+        text.contains("[N]> ")
+    });
+    pty.write_all(b"/beta\r");
+    pty.read_until(Duration::from_secs(10), "search match", |text| {
+        text.contains("alpha beta\r\x1b[11C")
+    });
+    pty.write_all(b"\x03");
+    let cancelled = pty.read_until(Duration::from_secs(10), "ctrl-c notice", |text| {
+        text.contains("input cancelled")
+    });
+    assert!(
+        cancelled.contains("press Ctrl+C again to exit"),
+        "{cancelled:?}"
+    );
+    pty.read_until(Duration::from_secs(10), "prompt after ctrl-c", |text| {
+        after_last(text, "input cancelled").contains("[I]> ")
+    });
+
+    pty.write_all(b"line one\nline two\r");
+    pty.read_until(Duration::from_secs(10), "first response", |text| {
+        text.contains("Binary reply")
+    });
+    pty.read_until(Duration::from_secs(10), "prompt after response", |text| {
+        after_last(text, "Binary reply").contains("[I]> ")
+    });
+    let requests = model.requests();
+    assert_eq!(requests.len(), 1);
+    let messages = requests[0]["messages"].as_array().expect("messages");
+    let last = messages.last().expect("last message");
+    assert_eq!(last["role"], "user");
+    assert_eq!(last["content"], "line one\nline two");
+
+    pty.write_all(b"\x1b[A");
+    pty.read_until(Duration::from_secs(10), "history recall", |text| {
+        let tail = after_last(text, "Binary reply");
+        tail.contains("line one") && tail.contains("line two")
+    });
+    assert_eq!(model.requests().len(), 1);
+
+    pty.write_all(b"\x03");
+    pty.read_until(Duration::from_secs(10), "clear line notice", |text| {
+        after_last(text, "Binary reply").contains("input cancelled")
+    });
+    pty.read_until(Duration::from_secs(10), "prompt after clear line", |text| {
+        after_last(text, "input cancelled").contains("[I]> ")
+    });
+
+    pty.write_all(b"/clear\r");
+    pty.read_until(Duration::from_secs(10), "clear screen", |text| {
+        after_last(text, "input cancelled").contains("\x1b[2J")
+    });
+    pty.read_until(Duration::from_secs(10), "prompt after clear", |text| {
+        after_last(text, "\x1b[2J").contains("[I]> ")
+    });
+
+    pty.write_all(b"/exit\r");
+    let code = pty.wait_exit(Duration::from_secs(10));
+    let output = pty.output();
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("[stats] summary"), "{output}");
+    assert!(
+        output.contains("turns=1 assistant_steps=1 tool_calls=0"),
+        "{output}"
+    );
+    assert!(output.contains("[I]> "), "{output}");
+    assert!(output.contains("[N]> "), "{output}");
+    assert!(pty.restored(), "terminal was not restored");
+    assert_eq!(model.requests().len(), 1);
+    let stream_deadline = Instant::now() + Duration::from_secs(5);
+    while bridge.active_streams() != 0 {
+        assert!(
+            Instant::now() < stream_deadline,
+            "SSE connection remained active after shutdown"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn pty_terminal_color_capability_failure_uses_shared_error() {
+    let temp = TempDir::new("pty-color-failure");
+    let fingerprint = cert_fingerprint(SERVER_CERT_DER);
+    let model = MockOpenAi::start();
+    let bridge = MockBridge::start();
+    let config = write_binary_colored_config(&temp, &model.base_url);
+    let log_path = temp.path().join("state.jsonl");
+    let log_text = log_path.to_string_lossy().into_owned();
+    let mut envs = binary_env(&fingerprint, &log_text, None);
+    envs.push(("TERM", "dumb"));
+    let args = vec![
+        "--config".to_owned(),
+        config.display().to_string(),
+        "--bridge".to_owned(),
+        bridge.endpoint.to_string(),
+    ];
+    let Some(mut pty) = PtySession::spawn(&args, &envs) else {
+        eprintln!("environment-blocked: PTY creation is not available");
+        return;
+    };
+    let code = pty.wait_exit(Duration::from_secs(10));
+    let output = pty.output();
+    assert_eq!(code, 1, "{output}");
+    assert!(output.contains("terminal does not support 256 colors"), "{output}");
+    assert!(output.contains("TERM=\"dumb\""), "{output}");
+    assert!(!output.contains("\x1b["), "{output}");
+    assert!(pty.restored(), "terminal was not restored");
+    assert_eq!(model.requests().len(), 0);
+}
+
+#[test]
+fn pty_single_sigint_shows_graceful_notice_and_restores_terminal() {
+    let temp = TempDir::new("pty-sigint-graceful");
+    let fingerprint = cert_fingerprint(SERVER_CERT_DER);
+    let model = MockOpenAi::start();
+    let bridge = MockBridge::start();
+    let config = write_binary_config(&temp, &model.base_url);
+    let log_path = temp.path().join("state.jsonl");
+    let log_text = log_path.to_string_lossy().into_owned();
+    let mut envs = binary_env(&fingerprint, &log_text, None);
+    envs.push(("TERM", "xterm-256color"));
+    let args = vec![
+        "--config".to_owned(),
+        config.display().to_string(),
+        "--bridge".to_owned(),
+        bridge.endpoint.to_string(),
+    ];
+    let Some(mut pty) = PtySession::spawn(&args, &envs) else {
+        eprintln!("environment-blocked: PTY creation is not available");
+        return;
+    };
+    pty.read_until(Duration::from_secs(10), "initial prompt", |text| {
+        text.contains("[I]> ")
+    });
+    let pid = pty.child.id() as libc::pid_t;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+    let code = pty.wait_exit(Duration::from_secs(10));
+    let output = pty.output();
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("shutting down gracefully (press Ctrl+C again to force exit)"),
+        "{output}"
+    );
+    assert!(output.contains("[stats] summary"), "{output}");
+    assert!(pty.restored(), "terminal was not restored");
+    assert_eq!(model.requests().len(), 0);
+}
+
+#[test]
+fn pty_forced_signal_exits_130_and_restores_terminal() {
+    let temp = TempDir::new("pty-sigint-force");
+    let fingerprint = cert_fingerprint(SERVER_CERT_DER);
+    let model = MockOpenAi::start_with(|_| {
+        thread::sleep(Duration::from_millis(500));
+        (
+            200,
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Binary reply\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                .to_owned(),
+        )
+    });
+    let bridge = MockBridge::start();
+    let config = write_binary_config(&temp, &model.base_url);
+    let log_path = temp.path().join("state.jsonl");
+    let log_text = log_path.to_string_lossy().into_owned();
+    let mut envs = binary_env(&fingerprint, &log_text, None);
+    envs.push(("TERM", "xterm-256color"));
+    let args = vec![
+        "--config".to_owned(),
+        config.display().to_string(),
+        "--bridge".to_owned(),
+        bridge.endpoint.to_string(),
+    ];
+    let Some(mut pty) = PtySession::spawn(&args, &envs) else {
+        eprintln!("environment-blocked: PTY creation is not available");
+        return;
+    };
+    pty.read_until(Duration::from_secs(10), "initial prompt", |text| {
+        text.contains("[I]> ")
+    });
+    pty.write_all(b"slow prompt\r");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while model.requests().is_empty() {
+        assert!(Instant::now() < deadline, "model request was not received");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let pid = pty.child.id() as libc::pid_t;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    let code = pty.wait_exit(Duration::from_secs(10));
+    let output = pty.output();
+    assert_eq!(code, 130, "{output}");
+    assert!(!output.contains("[stats] summary"), "{output}");
+    assert!(pty.restored(), "terminal was not restored");
+    assert_eq!(model.requests().len(), 1);
 }

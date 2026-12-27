@@ -134,10 +134,18 @@ pub trait StateUpdateLogger: Send + Sync {
 pub struct FileStateLogger {
     path: PathBuf,
     file: Mutex<File>,
+    redaction_patterns: Vec<String>,
 }
 
 impl FileStateLogger {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StateLogError> {
+        Self::open_with_redaction(path, &[])
+    }
+
+    pub fn open_with_redaction(
+        path: impl AsRef<Path>,
+        secrets: &[&str],
+    ) -> Result<Self, StateLogError> {
         let path = path.as_ref().to_path_buf();
         let path_label = path.display().to_string();
         if let Some(parent) = path.parent() {
@@ -156,14 +164,34 @@ impl FileStateLogger {
                 path: path_label,
                 message: error.to_string(),
             })?;
+        let mut redaction_patterns = Vec::new();
+        for secret in secrets.iter().copied().filter(|secret| !secret.is_empty()) {
+            let quoted = serde_json::to_string(secret).map_err(|error| StateLogError::Encode {
+                message: error.to_string(),
+            })?;
+            let escaped = quoted[1..quoted.len() - 1].to_owned();
+            if !redaction_patterns.contains(&escaped) {
+                redaction_patterns.push(escaped);
+            }
+        }
+        redaction_patterns.sort_by(|left, right| right.len().cmp(&left.len()));
         Ok(Self {
             path,
             file: Mutex::new(file),
+            redaction_patterns,
         })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    fn redact(&self, line: String) -> String {
+        let mut line = line;
+        for pattern in &self.redaction_patterns {
+            line = line.replace(pattern, "[REDACTED]");
+        }
+        line
     }
 }
 
@@ -177,6 +205,7 @@ impl StateUpdateLogger for FileStateLogger {
     fn log(&self, record: &StateUpdateRecord) -> Result<(), StateLogError> {
         let path_label = self.path.display().to_string();
         let mut line = encode_record(record)?;
+        line = self.redact(line);
         line.push('\n');
         let mut file = self
             .file

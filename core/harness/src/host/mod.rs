@@ -38,6 +38,7 @@ struct SessionIoState {
     stdout: SharedWriter,
     stderr: SharedWriter,
     line_buffer: Mutex<Option<CString>>,
+    is_tty: bool,
 }
 
 impl SessionIoState {
@@ -210,8 +211,18 @@ unsafe extern "C" fn write_output_callback(
     outcome.unwrap_or(1)
 }
 
-unsafe extern "C" fn is_tty_callback(_user_data: *mut c_void) -> c_int {
-    0
+unsafe extern "C" fn is_tty_callback(user_data: *mut c_void) -> c_int {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if user_data.is_null() {
+            return 0;
+        }
+        let context = unsafe { &*(user_data as *const CallbackContext) };
+        match context.io.as_ref() {
+            Some(io) if io.is_tty => 1,
+            _ => 0,
+        }
+    }));
+    outcome.unwrap_or(0)
 }
 
 unsafe extern "C" fn clear_screen_callback(user_data: *mut c_void) -> c_int {
@@ -345,17 +356,18 @@ where
             return 1;
         }
     };
-    let logger: Arc<dyn StateUpdateLogger> = match FileStateLogger::open(&log_path) {
-        Ok(logger) => Arc::new(logger),
-        Err(error) => {
-            write_error(
-                &stderr,
-                &secrets,
-                &format!("startup failed: {error}"),
-            );
-            return 1;
-        }
-    };
+    let logger: Arc<dyn StateUpdateLogger> =
+        match FileStateLogger::open_with_redaction(&log_path, &secrets) {
+            Ok(logger) => Arc::new(logger),
+            Err(error) => {
+                write_error(
+                    &stderr,
+                    &secrets,
+                    &format!("startup failed: {error}"),
+                );
+                return 1;
+            }
+        };
     let harness = match Harness::start(
         HarnessOptions::new(endpoint, trust.clone()).with_logger(logger),
     ) {
@@ -451,6 +463,7 @@ fn run_session(
             stdout: stdout.clone(),
             stderr: stderr.clone(),
             line_buffer: Mutex::new(None),
+            is_tty: streams.is_tty(),
         })
     } else {
         None
