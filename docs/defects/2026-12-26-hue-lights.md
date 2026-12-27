@@ -249,3 +249,13 @@ No other defects found. Checked all new and changed files in both repositories f
 - Evidence: `hue-harness` failed at startup after bridge seed with `startup snapshot failed: protocol: cached grouped_light 04fff3e8-d034-4e98-82d4-317bc09a2cef could not be decoded`. A live `GET /clip/v2/resource` showed all 21 grouped lights return `"color": {}` and `"color_temperature": {}`; `GroupedLightResource` decoded the optional `color` field as `Option<ColorState>` and failed because `ColorState::xy` is required. Fixed with `deserialize_optional_state` on optional read-model state fields in `LightResource`, `GroupedLightResource`, and `SceneActionState`, treating only empty objects as `None`; added `//core/libhue:models_test` `empty_optional_state_objects_decode_as_absent` and `//core/harness:store_test` `grouped_light_empty_optional_state_objects_decode_in_store_selectors`. `bazel test //core/libhue/... //core/tools/... //core/harness/... //tools/... --jobs=1 --nocache_test_results --test_output=errors` passes 28/28.
 - Description: The typed read model did not tolerate optional state objects that a real Hue bridge serializes as empty objects for unsupported capabilities, so the seeded cache could not be decoded into a startup snapshot.
 - Resolution or next step: Added the read-model deserializer in `core/libhue/src/models.rs`, documented empty optional state handling in `core/libhue/README.md`, and added regression coverage; mutation request state models remain strict and still reject empty nested objects.
+
+## Post-completion Hue-harness nested state prompt-accounting failure — 2026-12-27
+
+### H2-04
+- Severity: Medium
+- Category: Reliability / prompt accounting
+- Status: fixed
+- Evidence: Live `hue-harness` reported `turn failed: context error: prompt accounting failed: message 8: tool call 0 parameter "state" must be a scalar value`. Hue model tools send `state` as a nested JSON object such as `{"on":{"on":true}}`; the pinned MiniCPM prompt renderer rejected object and array parameters during prompt accounting. The harness fix renders non-scalar parameters as Python `tojson` JSON text with CDATA protection when needed; `//core/framework:minicpm_prompt_test` and `//core/framework:agent_test` now cover array and nested Hue-like tool arguments, and the focused framework suite passes 19/19.
+- Description: Valid Hue mutation tool calls with nested object state could not be projected through MiniCPM prompt accounting, so a live turn failed before returning a tool result.
+- Resolution or next step: Fixed in Harness `core/framework/src/prompt/minicpm.rs` with fixtures, regression tests, and README updates; the prebuilt `libharness` pin remains `v0.3.27` until a new release is explicitly approved and published.
