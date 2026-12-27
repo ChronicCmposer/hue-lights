@@ -88,7 +88,10 @@ lets callers set timeouts and retries:
 
 List and single queries validate every returned resource type, map per-resource
 bridge errors into `HueError`, and map missing resources to `not_found`.
-Resource IDs are 1 to 128 ASCII alphanumeric, `-`, or `_` characters.
+Resource IDs are 1 to 128 ASCII alphanumeric, `-`, or `_` characters. Optional
+read-model state fields decode an empty object (`{}`) as absent (`None`), so
+grouped lights that expose no color or color-temperature state still decode;
+non-empty malformed state objects remain errors.
 
 ### Mutation methods
 

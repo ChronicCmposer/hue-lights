@@ -298,6 +298,40 @@ fn snapshot_validation_rejects_missing_identity_without_echoing_values() {
 }
 
 #[test]
+fn grouped_light_empty_optional_state_objects_decode_in_store_selectors() {
+    let store = seeded(vec![
+        light_json("light-1", "device-1", "Alpha", true, 70.0),
+        room_json(
+            "room-1",
+            "Living Room",
+            json!([{"rid": "light-1", "rtype": "light"}]),
+        ),
+        json!({
+            "id": "grouped-room",
+            "type": "grouped_light",
+            "id_v1": "/groups/1/grouped_light",
+            "owner": {"rid": "room-1", "rtype": "room"},
+            "on": {"on": true},
+            "dimming": {"brightness": 65.61},
+            "dimming_delta": {},
+            "color_temperature": {},
+            "color_temperature_delta": {},
+            "color": {},
+            "alert": {"action_values": ["breathe"]},
+            "signaling": {"signal_values": ["alternating", "no_signal", "on_off", "on_off_color"]},
+            "dynamics": {}
+        }),
+    ]);
+
+    let groups = store.state().groups().expect("groups selector");
+    assert_eq!(groups.len(), 1);
+    let grouped = groups[0].grouped_light().expect("grouped light");
+    assert_eq!(grouped.dimming().expect("dimming").brightness(), 65.61);
+    assert!(grouped.color_temperature().is_none());
+    assert!(grouped.color().is_none());
+}
+
+#[test]
 fn seed_started_increments_generation_and_requests_seed_effect() {
     let initial = StoreState::default();
 

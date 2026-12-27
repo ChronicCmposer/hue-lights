@@ -4,6 +4,21 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::HueError;
 
+fn deserialize_optional_state<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match value {
+        None => Ok(None),
+        Some(serde_json::Value::Object(map)) if map.is_empty() => Ok(None),
+        Some(value) => serde_json::from_value(value)
+            .map(Some)
+            .map_err(<D::Error as serde::de::Error>::custom),
+    }
+}
+
 pub const MAX_RESOURCE_ID_LEN: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -381,8 +396,11 @@ pub struct LightResource {
     owner: ResourceIdentifier,
     metadata: ResourceMetadata,
     on: OnState,
+    #[serde(default, deserialize_with = "deserialize_optional_state")]
     dimming: Option<DimmingState>,
+    #[serde(default, deserialize_with = "deserialize_optional_state")]
     color_temperature: Option<ColorTemperatureState>,
+    #[serde(default, deserialize_with = "deserialize_optional_state")]
     color: Option<ColorState>,
     mode: Option<String>,
 }
@@ -535,8 +553,11 @@ pub struct GroupedLightResource {
     id_v1: Option<String>,
     owner: ResourceIdentifier,
     on: OnState,
+    #[serde(default, deserialize_with = "deserialize_optional_state")]
     dimming: Option<DimmingState>,
+    #[serde(default, deserialize_with = "deserialize_optional_state")]
     color_temperature: Option<ColorTemperatureState>,
+    #[serde(default, deserialize_with = "deserialize_optional_state")]
     color: Option<ColorState>,
 }
 
@@ -595,9 +616,13 @@ impl SceneStatus {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SceneActionState {
+    #[serde(default, deserialize_with = "deserialize_optional_state")]
     on: Option<OnState>,
+    #[serde(default, deserialize_with = "deserialize_optional_state")]
     dimming: Option<DimmingState>,
+    #[serde(default, deserialize_with = "deserialize_optional_state")]
     color_temperature: Option<ColorTemperatureState>,
+    #[serde(default, deserialize_with = "deserialize_optional_state")]
     color: Option<ColorState>,
 }
 

@@ -271,6 +271,63 @@ fn nullable_and_optional_fields_accept_null_or_absence() {
 }
 
 #[test]
+fn empty_optional_state_objects_decode_as_absent() {
+    let light_json = r#"{
+        "id": "light-empty-state",
+        "type": "light",
+        "owner": {"rid": "device-1", "rtype": "device"},
+        "metadata": {"name": "Empty State"},
+        "on": {"on": false},
+        "dimming": {},
+        "color_temperature": {},
+        "color": {}
+    }"#;
+    let light: LightResource = serde_json::from_str(light_json).expect("light empty states");
+    assert!(light.dimming().is_none());
+    assert!(light.color_temperature().is_none());
+    assert!(light.color().is_none());
+
+    let grouped_json = r#"{
+        "id": "grouped-empty-state",
+        "type": "grouped_light",
+        "owner": {"rid": "room-1", "rtype": "room"},
+        "on": {"on": true},
+        "dimming": {"brightness": 65.61},
+        "color_temperature": {},
+        "color": {}
+    }"#;
+    let grouped: GroupedLightResource =
+        serde_json::from_str(grouped_json).expect("grouped empty states");
+    assert_eq!(grouped.dimming().expect("dimming").brightness(), 65.61);
+    assert!(grouped.color_temperature().is_none());
+    assert!(grouped.color().is_none());
+
+    let scene_json = r#"{
+        "id": "scene-empty-state",
+        "type": "scene",
+        "actions": [
+            {
+                "target": {"rid": "light-empty-state", "rtype": "light"},
+                "action": {
+                    "on": {},
+                    "dimming": {},
+                    "color_temperature": {},
+                    "color": {}
+                }
+            }
+        ],
+        "group": {"rid": "room-1", "rtype": "room"},
+        "metadata": {"name": "Empty Action"}
+    }"#;
+    let scene: SceneResource = serde_json::from_str(scene_json).expect("scene empty states");
+    let action = &scene.actions()[0].action();
+    assert!(action.on().is_none());
+    assert!(action.dimming().is_none());
+    assert!(action.color_temperature().is_none());
+    assert!(action.color().is_none());
+}
+
+#[test]
 fn models_reject_missing_required_fields_and_unknown_resource_types() {
     let error = serde_json::from_str::<LightResource>(
         r#"{"id":"light-1","type":"light","metadata":{"name":"No owner"},"on":{"on":true}}"#,
