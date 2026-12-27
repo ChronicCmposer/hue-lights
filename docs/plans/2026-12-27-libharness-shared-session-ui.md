@@ -1,6 +1,6 @@
 ---
 status: planned
-phase: 1
+phase: 2
 updated: 2026-12-27
 ---
 
@@ -81,12 +81,12 @@ The previous Hue-lights plan is complete and pinned `libharness` `v0.3.27`. This
 
 ### Phase S2: Framework session library — theme, renderer, and stats
 
-- [ ] S2.1 Add a `framework_session` Rust library target under `core/framework` (for example `//core/framework:framework_session`) using the existing pinned dependencies. It exposes the shared UI modules to both native Rust and C ABI code; it does not depend on `harness_cli`.
-- [ ] S2.2 Move `theme.rs`, `render.rs`, and `stats.rs` from `core/harness_cli/src` into the framework session library. Change theme construction to read shared color values from `CommonConfig` (or an explicit color settings value) rather than a harness-cli-only `Config`; keep `from_colors`, terminal color capability checks, color parsing, quantization, section rendering, tool formatting, and stats formatting behavior unchanged.
-- [ ] S2.3 Move the theme, renderer, and stats tests into framework test targets, adapting imports and using shared common config values. Update `core/harness_cli` source, BUILD targets, and existing tests to import these modules from `framework_session`; delete the moved source files from `harness_cli`.
-- [ ] S2.4 Update framework and `harness_cli` docs for the new shared UI module location and dependency direction.
-- [ ] S2.5 Verify: `bazel test //core/framework:theme_test //core/framework:render_test //core/framework:stats_test //core/framework:config_test //core/harness_cli:config_test //core/harness_cli:cli_test --jobs=1 --nocache_test_results --test_output=errors` and `bazel build //core/harness_cli:harness_cli_core --jobs=1`.
-- [ ] S2.6 Review and log defects: review behavior parity of ANSI/plain output, tool formatting, stats, common color mapping, dependency direction, comment-free sources, ownership and modes; log `S2-NN`; commit locally.
+- [x] S2.1 Add a `framework_session` Rust library target under `core/framework` (for example `//core/framework:framework_session`) using the existing pinned dependencies. It exposes the shared UI modules to both native Rust and C ABI code; it does not depend on `harness_cli`.
+- [x] S2.2 Move `theme.rs`, `render.rs`, and `stats.rs` from `core/harness_cli/src` into the framework session library. Change theme construction to read shared color values from `CommonConfig` (or an explicit color settings value) rather than a harness-cli-only `Config`; keep `from_colors`, terminal color capability checks, color parsing, quantization, section rendering, tool formatting, and stats formatting behavior unchanged.
+- [x] S2.3 Move the theme, renderer, and stats tests into framework test targets, adapting imports and using shared common config values. Update `core/harness_cli` source, BUILD targets, and existing tests to import these modules from `framework_session`; delete the moved source files from `harness_cli`.
+- [x] S2.4 Update framework and `harness_cli` docs for the new shared UI module location and dependency direction.
+- [x] S2.5 Verify: `bazel test //core/framework:theme_test //core/framework:render_test //core/framework:stats_test //core/framework:config_test //core/harness_cli:config_test //core/harness_cli:cli_test --jobs=1 --nocache_test_results --test_output=errors` and `bazel build //core/harness_cli:harness_cli_core --jobs=1`.
+- [x] S2.6 Review and log defects: review behavior parity of ANSI/plain output, tool formatting, stats, common color mapping, dependency direction, comment-free sources, ownership and modes; log `S2-NN`; commit locally.
 
 ### Phase S3: Shared input and key decoding
 
@@ -195,3 +195,4 @@ The previous Hue-lights plan is complete and pinned `libharness` `v0.3.27`. This
 - For Bazel commands that compile or link heavy Rust targets, use `--jobs=1`; record environment-blocked results with command and evidence rather than treating them as code defects.
 - 2026-12-27: The H2-04 MiniCPM nested tool-call parameter fix was published as `libharness` `v0.3.28` (commit `83e920457004fb8cab8c2e99d3c8cd8a69bd3dbd`) and pinned in Hue-lights; the shared-session release in Phase S9/U1 will therefore use the next patch after `v0.3.28` (`v0.3.29`).
 - 2026-12-27: Phase S1 completed and passed its phase gate (all S1 tasks verified, reviewed, and logged with no open defects).
+- 2026-12-27: Phase S2 completed and passed its phase gate (all S2 tasks verified, reviewed, and logged with no open defects).
