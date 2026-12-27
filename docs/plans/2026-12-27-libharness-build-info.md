@@ -1,6 +1,6 @@
 ---
 status: blocked
-phase: 7
+phase: 8
 updated: 2026-12-27
 ---
 
@@ -148,9 +148,21 @@ Settled by design grilling on 2026-12-27 (Q1–Q13), then confirmed by the user.
 
 ### Phase U3: Hue-lights final verification and defect audit
 
-- [ ] U3.1 Run the hue-lights gate: `bazel build //... --jobs=1`, `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors`, and `bazel run //tools:verify`; record any environment-blocked result with evidence.
+- [x] U3.1 Run the hue-lights gate: `bazel build //... --jobs=1`, `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors`, and `bazel run //tools:verify`; record any environment-blocked result with evidence.
 - [ ] U3.2 Audit the complete diff: comment-free sources, ownership/modes, no unrelated edits, docs and plan copies synchronized, no open Critical or High defect.
-- [ ] U3.3 Update plan status in the run-local `implementation-plan.md` and `docs/plans/2026-12-27-libharness-build-info.md`; log `U3-NN` (`No defects found.` if none); commit locally.
+- [x] U3.3 Update plan status in the run-local `implementation-plan.md` and `docs/plans/2026-12-27-libharness-build-info.md`; log `U3-NN` (`No defects found.` if none); commit locally.
+
+#### Phase U3 blocked outcome (2026-12-27)
+
+- Prerequisite: Phase U2 is blocked (`U2-01`, `U2-02`, both High/blocked), and the hue-lights build_info implementation is absent. `third_party/libharness/pin.json` still pins `0.3.30`, and `git diff --name-only 831309f..HEAD` lists only `docs/plans/2026-12-27-libharness-build-info.md` and `docs/defects/2026-12-26-hue-lights.md` (no source, test, README, or pin change).
+- U3.1 hue-lights gate (run 2026-12-27 on the unchanged baseline):
+  - `bazel build --workspace_status_command=/bin/true //third_party/workspace-tools:workspace_status --jobs=1` (one-time workspace-status bootstrap) succeeded.
+  - `bazel build //... --jobs=1` -> `Build completed successfully, 8 total actions` (21.1s).
+  - `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors` -> `Executed 124 out of 124 tests: 124 tests pass.` (comment lints `//tools/lint/c:no_comments` and `//tools/lint/starlark:no_comments` passed).
+  - `bazel run //tools:verify --jobs=1` -> passed (`build` and `test` steps; `124 tests pass`).
+  - These results cover the pre-existing baseline only; they do not verify any build_info change because no hue-lights build_info change has landed.
+- U3.2 audit: plan-scoped diff is docs-only; `docs/plans/2026-12-27-libharness-build-info.md` and `docs/defects/2026-12-26-hue-lights.md` are owner `999:992`, mode `0660`; `docs`, `docs/plans`, `docs/defects` are `999:992` mode `0770`; `git diff --check 831309f..HEAD` is clean; run-local and repository plan copies are identical; comment-free sources are unaffected (docs only); open High defects `U2-01`, `U2-02`, `U3-01` remain.
+- Action: logged `U3-01` (High, `Process / phase dependency`, blocked); did not run Phase U4; committed locally.
 
 ### Phase U4: hue-lights v0.1.2 release
 
@@ -171,3 +183,5 @@ Settled by design grilling on 2026-12-27 (Q1–Q13), then confirmed by the user.
 
 - 2026-12-27: Phase U1 blocked at U1.1. Phase S5 is blocked and recorded no `v0.3.31` release provenance (tag commit, asset URL, archive/binary/header SHA-256). Confirmed tag `v0.3.31` still points to pre-build_info commit `a3464cd` on both remotes and no `v0.3.31` GitHub release or `v0.3.32` tag exists. Logged `U1-01` and `U1-02` (both High, blocked); `third_party/libharness/pin.json` remains at `0.3.30`; no verification run and no pin/docs changes.
 - 2026-12-27: Phase U2 blocked at U2.1. Phase U1 is blocked (`U1-01`, `U1-02`), and the pinned libharness `0.3.30` header and archive lack `libharness_config_resolve_path`, the `libharness_session_options` `build_info_json`/`config_path` fields, and the auto-registered `build_info` tool, so U2.1/U2.2 cannot compile or pass. Logged `U2-01` and `U2-02` (both High, blocked); no source, test, docs, or pin change and no verification run; Phase U3 must not start.
+
+- 2026-12-27: Phase U3 blocked. Phase U2 is blocked (`U2-01`, `U2-02`), so the hue-lights build_info implementation is absent (`pin.json` still `0.3.30`; plan-scoped diff is docs-only). Ran the U3.1 gate on the unchanged baseline: `bazel build //... --jobs=1` succeeded, `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors` passed 124/124, and `bazel run //tools:verify --jobs=1` passed. Logged `U3-01` (High, blocked); no Phase U4 work, no push/tag/publish/deploy.
