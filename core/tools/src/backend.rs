@@ -865,9 +865,29 @@ pub trait HueBackend: Send + Sync {
 
     fn get_light(&self, id: &ResourceId) -> HueResult<HueReadResult<LightResource>>;
 
+    fn get_light_fresh(
+        &self,
+        id: &ResourceId,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<LightResource>> {
+        let _ = (fresh, max_age_ms);
+        self.get_light(id)
+    }
+
     fn list_groups(&self) -> HueResult<HueReadResult<Vec<GroupView>>>;
 
     fn get_group(&self, id: &ResourceId) -> HueResult<HueReadResult<GroupView>>;
+
+    fn get_group_fresh(
+        &self,
+        id: &ResourceId,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<GroupView>> {
+        let _ = (fresh, max_age_ms);
+        self.get_group(id)
+    }
 
     fn list_scenes(&self) -> HueResult<HueReadResult<Vec<SceneResource>>>;
 

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use hue_tools::{
     BrightnessAdjustment, Freshness, HueBackend, HueReadResult, HueReadSource, HueResult,
@@ -1419,6 +1419,133 @@ impl HueStoreBackend {
             })
             .collect())
     }
+    fn max_age_threshold(&self, max_age_ms: u64) -> String {
+        let now = self.store.now();
+        let cutoff = now
+            .checked_sub(Duration::from_millis(max_age_ms))
+            .unwrap_or(UNIX_EPOCH);
+        crate::state_log::format_timestamp(cutoff)
+    }
+
+    fn light_cache_is_fresh(&self, key: &ResourceKey, max_age_ms: u64) -> bool {
+        let threshold = self.max_age_threshold(max_age_ms);
+        self.store.select(|state| {
+            state
+                .resource(key)
+                .map(|snapshot| {
+                    !snapshot.updated_at().is_empty()
+                        && snapshot.updated_at() >= threshold.as_str()
+                })
+                .unwrap_or(false)
+        })
+    }
+
+    fn group_cache_is_fresh(&self, id: &ResourceId, max_age_ms: u64) -> bool {
+        let threshold = self.max_age_threshold(max_age_ms);
+        let group_types = [
+            ResourceType::Room.as_str(),
+            ResourceType::Zone.as_str(),
+            ResourceType::GroupedLight.as_str(),
+            ResourceType::Light.as_str(),
+        ];
+        self.store.select(|state| {
+            state.group(id).is_ok()
+                && state
+                    .newest_updated_at(&group_types)
+                    .map(|timestamp| timestamp >= threshold.as_str())
+                    .unwrap_or(false)
+        })
+    }
+
+    fn read_light(
+        &self,
+        id: &ResourceId,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<LightResource>> {
+        let key = ResourceKey::new(ResourceType::Light.as_str(), id.clone());
+        let cache_allowed = !fresh
+            && max_age_ms
+                .map(|max_age| self.light_cache_is_fresh(&key, max_age))
+                .unwrap_or(true);
+        if self.connected() && cache_allowed {
+            let cached = self.store.select(|state| {
+                state.light(id).map(|light| {
+                    let as_of = state
+                        .resource(&key)
+                        .map(|snapshot| snapshot.updated_at().to_owned());
+                    (light, as_of)
+                })
+            });
+            if let Ok((light, as_of)) = cached {
+                let as_of = as_of
+                    .filter(|updated_at| !updated_at.is_empty())
+                    .unwrap_or_else(|| self.store.now_timestamp());
+                let freshness =
+                    self.build_freshness(&[key.clone()], HueReadSource::Cache, &as_of);
+                return Ok(
+                    HueReadResult::new(light, HueReadSource::Cache, as_of)
+                        .with_freshness(freshness),
+                );
+            }
+        }
+        self.dispatch(StoreAction::LiveFetchStarted { key: key.clone() })?;
+        if let Some(FetchStatus::Failed(error)) = self
+            .store
+            .select(|state| state.fetch_status(&key).cloned())
+        {
+            return Err(error);
+        }
+        let light = self.store.select(|state| state.light(id))?;
+        let as_of = self.snapshot_timestamp(&key);
+        let freshness = self.build_freshness(&[key], HueReadSource::Live, &as_of);
+        Ok(HueReadResult::new(light, HueReadSource::Live, as_of).with_freshness(freshness))
+    }
+
+    fn read_group(
+        &self,
+        id: &ResourceId,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<GroupView>> {
+        let group_types = [
+            ResourceType::Room.as_str(),
+            ResourceType::Zone.as_str(),
+            ResourceType::GroupedLight.as_str(),
+            ResourceType::Light.as_str(),
+        ];
+        let cache_allowed = !fresh
+            && max_age_ms
+                .map(|max_age| self.group_cache_is_fresh(id, max_age))
+                .unwrap_or(true);
+        if self.connected() && cache_allowed {
+            let cached = self.store.select(|state| {
+                state.group(id).map(|group| {
+                    let as_of = state
+                        .newest_updated_at(&group_types)
+                        .map(str::to_owned);
+                    (group, as_of)
+                })
+            });
+            if let Ok((group, as_of)) = cached {
+                let as_of = as_of.unwrap_or_else(|| self.store.now_timestamp());
+                let key = ResourceKey::new(group.kind().as_str(), group.id().clone());
+                let freshness =
+                    self.build_freshness(&[key], HueReadSource::Cache, &as_of);
+                return Ok(
+                    HueReadResult::new(group, HueReadSource::Cache, as_of)
+                        .with_freshness(freshness),
+                );
+            }
+        }
+        self.refresh_all()?;
+        let group = self.store.select(|state| state.group(id))?;
+        let as_of = self.read_timestamp(&group_types);
+        let key = ResourceKey::new(group.kind().as_str(), group.id().clone());
+        let freshness = self.build_freshness(&[key], HueReadSource::Live, &as_of);
+        Ok(HueReadResult::new(group, HueReadSource::Live, as_of).with_freshness(freshness))
+    }
+
     fn write_light(
         &self,
         id: &ResourceId,
@@ -1579,39 +1706,16 @@ impl HueBackend for HueStoreBackend {
     }
 
     fn get_light(&self, id: &ResourceId) -> HueResult<HueReadResult<LightResource>> {
-        let key = ResourceKey::new(ResourceType::Light.as_str(), id.clone());
-        if self.connected() {
-            let cached = self.store.select(|state| {
-                state.light(id).map(|light| {
-                    let as_of = state
-                        .resource(&key)
-                        .map(|snapshot| snapshot.updated_at().to_owned());
-                    (light, as_of)
-                })
-            });
-            if let Ok((light, as_of)) = cached {
-                let as_of = as_of
-                    .filter(|updated_at| !updated_at.is_empty())
-                    .unwrap_or_else(|| self.store.now_timestamp());
-                let freshness =
-                    self.build_freshness(&[key.clone()], HueReadSource::Cache, &as_of);
-                return Ok(
-                    HueReadResult::new(light, HueReadSource::Cache, as_of)
-                        .with_freshness(freshness),
-                );
-            }
-        }
-        self.dispatch(StoreAction::LiveFetchStarted { key: key.clone() })?;
-        if let Some(FetchStatus::Failed(error)) = self
-            .store
-            .select(|state| state.fetch_status(&key).cloned())
-        {
-            return Err(error);
-        }
-        let light = self.store.select(|state| state.light(id))?;
-        let as_of = self.snapshot_timestamp(&key);
-        let freshness = self.build_freshness(&[key], HueReadSource::Live, &as_of);
-        Ok(HueReadResult::new(light, HueReadSource::Live, as_of).with_freshness(freshness))
+        self.read_light(id, false, None)
+    }
+
+    fn get_light_fresh(
+        &self,
+        id: &ResourceId,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<LightResource>> {
+        self.read_light(id, fresh, max_age_ms)
     }
 
     fn list_groups(&self) -> HueResult<HueReadResult<Vec<GroupView>>> {
@@ -1634,38 +1738,16 @@ impl HueBackend for HueStoreBackend {
     }
 
     fn get_group(&self, id: &ResourceId) -> HueResult<HueReadResult<GroupView>> {
-        let group_types = [
-            ResourceType::Room.as_str(),
-            ResourceType::Zone.as_str(),
-            ResourceType::GroupedLight.as_str(),
-            ResourceType::Light.as_str(),
-        ];
-        if self.connected() {
-            let cached = self.store.select(|state| {
-                state.group(id).map(|group| {
-                    let as_of = state
-                        .newest_updated_at(&group_types)
-                        .map(str::to_owned);
-                    (group, as_of)
-                })
-            });
-            if let Ok((group, as_of)) = cached {
-                let as_of = as_of.unwrap_or_else(|| self.store.now_timestamp());
-                let key = ResourceKey::new(group.kind().as_str(), group.id().clone());
-                let freshness =
-                    self.build_freshness(&[key], HueReadSource::Cache, &as_of);
-                return Ok(
-                    HueReadResult::new(group, HueReadSource::Cache, as_of)
-                        .with_freshness(freshness),
-                );
-            }
-        }
-        self.refresh_all()?;
-        let group = self.store.select(|state| state.group(id))?;
-        let as_of = self.read_timestamp(&group_types);
-        let key = ResourceKey::new(group.kind().as_str(), group.id().clone());
-        let freshness = self.build_freshness(&[key], HueReadSource::Live, &as_of);
-        Ok(HueReadResult::new(group, HueReadSource::Live, as_of).with_freshness(freshness))
+        self.read_group(id, false, None)
+    }
+
+    fn get_group_fresh(
+        &self,
+        id: &ResourceId,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<GroupView>> {
+        self.read_group(id, fresh, max_age_ms)
     }
 
     fn list_scenes(&self) -> HueResult<HueReadResult<Vec<SceneResource>>> {

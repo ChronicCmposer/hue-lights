@@ -26,6 +26,7 @@ struct FakeBackend {
     source: HueReadSource,
     as_of: String,
     freshness: BTreeMap<String, Freshness>,
+    last_fresh: Mutex<Option<(bool, Option<u64>)>>,
     calls: Mutex<Vec<String>>,
 }
 
@@ -41,6 +42,7 @@ impl FakeBackend {
             source: HueReadSource::Cache,
             as_of: DEFAULT_AS_OF.to_owned(),
             freshness: BTreeMap::new(),
+            last_fresh: Mutex::new(None),
             calls: Mutex::new(Vec::new()),
         }
     }
@@ -75,6 +77,26 @@ impl HueBackend for FakeBackend {
     fn get_light(&self, id: &ResourceId) -> HueResult<HueReadResult<LightResource>> {
         self.record(format!("get_light:{}", id.as_str()));
         self.read(self.light.clone())
+    }
+
+    fn get_light_fresh(
+        &self,
+        id: &ResourceId,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<LightResource>> {
+        *self.last_fresh.lock().expect("fresh lock") = Some((fresh, max_age_ms));
+        self.get_light(id)
+    }
+
+    fn get_group_fresh(
+        &self,
+        id: &ResourceId,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<GroupView>> {
+        *self.last_fresh.lock().expect("fresh lock") = Some((fresh, max_age_ms));
+        self.get_group(id)
     }
 
     fn list_groups(&self) -> HueResult<HueReadResult<Vec<GroupView>>> {
@@ -376,12 +398,16 @@ fn tool_definitions_match_argument_requirements() {
                 assert!(parameters.get("required").is_none());
             }
             GET_LIGHT_TOOL | GET_GROUP_TOOL => {
-                assert_eq!(properties.len(), 1);
+                assert_eq!(properties.len(), 3);
                 let id = &properties["id"];
                 assert_eq!(id["type"], "string");
                 assert_eq!(id["minLength"], 1);
                 assert_eq!(id["maxLength"], MAX_RESOURCE_ID_LEN);
                 assert_eq!(id["pattern"], "^[A-Za-z0-9_-]+$");
+                assert_eq!(properties["fresh"]["type"], "boolean");
+                assert_eq!(properties["max_age_ms"]["type"], "integer");
+                assert_eq!(properties["max_age_ms"]["minimum"], json!(0));
+                assert_eq!(properties["max_age_ms"]["maximum"], json!(u32::MAX));
                 assert_eq!(parameters["required"], json!(["id"]));
             }
             other => panic!("unexpected read tool: {other}"),
@@ -852,6 +878,40 @@ fn list_tools_return_empty_arrays_with_freshness_metadata() {
         outcome_json(&execute_tool(&backend, LIST_SCENES_TOOL, &json!({}))),
         cache_result(json!({"scenes": []}))
     );
+}
+
+#[test]
+fn get_read_tools_forward_freshness_controls_and_reject_unknown_ones() {
+    let backend = FakeBackend::new();
+    let outcome = execute_tool(
+        &backend,
+        GET_LIGHT_TOOL,
+        &json!({"id": "light-1", "fresh": true, "max_age_ms": 1500}),
+    );
+    assert_success(&outcome);
+    assert_eq!(
+        *backend.last_fresh.lock().expect("fresh lock"),
+        Some((true, Some(1500)))
+    );
+    let outcome = execute_tool(
+        &backend,
+        GET_GROUP_TOOL,
+        &json!({"id": "room-1", "max_age_ms": 0}),
+    );
+    assert_success(&outcome);
+    assert_eq!(
+        *backend.last_fresh.lock().expect("fresh lock"),
+        Some((false, Some(0)))
+    );
+    for bad in [
+        json!({"id": "light-1", "fresh": "yes"}),
+        json!({"id": "light-1", "max_age_ms": -1}),
+        json!({"id": "light-1", "max_age_ms": 5000000000u64}),
+        json!({"id": "light-1", "fresh_within_ms": 1000}),
+    ] {
+        let outcome = execute_tool(&backend, GET_LIGHT_TOOL, &bad);
+        assert_eq!(outcome.error_category(), Some("validation"));
+    }
 }
 
 #[test]

@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 use crate::arguments::{
-    object, optional_bool_field, reject_unknown_fields, required_id,
+    as_u32, id_field, object, optional_bool_field, reject_unknown_fields, required_id,
 };
 use crate::backend::{Freshness, HueBackend, HueReadSource};
 use crate::outcome::{ToolFailure, serialize_payload};
@@ -219,9 +219,13 @@ fn compact_light(light: &LightResource) -> CompactLight {
 }
 
 fn get_light(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
-    let id = required_id(arguments)?;
+    let map = object(arguments)?;
+    reject_unknown_fields(map, &["id", "fresh", "max_age_ms"], "")?;
+    let id = id_field(map)?;
+    let fresh = optional_bool_field(map, "fresh")?.unwrap_or(false);
+    let max_age_ms = optional_max_age_ms(map)?;
     let (light, source, as_of, freshness) = backend
-        .get_light(&id)
+        .get_light_fresh(&id, fresh, max_age_ms)
         .map_err(ToolFailure::hue)?
         .into_parts();
     let body = serialize_payload(&LightPayload {
@@ -272,9 +276,13 @@ fn compact_group(group: &GroupView) -> CompactGroup {
 }
 
 fn get_group(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
-    let id = required_id(arguments)?;
+    let map = object(arguments)?;
+    reject_unknown_fields(map, &["id", "fresh", "max_age_ms"], "")?;
+    let id = id_field(map)?;
+    let fresh = optional_bool_field(map, "fresh")?.unwrap_or(false);
+    let max_age_ms = optional_max_age_ms(map)?;
     let (group, source, as_of, freshness) = backend
-        .get_group(&id)
+        .get_group_fresh(&id, fresh, max_age_ms)
         .map_err(ToolFailure::hue)?
         .into_parts();
     let body = serialize_payload(&GroupPayload {
@@ -359,4 +367,11 @@ fn attach_single_freshness(
         insert_freshness_fields(object, freshness);
     }
     body
+}
+
+fn optional_max_age_ms(map: &serde_json::Map<String, Value>) -> Result<Option<u64>, ToolFailure> {
+    match map.get("max_age_ms") {
+        None => Ok(None),
+        Some(value) => Ok(Some(as_u32(value, "max_age_ms")? as u64)),
+    }
 }

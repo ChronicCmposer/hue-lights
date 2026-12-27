@@ -474,3 +474,15 @@ No other defects found. Checked `verify` parsing for defaults, boolean disable, 
 - Resolution or next step: Fixed in `core/harness/src/backend.rs`; build and focused tests pass.
 
 No other defects found. Checked grouped read `as_of` advancing after SSE grouped-light changes, per-resource `source`/`as_of`/`stale` on compact and detail rows and single resource reads, mixed-age stale flags, tool payload annotation for lights at least, read errors without freshness metadata, tool metrics clock unchanged, comment-free sources, ownership and modes (`999:992`, files `0660`), focused builds and tests. Review found F3-01, fixed; no open Critical or High defect. Phase F3 gate: passed.
+
+## Phase F4 — Freshness controls on single-resource reads — 2026-12-27
+
+### F4-01
+- Severity: Medium
+- Category: Argument validation / shared id helper
+- Status: fixed
+- Evidence: `get_read_tools_forward_freshness_controls_and_reject_unknown_ones` failed with `unknown argument: fresh` because the new `fresh` and `max_age_ms` fields were rejected by `required_id`, which only allows `id`. `get_light` and `get_group` now validate with `id_field(map)` after their own allowed-field check; `//core/tools:read_tools_test` passes the forwarding and rejection cases.
+- Description: The shared `required_id` helper's strict field allowlist rejected the new freshness controls.
+- Resolution or next step: Fixed in `core/tools/src/read_tools.rs`; focused read tool tests pass.
+
+No other defects found. Checked `fresh` and `max_age_ms` parsing and rejection (`fresh_within_ms` still rejected), schema bounds, young-cache serving, forced/expired live light reads, forced/expired live group refreshes, live source and per-resource freshness reporting, unchanged default read behavior and metrics clock, comment-free sources, ownership and modes (`999:992`, files `0660`), focused builds and tests. Review found F4-01, fixed; no open Critical or High defect. Phase F4 gate: passed.

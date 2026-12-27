@@ -164,11 +164,21 @@ fn id_property(description: &str) -> Value {
     })
 }
 
-fn id_arguments_schema(description: &str) -> Value {
+fn freshness_arguments_schema(description: &str) -> Value {
     json!({
         "type": "object",
         "properties": {
             "id": id_property(description),
+            "fresh": {
+                "type": "boolean",
+                "description": "Force a live read instead of serving cached state.",
+            },
+            "max_age_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": u32::MAX,
+                "description": "Allow cached state at most this old; older or missing snapshots trigger a live read.",
+            },
         },
         "required": ["id"],
         "additionalProperties": false,
@@ -635,8 +645,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::new(
             GET_LIGHT_TOOL,
-            "Get one Hue light by resource ID.",
-            id_arguments_schema("The Hue light resource ID."),
+            "Get one Hue light by resource ID. Set fresh true or max_age_ms to force or bound a live read.",
+            freshness_arguments_schema("The Hue light resource ID."),
         ),
         ToolDefinition::new(
             SET_LIGHT_TOOL,
@@ -657,8 +667,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::new(
             GET_GROUP_TOOL,
-            "Get one unified Hue room or zone by resource ID.",
-            id_arguments_schema("The Hue room or zone resource ID."),
+            "Get one unified Hue room or zone by resource ID. Set fresh true or max_age_ms to force or bound a live read.",
+            freshness_arguments_schema("The Hue room or zone resource ID."),
         ),
         ToolDefinition::new(
             SET_GROUP_TOOL,

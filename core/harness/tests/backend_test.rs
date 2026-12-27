@@ -543,6 +543,17 @@ fn grouped_light_json() -> Value {
     })
 }
 
+fn grouped_light_json_with_brightness(brightness: f64) -> Value {
+    json!({
+        "id": "grouped-1",
+        "type": "grouped_light",
+        "id_v1": "/groups/1/grouped_light",
+        "owner": {"rid": "room-1", "rtype": "room"},
+        "on": {"on": true},
+        "dimming": {"brightness": brightness}
+    })
+}
+
 fn scene_json() -> Value {
     json!({
         "id": "scene-1",
@@ -2179,6 +2190,109 @@ impl Clock for StepClock {
         *current += 1;
         UNIX_EPOCH + Duration::from_millis(value)
     }
+}
+
+#[test]
+fn fresh_light_and_group_reads_force_live_fetches_and_report_live_source() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+        room_json(),
+        grouped_light_json(),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    server.state.set_resources(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 77.0),
+        room_json(),
+        grouped_light_json_with_brightness(88.0),
+    ]);
+    let light = backend
+        .get_light_fresh(&resource_id("light-1"), true, None)
+        .expect("fresh light");
+    assert_eq!(light.source(), HueReadSource::Live);
+    assert_eq!(light.value().on().on(), true);
+    assert_eq!(
+        light.value().dimming().map(|dimming| dimming.brightness()),
+        Some(77.0)
+    );
+    assert_eq!(
+        light.freshness().get("light-1").map(|freshness| freshness.source()),
+        Some(HueReadSource::Live)
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("GET", "/clip/v2/resource/light/light-1"),
+        1
+    );
+    let group = backend
+        .get_group_fresh(&resource_id("room-1"), true, None)
+        .expect("fresh group");
+    assert_eq!(group.source(), HueReadSource::Live);
+    assert_eq!(
+        group
+            .value()
+            .grouped_light()
+            .and_then(|light| light.dimming())
+            .map(|dimming| dimming.brightness()),
+        Some(88.0)
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn max_age_ms_serves_young_cache_and_refreshes_older_or_missing_snapshots() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+        room_json(),
+        grouped_light_json(),
+    ]);
+    let clock = Arc::new(StepClock::new(10_000_000));
+    let harness = server.harness_with_clock(clock);
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let fresh = backend
+        .get_light_fresh(&resource_id("light-1"), false, Some(5_000_000))
+        .expect("young cache light");
+    assert_eq!(fresh.source(), HueReadSource::Cache);
+    assert_eq!(
+        server
+            .state
+            .count_requests("GET", "/clip/v2/resource/light/light-1"),
+        0
+    );
+    server.state.set_resources(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 55.0),
+        room_json(),
+        grouped_light_json(),
+    ]);
+    let stale = backend
+        .get_light_fresh(&resource_id("light-1"), false, Some(0))
+        .expect("expired cache light");
+    assert_eq!(stale.source(), HueReadSource::Live);
+    assert_eq!(stale.value().on().on(), true);
+    assert_eq!(
+        server
+            .state
+            .count_requests("GET", "/clip/v2/resource/light/light-1"),
+        1
+    );
+    let group_young = backend
+        .get_group_fresh(&resource_id("room-1"), false, Some(5_000_000))
+        .expect("young cache group");
+    assert_eq!(group_young.source(), HueReadSource::Cache);
+    let group_expired = backend
+        .get_group_fresh(&resource_id("room-1"), false, Some(0))
+        .expect("expired cache group");
+    assert_eq!(group_expired.source(), HueReadSource::Live);
+    harness.shutdown().expect("shutdown");
+    server.stop();
 }
 
 #[test]
