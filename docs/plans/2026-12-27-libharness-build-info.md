@@ -1,6 +1,6 @@
 ---
 status: blocked
-phase: 8
+phase: 9
 updated: 2026-12-27
 ---
 
@@ -171,6 +171,16 @@ Settled by design grilling on 2026-12-27 (Q1–Q13), then confirmed by the user.
 - [ ] U4.3 Record the new tag, commit, archive path, and SHA-256 in `AGENTS.md`/README/docs and the defect log; commit any documentation changes locally.
 - [ ] U4.4 Review and log defects (`U4-NN`, or `No defects found.`); final report.
 
+#### Phase U4 blocked outcome (2026-12-27)
+
+- Prerequisite: Phase U3 is blocked (`U3-01` High/blocked; `U2-01`, `U2-02`, `U1-01`, `U1-02`, `S5-01`, `S5-02` are also open/blocked High defects), so the plan's hue-lights changes never landed.
+- U4.1 precondition check (2026-12-27T19:59Z):
+  - Tree/branch: `git status --porcelain --branch` reported only `## main...origin/main [ahead 7]`; HEAD is `192c6ea41fe5c30eeaa402d474f2e75bff39cd2d` on `main` (clean tree).
+  - Remotes: `git ls-remote origin refs/heads/main` and `git ls-remote github refs/heads/main` both report `831309fba01f2a571b68f3fcfb54b69a80024002`, while local `main` is 7 commits ahead (the S5/U1/U2/U3 blocked-outcome commits). Both remotes are not synced at HEAD.
+  - Release content: `third_party/libharness/pin.json` is still `0.3.30` and `git diff --name-only 831309f..HEAD` lists only `docs/plans/2026-12-27-libharness-build-info.md` and `docs/defects/2026-12-26-hue-lights.md`; no U1 pin or U2 `hue-harness` build_info wiring exists, so a v0.1.2 cut now would ship the plan's blocked-record docs without the plan's build_info change.
+  - Tags/archives: no local or remote `refs/tags/v0.1.2` exists (local tags are `v0.1.0`, `v0.1.1`); `/root/Downloads` contains only `hue-lights-linux-aarch64-musl-v0.1.0.tar.gz` and `hue-lights-linux-aarch64-musl-v0.1.1.tar.gz`.
+- Action: stopped at U4.1 as instructed. No `bazel run //:bump_version -- patch`, no release build, no `//:publish`, no commit, push, tag, or GitHub upload; U4.2-U4.3 were not run and no release provenance was recorded. Review logged `U4-01` and `U4-02` (both High, blocked). Phase U4 gate: blocked. Unblock in order: complete Phase S4, resolve `S5-01`/`S5-02`, publish a stamped build_info libharness release, pass Phase U1 to pin it, pass Phase U2 to wire `hue-harness`, re-run Phase U3, sync `main` at HEAD on both remotes, then run Phase U4.
+
 ## Notes
 
 - 2026-12-27: Phase S1 completed and passed its phase gate. Added `core/framework/src/build_info.rs` (`BuildInfo`, `BuildInfoTool`, libharness stamp), `SessionRequest::with_build_info` duplicate-safe registration, `//core/framework:build_info_test`, and framework README documentation. Verified `bazel build //core/framework:framework_core //core/framework:framework_session --jobs=1` and `bazel test //core/framework:build_info_test //core/framework:session_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` (4/4 pass). Review fixed `S1-01`; no open defects.
@@ -185,3 +195,5 @@ Settled by design grilling on 2026-12-27 (Q1–Q13), then confirmed by the user.
 - 2026-12-27: Phase U2 blocked at U2.1. Phase U1 is blocked (`U1-01`, `U1-02`), and the pinned libharness `0.3.30` header and archive lack `libharness_config_resolve_path`, the `libharness_session_options` `build_info_json`/`config_path` fields, and the auto-registered `build_info` tool, so U2.1/U2.2 cannot compile or pass. Logged `U2-01` and `U2-02` (both High, blocked); no source, test, docs, or pin change and no verification run; Phase U3 must not start.
 
 - 2026-12-27: Phase U3 blocked. Phase U2 is blocked (`U2-01`, `U2-02`), so the hue-lights build_info implementation is absent (`pin.json` still `0.3.30`; plan-scoped diff is docs-only). Ran the U3.1 gate on the unchanged baseline: `bazel build //... --jobs=1` succeeded, `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors` passed 124/124, and `bazel run //tools:verify --jobs=1` passed. Logged `U3-01` (High, blocked); no Phase U4 work, no push/tag/publish/deploy.
+
+- 2026-12-27: Phase U4 blocked at U4.1. Phase U3 is blocked (`U3-01`) and the plan's hue-lights build_info pin/wiring never landed; local `main` (`192c6ea`) is 7 commits ahead of `origin/main` and `github/main` (`831309f`), so the U4.1 remote-sync precondition fails. Logged `U4-01` and `U4-02` (both High, blocked); no bump, release build, publish, tag, push, or provenance change.
