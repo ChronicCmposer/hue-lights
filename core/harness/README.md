@@ -3,10 +3,11 @@
 This package builds three related pieces:
 
 - `//core/harness:harness_lib` (`hue_harness`): the NgRx-style state store, Hue
-  backend adapter, background SSE listener, startup resolution, state-update
-  log, and host observer.
+  backend adapter, background SSE listener, startup resolution, and
+  state-update log.
 - `//core/harness:host` (`hue_host`): the command-line host that wraps the
-  pinned `libharness` C ABI and exposes the `hue_tools` tool definitions.
+  pinned `libharness` shared session C ABI and exposes the `hue_tools` tool
+  definitions.
 - `//core/harness:harness`: the stripped `hue-harness` binary built from
   `src/main.rs`.
 
@@ -31,6 +32,15 @@ Known fields, defaults, and validation:
 | `safetyMarginTokens` | no | `64` | Must be greater than zero |
 | `maxToolOutputBytes` | no | `16384` | Tool result truncation limit |
 | `maxToolRounds` | no | `16` | Must be greater than zero |
+| `textColor` | no | `#ffffff` | Shared UI text color as `#RRGGBB` |
+| `thinkingTextColor` | no | `#b0b0b0` | Shared reasoning section color as `#RRGGBB` |
+| `toolCallColor` | no | `#ffffff` | Shared tool call/result color as `#RRGGBB` |
+| `agentResponseColor` | no | `#ffffff` | Shared agent response color as `#RRGGBB` |
+
+All four color fields are part of the shared `CommonConfig` schema, accept
+case-insensitive `#RRGGBB` values, and fail validation with a field-specific
+error that never echoes the input. They map to the prompt/text, thinking,
+tool-call, and agent-response ANSI roles when color output is enabled.
 
 Unknown fields, wrong types, and invalid values fail config loading. With
 `bootstrap = 1`, a missing config on an interactive TTY prompts for the optional
@@ -50,12 +60,15 @@ The host runs startup in this order:
 4. Bridge resolution: `--bridge`, then `HUE_BRIDGE_HOST`, then SSDP discovery.
 5. State-log path resolution and `FileStateLogger::open`.
 6. Authenticated seed and background listener start (`Harness::start`).
-7. Startup snapshot build and agent creation with the snapshot as
-   `initial_context`.
-8. The input loop (one-shot prompt or line REPL).
+7. Startup snapshot build and handoff to the shared session runner with the
+   snapshot as `initial_context`.
+8. Shared session runner (`libharness_session_run`) in one-shot or interactive
+   REPL mode.
 
-Any failure in steps 2 through 7 prints a redacted `hue-harness: startup failed:
-...` message to stderr and exits `1` before reading input or calling the model.
+Any failure in steps 2 through 7, or a shared session setup failure in step 8,
+prints a redacted `hue-harness: startup failed: ...` message to stderr and exits
+`1` before reading input or calling the model. Session turn errors are reported
+as redacted `hue-harness: ...` lines and do not end the REPL.
 The state log is opened before the seed, so a seed failure still leaves
 `seed_started` and `seed_failed` records. SSE failures do not fail startup: the
 listener marks itself disconnected, read tools fall back to live fetches, and
@@ -190,30 +203,66 @@ hue-harness [--help | --version | [--config <path>] [--bridge <host[:port]>] [pr
 - `--version` prints `hue-harness <version> (<commit>)` and exits `0`.
 - `--config <path>` selects an explicit config file.
 - `--bridge <host[:port]>` overrides bridge resolution.
-- An optional prompt runs one model turn and exits.
-
-Without a prompt, the host runs the shared session runner as a line-based
-REPL from stdin. Empty lines are skipped, `/exit`, `/quit`, and EOF end the
-session with exit code `0`, and other lines run model turns. Turn errors print
-a redacted `hue-harness: ...` message to stderr and the REPL continues.
+- An optional prompt runs one model turn through the shared session runner and
+  exits.
 
 Exit codes: `0` for success, `1` for startup, config, secret, bridge, state-log,
-seed, snapshot, or session failures, and `2` for unknown arguments, missing
-option values, duplicate options, non-UTF-8 arguments, or extra arguments.
-Usage errors print the usage line to stderr.
+seed, snapshot, session setup, turn, or write failures, and `2` for unknown
+arguments, missing option values, duplicate options, non-UTF-8 arguments, or
+extra arguments. Usage errors print the usage line to stderr. A forced shutdown
+(a second signal while shutting down) exits `130`.
 
-Output behavior:
+### Shared session behavior
 
-- The shared session renderer writes to stdout, using colors only when stdout
-  is a terminal whose term supports color and plain output otherwise. It prints
-  `[I]> ` prompts in the REPL, response and reasoning sections, `[tool]
-  {arguments}` call lines with indented results, per-step stats, and the REPL
-  summary. One-shot mode prints per-step stats without a prompt or summary.
-- Tool activity and model output are redacted before display; `apiToken` and
-  the injected Hue application key are redacted from every displayed fragment
-  and error message.
-- The host no longer has its own observer, text stream sink, tool log sink, or
-  REPL execution loop.
+The host is a thin adapter over `libharness`: `hue_host` supplies config and
+tool JSON, the redacting Hue tool executor, the startup snapshot, the
+`hue-harness` program label, the optional one-shot prompt, and the Hue
+application key as a shared redaction secret. `libharness` owns agent creation,
+the renderer/observer wiring, stats, prompt and input selection, the REPL and
+one-shot loops, commands, and graceful/forced shutdown.
+
+- **One-shot mode** (`hue-harness <prompt>`) sends the prompt through the shared
+  renderer, prints reasoning/response sections, tool call lines, indented tool
+  results, and per-step assistant/tool stats, and exits. It prints no prompt,
+  starts no editor, accepts no REPL commands, and prints no session summary.
+- **Interactive REPL** (no prompt) runs until `/exit`, `/quit`, EOF, or
+  shutdown. Blank lines are skipped. On a TTY stdin the shared raw-mode
+  multiline Vim-style editor is active with `[I]> `, `[N]> `, and `[V]> `
+  mode indicators: Enter submits, Ctrl+J (or Shift+Enter where the terminal
+  reports it) inserts a newline, Escape leaves Insert mode, Normal/Visual
+  motions, operators, undo/redo, registers, and `/` or `?` search with `n`/`N`
+  repeat are available, Up/Down and Ctrl+P/Ctrl+N navigate history, and Ctrl+L
+  or `/clear` clears the screen. On a non-TTY stdin the shared session uses
+  line-based input with the same `[I]> ` prompt. Ctrl+C cancels the current
+  input with the shared notice; a second consecutive Ctrl+C leaves the REPL. A
+  SIGINT/SIGTERM triggers graceful shutdown with the shared notice and session
+  summary, and a forced shutdown (a second signal while shutting down) exits
+  `130` with the terminal restored.
+- **Commands** are matched on the trimmed line: `/exit` and `/quit` end the
+  session with exit code `0` and print the session summary; `/clear` clears the
+  screen and continues. Turn errors print a redacted `hue-harness: ...` line to
+  stderr and keep the REPL running.
+- **Output and stats**: the shared renderer writes to stdout with ANSI colors
+  only when stdout is a terminal whose TERM supports 256 colors, and plain
+  output on non-TTY streams. A TTY with an unsupported TERM fails session setup
+  with the shared `terminal does not support 256 colors` error (including the
+  TERM value) before model calls. Output includes reasoning and response
+  sections, `[tool] {compact arguments}` call lines, indented tool results,
+  `[stats] assistant step=...`, `[stats] tool step=...`, context-pruning
+  lines, and a `[stats] summary wall=... turns=...` summary with per-tool
+  totals on REPL exit. One-shot mode prints per-step stats without a
+  prompt or session summary.
+- **Redaction**: `apiToken` and the injected Hue application key are replaced
+  with `[REDACTED]` in every displayed text/reasoning fragment (including
+  secrets split across streaming deltas), tool name, tool argument, tool
+  result, stats/notice/error line, and session setup error. Tool output is also
+  redacted at the Hue executor boundary before it enters model history, and the
+  state-update JSONL log applies JSON-escaped redaction for the same secrets.
+  The application key is passed to the shared session redaction secret list
+  and is never printed or stored in any host log.
+- **Removed Hue display layer**: the host no longer owns a `HostObserver`,
+  `TurnTextSink`, `HostToolLogSink`, line input loop, or turn execution loop.
+  It passes a null observer tee; all session display comes from `libharness`.
 
 ### Startup snapshot
 
@@ -261,17 +310,25 @@ built with `-Cstrip=symbols` by default, so it has no `.debug_*`, `.symtab`, or
 ## Verification
 
 ```sh
-bazel build //core/harness/...
-bazel test //core/harness/... --nocache_test_results --test_output=errors --jobs=1
-bazel test //core/harness:e2e_test --nocache_test_results --test_output=all --jobs=1
+bazel build //core/harness/... --jobs=1
+bazel test //core/harness:host_test //core/harness:host_binary_test //core/harness:e2e_test //core/harness:live_test //core/harness:startup_test //core/harness:store_test //core/harness:backend_test --jobs=1 --nocache_test_results --test_output=errors
+bazel test //tools/smoke:libharness_smoke_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors
+bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors
+bazel run //tools:verify
 ```
 
-The `e2e_test` target drives the real binary against loopback Hue TLS and model
+The `host_test` and `host_binary_test` targets cover shared session parity:
+color-role ANSI mapping, plain non-TTY output, invalid-color and TTY capability
+errors, reasoning/tool/response rendering, per-step stats, REPL summary,
+one-shot stats without prompt or summary, REPL commands, PTY raw-mode editor
+behavior, terminal restoration, exit codes, and Hue-specific redaction.
+`e2e_test` drives the real stripped binary against loopback Hue TLS and model
 SSE mocks with committed certificate fixtures. `live_test` in this package and
 in `//core/libhue` stays `#[ignore]` by default and requires `HUE_LIVE_BRIDGE=1`
 plus the trust variables; mutation tests also require `HUE_LIVE_MUTATE=1` and
-restore the original state. The full repository gate is
-`bazel run //tools:verify`.
+restore the original state. `//tools/smoke:libharness_smoke_test` links the
+pinned archive and verifies its version, commit, and `libharness_session_run`
+symbol. The full repository gate is `bazel run //tools:verify`.
 
 ## Known limitations
 

@@ -46,6 +46,28 @@ opt-in through `HUE_LIVE_BRIDGE=1` plus injected trust inputs and are not part
 of the default verify gate; mutation live tests also require
 `HUE_LIVE_MUTATE=1` and restore original state.
 
+## Shared session host
+
+`hue-harness` is a thin host over the pinned `libharness` shared session C ABI
+(`libharness_session_run`). The host supplies config JSON, Hue tool definitions
+and the redacting tool executor, the startup snapshot as `initial_context`, the
+`hue-harness` program label, the optional one-shot prompt, and the Hue
+application key as a shared redaction secret. `libharness` owns the shared
+renderer, TTY raw-mode editor, REPL commands, stats, prompt selection, and
+graceful/forced shutdown. The four shared color fields (`textColor`,
+`thinkingTextColor`, `toolCallColor`, `agentResponseColor`) come from the
+common config schema. Keep the host free of custom observer, text sink, or tool
+log sink code.
+
+Verify the shared session work with:
+
+```sh
+bazel build //core/harness/... --jobs=1
+bazel test //core/harness:host_test //core/harness:host_binary_test //core/harness:e2e_test //core/harness:live_test //core/harness:startup_test --jobs=1 --nocache_test_results --test_output=errors
+bazel test //tools/smoke:libharness_smoke_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors
+bazel run //tools:verify
+```
+
 ## Pins, provenance, and releases
 
 Per-crate pins live under `third_party/<crate>/`; `third_party/README.md`

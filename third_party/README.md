@@ -72,17 +72,21 @@ No overlay or patch files are needed for these crates.
 `third_party/libharness` pins the stripped `libharness` `linux/aarch64` musl
 release archive `libharness-linux-aarch64-musl-v0.3.30.tar.gz`
 (`683982b12f002efb016a117f0108f2879b277f7b610ecdf3ade6a9a3e945756f`) from
-`ChronicCmposer/harness` release tag `v0.3.30` (commit
-`785cd28656408f4ba590107bbc2d720e41c25641`), verifies the extracted
-`lib/libharness.a`
+`ChronicCmposer/harness` release `v0.3.30`
+(`https://github.com/ChronicCmposer/harness/releases/tag/v0.3.30`, tag commit
+`785cd28656408f4ba590107bbc2d720e41c25641`, asset
+`https://github.com/ChronicCmposer/harness/releases/download/v0.3.30/libharness-linux-aarch64-musl-v0.3.30.tar.gz`),
+verifies the extracted `lib/libharness.a`
 (`4bc4448a449b372d8da497ef4a3b3ba855aaaa4a96cb14abcee7a7832d8fdab0`) and
 `include/libharness.h`
 (`6d2687a914e9a648724635d204de9d2bd5458fff4fa311b5581cef15409ece82`), and
 exposes a `cc_import`/`cc_library` `libharness` target. Its extension uses
 Bazel-native archive extraction and file-URL downloads only, so no host archive
-or hashing tool runs. `//tools/smoke:libharness_smoke_test` links the archive,
-checks the pinned build version and commit, and verifies `libharness_session_run`
-from the shared-session C ABI.
+or hashing tool runs. The pinned archive is stripped (no `.debug_*` sections)
+and retains the linkable `libharness_*` symbols, including
+`libharness_session_run` from the shared-session C ABI.
+`//tools/smoke:libharness_smoke_test` links the archive, checks the pinned
+build version and commit, and verifies `libharness_session_run`.
 `third_party/starlark-go` source-vendors the `go.starlark.net/syntax` parser
 used by the third-party verifier.
 
@@ -95,3 +99,16 @@ declare them in the `overrides` map in `third_party/BUILD.bazel` so the
 verifier test receives those inputs. `//third_party:pin_overlay_test` covers the
 overlay token rules; `bazel run //tools:verify` runs the verifier suite and the
 Rust derive smoke test alongside the canonical build and test commands.
+
+Verify the pinned shared-session `libharness` release and archive provenance
+with:
+
+```sh
+bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test --jobs=1 --nocache_test_results --test_output=errors
+bazel test //tools/smoke:libharness_smoke_test --jobs=1 --nocache_test_results --test_output=errors
+bazel build //core/harness:harness --jobs=1
+```
+
+The smoke test confirms the pinned version/commit and the
+`libharness_session_run` symbol; `//tools/verify` covers the full canonical
+build and test gate.
