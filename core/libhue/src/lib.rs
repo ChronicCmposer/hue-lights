@@ -1,6 +1,8 @@
 pub mod client;
 pub mod endpoint;
 pub mod error;
+pub mod models;
+pub mod resources;
 pub mod ssdp;
 pub mod tls;
 pub mod trust;
@@ -8,6 +10,14 @@ pub mod trust;
 pub use client::{HttpTimeouts, HueClient, HueClientOptions, HueResponse, RetryPolicy};
 pub use endpoint::{BRIDGE_HOST_ENV, BridgeEndpoint, BridgeHost, resolve_bridge_override};
 pub use error::{ErrorCategory, FingerprintError, HueError};
+pub use models::{
+    BridgeResource, BridgeTimeZone, ColorGamut, ColorState, ColorTemperatureState, DimmingState,
+    GroupedLightResource, LightResource, MAX_RESOURCE_ID_LEN, MirekSchema, OnState,
+    ResourceEnvelope, ResourceError, ResourceId, ResourceIdentifier, ResourceMetadata,
+    ResourceType, RoomResource, SceneAction, SceneActionState, SceneResource, SceneStatus,
+    XyColor, ZoneResource,
+};
+pub use resources::{GroupKind, GroupView};
 pub use ssdp::{
     BridgeAdvertisement, DEFAULT_SSDP_TIMEOUT, MAX_SSDP_DATAGRAM_BYTES, SSDP_M_SEARCH_REQUEST,
     discover_bridge, discover_bridge_at, discover_bridge_with_timeout, parse_ssdp_response,

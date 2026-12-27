@@ -10,6 +10,8 @@ rust_library(
         "src/endpoint.rs",
         "src/error.rs",
         "src/lib.rs",
+        "src/models.rs",
+        "src/resources.rs",
         "src/ssdp.rs",
         "src/tls.rs",
         "src/trust.rs",
@@ -21,6 +23,8 @@ rust_library(
         "//third_party/reqwest:reqwest",
         "//third_party/ring:ring",
         "//third_party/rustls:rustls",
+        "//third_party/serde:serde",
+        "//third_party/serde_json:serde_json",
         "//third_party/tokio:tokio",
     ],
 )
@@ -71,5 +75,46 @@ rust_test(
         "//third_party/rustls:rustls",
         "//third_party/tokio:tokio",
         "//third_party/tokio_rustls:tokio_rustls",
+    ],
+)
+
+rust_test(
+    name = "models_test",
+    srcs = ["tests/models_test.rs"],
+    crate_name = "models_test",
+    crate_root = "tests/models_test.rs",
+    edition = "2024",
+    deps = [
+        ":libhue",
+        "//third_party/serde_json:serde_json",
+    ],
+)
+
+rust_test(
+    name = "resource_test",
+    srcs = ["tests/resource_test.rs"],
+    compile_data = glob(["tests/fixtures/tls/*"]),
+    crate_name = "resource_test",
+    crate_root = "tests/resource_test.rs",
+    edition = "2024",
+    deps = [
+        ":libhue",
+        "//third_party/ring:ring",
+        "//third_party/rustls:rustls",
+        "//third_party/serde_json:serde_json",
+        "//third_party/tokio:tokio",
+        "//third_party/tokio_rustls:tokio_rustls",
+    ],
+)
+
+rust_test(
+    name = "live_test",
+    srcs = ["tests/live_test.rs"],
+    crate_name = "live_test",
+    crate_root = "tests/live_test.rs",
+    edition = "2024",
+    deps = [
+        ":libhue",
+        "//third_party/tokio:tokio",
     ],
 )

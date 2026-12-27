@@ -190,3 +190,13 @@ No defects found. Checked archive exact layout/required files/content/modes and 
 - Evidence: The L7.4 wording asks for "a C test assert that the client does not accept other certificates"; `libhue` exposes only Rust APIs in Phase L7 and the C ABI is scoped to `core/framework` in the harness phases. `core/libhue/tests/client_test.rs` asserts rejection of both the CA certificate fingerprint and an all-zero fingerprint against the loopback TLS mock, with no HTTP request recorded.
 - Description: The plan phrase "C test assert" was resolved at the client integration-test layer; adding a C ABI to `libhue` solely for this assertion would exceed the Phase L7 public surface.
 - Resolution or next step: Covered by `//core/libhue:client_test` (`client_rejects_certificate_with_other_fingerprint`) and documented in the Phase L7 plan evidence; no open Critical or High defect.
+
+## Phase L8 — `libhue` CLIP v2 read models and resource queries — 2026-12-27
+
+### L8-01
+- Severity: Low
+- Category: Secret redaction / error context
+- Status: fixed
+- Evidence: During review, `fetch_list` and `fetch_single` built locally generated NotFound and multiple-resource Protocol contexts from the `what` label (which includes the requested resource ID) without redacting the injected application key. Added regression coverage in `//core/libhue:resource_test` (`missing_resources_map_to_not_found` requests a secret-shaped `ResourceId` equal to the test application key against the mock bridge's default 404 and asserts `ErrorCategory::NotFound`, no application key in `Display`/`Debug`, and `[REDACTED]` present). `bazel test //core/libhue/... --nocache_test_results --test_output=errors --jobs=1` passes 7/7 and `bazel run //tools:verify` passes all 106 tests.
+- Description: Transport and decode errors already passed through `HueClient::redact`, but query-layer NotFound and Protocol error messages built from the resource label were not redacted. A valid resource ID equal to the configured application key would have been echoed in an error context.
+- Resolution or next step: Fixed in `core/libhue/src/resources.rs` by redacting `what` at the start of `fetch_list` and `fetch_single` before building NotFound/Protocol contexts; regression coverage added in `core/libhue/tests/resource_test.rs`. No open Critical or High defect.

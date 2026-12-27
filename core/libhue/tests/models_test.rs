@@ -1,0 +1,367 @@
+use libhue::{
+    BridgeResource, ErrorCategory, GroupedLightResource, LightResource, ResourceEnvelope,
+    ResourceId, ResourceType, RoomResource, SceneResource, ZoneResource,
+};
+
+#[test]
+fn bridge_and_light_models_parse_and_roundtrip_with_additive_fields() {
+    let bridge_json = r#"{
+        "id": "bridge-1",
+        "type": "bridge",
+        "id_v1": "/bridges/1",
+        "owner": {"rid": "device-0", "rtype": "device"},
+        "bridge_id": "ecb5fafffe0001",
+        "time_zone": {"time_zone": "Europe/Berlin"},
+        "firmware": {"version": "1.100.0", "additive": true}
+    }"#;
+    let bridge: BridgeResource = serde_json::from_str(bridge_json).expect("bridge model");
+    assert_eq!(bridge.id().as_str(), "bridge-1");
+    assert_eq!(bridge.resource_type(), ResourceType::Bridge);
+    assert_eq!(bridge.id_v1(), Some("/bridges/1"));
+    assert_eq!(bridge.owner().rid().as_str(), "device-0");
+    assert_eq!(bridge.owner().rtype(), "device");
+    assert_eq!(bridge.bridge_id(), "ecb5fafffe0001");
+    assert_eq!(
+        bridge.time_zone().map(|zone| zone.time_zone()),
+        Some("Europe/Berlin")
+    );
+    let bridge_roundtrip: BridgeResource =
+        serde_json::from_str(&serde_json::to_string(&bridge).expect("serialize bridge"))
+            .expect("deserialize bridge");
+    assert_eq!(bridge_roundtrip, bridge);
+
+    let light_json = r#"{
+        "id": "light-1",
+        "type": "light",
+        "id_v1": "/lights/1",
+        "owner": {"rid": "device-1", "rtype": "device"},
+        "metadata": {"name": "Desk lamp", "archetype": "desk_lamp", "extra": 1},
+        "on": {"on": true},
+        "dimming": {"brightness": 82.5, "min_dim_level": 0.5},
+        "color_temperature": {
+            "mirek": 300,
+            "mirek_valid": true,
+            "mirek_schema": {"mirek_minimum": 153, "mirek_maximum": 500}
+        },
+        "color": {
+            "xy": {"x": 0.31, "y": 0.33},
+            "gamut": {
+                "red": {"x": 0.7, "y": 0.3},
+                "green": {"x": 0.17, "y": 0.7},
+                "blue": {"x": 0.15, "y": 0.06}
+            },
+            "gamut_type": "C"
+        },
+        "mode": "normal",
+        "dynamics": {"status": "none"},
+        "effects": {"status": "no_effect"}
+    }"#;
+    let light: LightResource = serde_json::from_str(light_json).expect("light model");
+    assert_eq!(light.id().as_str(), "light-1");
+    assert_eq!(light.resource_type(), ResourceType::Light);
+    assert_eq!(light.id_v1(), Some("/lights/1"));
+    assert_eq!(light.metadata().name(), "Desk lamp");
+    assert_eq!(light.metadata().archetype(), Some("desk_lamp"));
+    assert!(light.on().on());
+    assert_eq!(light.dimming().expect("dimming").brightness(), 82.5);
+    assert_eq!(
+        light.dimming().expect("dimming").min_dim_level(),
+        Some(0.5)
+    );
+    let temperature = light.color_temperature().expect("color temperature");
+    assert_eq!(temperature.mirek(), Some(300));
+    assert_eq!(temperature.mirek_valid(), Some(true));
+    let schema = temperature.mirek_schema().expect("mirek schema");
+    assert_eq!(schema.mirek_minimum(), 153);
+    assert_eq!(schema.mirek_maximum(), 500);
+    let color = light.color().expect("color");
+    assert_eq!(color.xy().x(), 0.31);
+    assert_eq!(color.xy().y(), 0.33);
+    assert_eq!(color.gamut_type(), Some("C"));
+    let gamut = color.gamut().expect("gamut");
+    assert_eq!(gamut.red().x(), 0.7);
+    assert_eq!(gamut.green().y(), 0.7);
+    assert_eq!(gamut.blue().x(), 0.15);
+    assert_eq!(light.mode(), Some("normal"));
+    let light_roundtrip: LightResource =
+        serde_json::from_str(&serde_json::to_string(&light).expect("serialize light"))
+            .expect("deserialize light");
+    assert_eq!(light_roundtrip, light);
+
+    let grouped_json = r#"{
+        "id": "gl-1",
+        "type": "grouped_light",
+        "id_v1": "/groups/1",
+        "owner": {"rid": "room-1", "rtype": "room"},
+        "on": {"on": false},
+        "dimming": {"brightness": 40.0},
+        "color_temperature": {"mirek": 250},
+        "color": {"xy": {"x": 0.4, "y": 0.5}}
+    }"#;
+    let grouped: GroupedLightResource =
+        serde_json::from_str(grouped_json).expect("grouped light model");
+    assert_eq!(grouped.id().as_str(), "gl-1");
+    assert_eq!(grouped.resource_type(), ResourceType::GroupedLight);
+    assert_eq!(grouped.owner().rid().as_str(), "room-1");
+    assert_eq!(grouped.owner().rtype(), "room");
+    assert!(!grouped.on().on());
+    assert_eq!(grouped.dimming().expect("dimming").brightness(), 40.0);
+    assert_eq!(
+        grouped.color_temperature().expect("temperature").mirek(),
+        Some(250)
+    );
+    assert_eq!(grouped.color().expect("color").xy().x(), 0.4);
+}
+
+#[test]
+fn room_zone_and_scene_models_parse_with_actions_and_additive_fields() {
+    let room_json = r#"{
+        "id": "room-1",
+        "type": "room",
+        "id_v1": "/groups/1",
+        "children": [{"rid": "device-1", "rtype": "device"}],
+        "services": [{"rid": "gl-1", "rtype": "grouped_light"}],
+        "metadata": {"name": "Living room", "archetype": "living_room"},
+        "extra": {"ignored": true}
+    }"#;
+    let room: RoomResource = serde_json::from_str(room_json).expect("room model");
+    assert_eq!(room.id().as_str(), "room-1");
+    assert_eq!(room.resource_type(), ResourceType::Room);
+    assert_eq!(room.id_v1(), Some("/groups/1"));
+    assert_eq!(room.children().len(), 1);
+    assert_eq!(room.children()[0].rid().as_str(), "device-1");
+    assert_eq!(room.children()[0].rtype(), "device");
+    assert_eq!(room.services()[0].rid().as_str(), "gl-1");
+    assert_eq!(room.metadata().name(), "Living room");
+    assert_eq!(room.metadata().archetype(), Some("living_room"));
+
+    let zone_json = r#"{
+        "id": "zone-1",
+        "type": "zone",
+        "children": [{"rid": "light-1", "rtype": "light"}],
+        "services": [{"rid": "gl-2", "rtype": "grouped_light"}],
+        "metadata": {"name": "Desk zone", "archetype": "ata_zone"}
+    }"#;
+    let zone: ZoneResource = serde_json::from_str(zone_json).expect("zone model");
+    assert_eq!(zone.id().as_str(), "zone-1");
+    assert_eq!(zone.resource_type(), ResourceType::Zone);
+    assert_eq!(zone.id_v1(), None);
+    assert_eq!(zone.children()[0].rtype(), "light");
+    assert_eq!(zone.metadata().archetype(), Some("ata_zone"));
+
+    let scene_json = r#"{
+        "id": "scene-1",
+        "type": "scene",
+        "id_v1": "/scenes/1",
+        "actions": [
+            {
+                "target": {"rid": "light-1", "rtype": "light"},
+                "action": {
+                    "on": {"on": true},
+                    "dimming": {"brightness": 60.0},
+                    "color_temperature": {"mirek": 350},
+                    "color": {"xy": {"x": 0.5, "y": 0.4}}
+                }
+            }
+        ],
+        "group": {"rid": "room-1", "rtype": "room"},
+        "metadata": {"name": "Relax"},
+        "palette": {"color": [], "dimming": [{"brightness": 60.0}]},
+        "speed": 0.5,
+        "auto_dynamic": false,
+        "status": {"active": "static"}
+    }"#;
+    let scene: SceneResource = serde_json::from_str(scene_json).expect("scene model");
+    assert_eq!(scene.id().as_str(), "scene-1");
+    assert_eq!(scene.resource_type(), ResourceType::Scene);
+    assert_eq!(scene.id_v1(), Some("/scenes/1"));
+    assert_eq!(scene.metadata().name(), "Relax");
+    assert_eq!(scene.group().rid().as_str(), "room-1");
+    assert_eq!(scene.group().rtype(), "room");
+    assert_eq!(scene.speed(), Some(0.5));
+    assert_eq!(scene.auto_dynamic(), Some(false));
+    assert_eq!(
+        scene.status().map(|status| status.active()),
+        Some("static")
+    );
+    assert_eq!(scene.actions().len(), 1);
+    let action = &scene.actions()[0];
+    assert_eq!(action.target().rid().as_str(), "light-1");
+    assert!(action.action().on().expect("on").on());
+    assert_eq!(
+        action
+            .action()
+            .dimming()
+            .expect("dimming")
+            .brightness(),
+        60.0
+    );
+    assert_eq!(
+        action
+            .action()
+            .color_temperature()
+            .expect("temperature")
+            .mirek(),
+        Some(350)
+    );
+    assert_eq!(
+        action.action().color().expect("color").xy().y(),
+        0.4
+    );
+    let scene_roundtrip: SceneResource =
+        serde_json::from_str(&serde_json::to_string(&scene).expect("serialize scene"))
+            .expect("deserialize scene");
+    assert_eq!(scene_roundtrip, scene);
+}
+
+#[test]
+fn nullable_and_optional_fields_accept_null_or_absence() {
+    let minimal = r#"{
+        "id": "light-2",
+        "type": "light",
+        "owner": {"rid": "device-2", "rtype": "device"},
+        "metadata": {"name": "Minimal"},
+        "on": {"on": false}
+    }"#;
+    let light: LightResource = serde_json::from_str(minimal).expect("minimal light");
+    assert_eq!(light.id_v1(), None);
+    assert_eq!(light.dimming(), None);
+    assert_eq!(light.color_temperature(), None);
+    assert_eq!(light.color(), None);
+    assert_eq!(light.mode(), None);
+    assert!(!light.on().on());
+
+    let explicit_nulls = r#"{
+        "id": "light-3",
+        "type": "light",
+        "id_v1": null,
+        "owner": {"rid": "device-3", "rtype": "device"},
+        "metadata": {"name": "Nulls"},
+        "on": {"on": true},
+        "dimming": null,
+        "color_temperature": {"mirek": null, "mirek_valid": null, "mirek_schema": null},
+        "color": null,
+        "mode": null
+    }"#;
+    let light: LightResource = serde_json::from_str(explicit_nulls).expect("null light");
+    assert_eq!(light.id_v1(), None);
+    assert_eq!(light.dimming(), None);
+    let temperature = light.color_temperature().expect("temperature object");
+    assert_eq!(temperature.mirek(), None);
+    assert_eq!(temperature.mirek_valid(), None);
+    assert_eq!(temperature.mirek_schema(), None);
+    assert_eq!(light.color(), None);
+    assert_eq!(light.mode(), None);
+
+    let scene_json = r#"{
+        "id": "scene-2",
+        "type": "scene",
+        "actions": [],
+        "group": {"rid": "room-1", "rtype": "room"},
+        "metadata": {"name": "Minimal scene"},
+        "speed": null,
+        "auto_dynamic": null,
+        "status": null
+    }"#;
+    let scene: SceneResource = serde_json::from_str(scene_json).expect("minimal scene");
+    assert_eq!(scene.id_v1(), None);
+    assert_eq!(scene.speed(), None);
+    assert_eq!(scene.auto_dynamic(), None);
+    assert_eq!(scene.status(), None);
+}
+
+#[test]
+fn models_reject_missing_required_fields_and_unknown_resource_types() {
+    let error = serde_json::from_str::<LightResource>(
+        r#"{"id":"light-1","type":"light","metadata":{"name":"No owner"},"on":{"on":true}}"#,
+    )
+    .expect_err("missing owner must fail");
+    assert!(error.to_string().contains("missing field `owner`"));
+
+    let error = serde_json::from_str::<LightResource>(
+        r#"{"id":"light-1","type":"light","owner":{"rid":"device-1","rtype":"device"},"metadata":{},"on":{"on":true}}"#,
+    )
+    .expect_err("missing metadata name must fail");
+    assert!(error.to_string().contains("missing field `name`"));
+
+    let error = serde_json::from_str::<LightResource>(
+        r#"{"id":"light-1","type":"light","owner":{"rid":"device-1","rtype":"device"},"metadata":{"name":"Wrong on"},"on":"yes"}"#,
+    )
+    .expect_err("wrong on shape must fail");
+    assert!(error.to_string().contains("invalid type"));
+
+    let error = serde_json::from_str::<LightResource>(
+        r#"{"id":"light-1","type":"sensor","owner":{"rid":"device-1","rtype":"device"},"metadata":{"name":"Unknown type"},"on":{"on":true}}"#,
+    )
+    .expect_err("unknown resource type must fail");
+    assert!(error.to_string().contains("unknown variant"));
+
+    let error = serde_json::from_str::<RoomResource>(
+        r#"{"id":"room-1","type":"room","services":[],"metadata":{"name":"No children"}}"#,
+    )
+    .expect_err("missing children must fail");
+    assert!(error.to_string().contains("missing field `children`"));
+
+    let error = serde_json::from_str::<ZoneResource>(
+        r#"{"id":"zone-1","type":"zone","children":[],"metadata":{"name":"No services"}}"#,
+    )
+    .expect_err("missing services must fail");
+    assert!(error.to_string().contains("missing field `services`"));
+
+    let error = serde_json::from_str::<SceneResource>(
+        r#"{"id":"scene-1","type":"scene","group":{"rid":"room-1","rtype":"room"},"metadata":{"name":"No actions"}}"#,
+    )
+    .expect_err("missing actions must fail");
+    assert!(error.to_string().contains("missing field `actions`"));
+
+    let error = serde_json::from_str::<ResourceEnvelope<LightResource>>(
+        r#"{"data":[]}"#,
+    )
+    .expect_err("missing errors must fail");
+    assert!(error.to_string().contains("missing field `errors`"));
+
+    let error = serde_json::from_str::<ResourceEnvelope<LightResource>>(
+        r#"{"errors":[]}"#,
+    )
+    .expect_err("missing data must fail");
+    assert!(error.to_string().contains("missing field `data`"));
+}
+
+#[test]
+fn resource_id_validation_and_serialization_are_stable() {
+    let id = ResourceId::parse("light-1").expect("valid id");
+    assert_eq!(id.as_str(), "light-1");
+    assert_eq!(id.as_ref(), "light-1");
+    assert_eq!(id.to_string(), "light-1");
+    assert_eq!(
+        serde_json::to_string(&id).expect("serialize id"),
+        "\"light-1\""
+    );
+    let parsed: ResourceId = serde_json::from_str("\"abc_DEF-123\"").expect("deserialize id");
+    assert_eq!(parsed.as_str(), "abc_DEF-123");
+
+    for invalid in ["", "a/b", "a b", "a?b", "a.b", "é", "a\nb"] {
+        let error = ResourceId::parse(invalid).expect_err("invalid id");
+        assert_eq!(error.category(), ErrorCategory::Validation);
+    }
+    let too_long = "a".repeat(129);
+    let error = ResourceId::parse(&too_long).expect_err("too long id");
+    assert_eq!(error.category(), ErrorCategory::Validation);
+    let error = serde_json::from_str::<ResourceId>("\"bad/id\"").expect_err("invalid JSON id");
+    assert!(error.to_string().contains("invalid characters"));
+}
+
+#[test]
+fn resource_envelope_exposes_errors_and_data() {
+    let envelope: ResourceEnvelope<LightResource> = serde_json::from_str(
+        r#"{"errors":[{"description":"resource not found","type":404}],"data":[]}"#,
+    )
+    .expect("envelope with errors");
+    assert_eq!(envelope.errors().len(), 1);
+    assert_eq!(envelope.errors()[0].error_type(), 404);
+    assert_eq!(envelope.errors()[0].description(), "resource not found");
+    assert!(envelope.data().is_empty());
+    let rendered = serde_json::to_string(&envelope).expect("serialize envelope");
+    assert!(rendered.contains("\"type\":404"));
+    assert!(envelope.into_data().is_empty());
+}

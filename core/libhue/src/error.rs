@@ -31,6 +31,8 @@ pub enum ErrorCategory {
     Http,
     Discovery,
     Protocol,
+    NotFound,
+    Validation,
 }
 
 impl ErrorCategory {
@@ -42,6 +44,8 @@ impl ErrorCategory {
             Self::Http => "http",
             Self::Discovery => "discovery",
             Self::Protocol => "protocol",
+            Self::NotFound => "not_found",
+            Self::Validation => "validation",
         }
     }
 }
@@ -98,6 +102,14 @@ impl HueError {
 
     pub fn protocol(context: impl Into<String>) -> Self {
         Self::new(ErrorCategory::Protocol, context)
+    }
+
+    pub fn not_found(context: impl Into<String>) -> Self {
+        Self::new(ErrorCategory::NotFound, context)
+    }
+
+    pub fn validation(context: impl Into<String>) -> Self {
+        Self::new(ErrorCategory::Validation, context)
     }
 
     pub fn category(&self) -> ErrorCategory {

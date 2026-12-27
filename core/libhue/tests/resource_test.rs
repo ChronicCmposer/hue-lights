@@ -1,0 +1,965 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use libhue::{
+    BridgeEndpoint, BridgeTrustConfig, ErrorCategory, GroupKind, HueClient, HueClientOptions,
+    HttpTimeouts, ResourceId, ResourceType, RetryPolicy,
+};
+use rustls::ServerConfig;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+use tokio_rustls::TlsAcceptor;
+
+const BRIDGE_CERT_DER: &[u8] = include_bytes!("fixtures/tls/localhost-cert.der");
+const BRIDGE_KEY_PKCS8_DER: &[u8] = include_bytes!("fixtures/tls/localhost-key.pkcs8.der");
+const APP_KEY: &str = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEF";
+
+fn cert_fingerprint(der: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, der);
+    digest
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn fast_options() -> HueClientOptions {
+    HueClientOptions::new(
+        HttpTimeouts::new(
+            Duration::from_millis(300),
+            Duration::from_millis(300),
+            Duration::from_millis(800),
+        )
+        .expect("timeouts"),
+        RetryPolicy::new(1, Duration::ZERO, Duration::ZERO).expect("retry policy"),
+    )
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+}
+
+fn client_for(server: &MockBridge) -> HueClient {
+    let trust = BridgeTrustConfig::from_strings(&cert_fingerprint(BRIDGE_CERT_DER), APP_KEY)
+        .expect("trust config");
+    HueClient::with_options(server.endpoint.clone(), trust, fast_options()).expect("client")
+}
+
+#[derive(Clone, Debug)]
+struct MockResponse {
+    status: u16,
+    body: String,
+}
+
+impl MockResponse {
+    fn ok(body: impl Into<String>) -> Self {
+        Self {
+            status: 200,
+            body: body.into(),
+        }
+    }
+
+    fn status(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            body: body.into(),
+        }
+    }
+}
+
+fn ok_envelope(data: Vec<Value>) -> MockResponse {
+    MockResponse::ok(
+        serde_json::to_string(&json!({"errors": [], "data": data})).expect("envelope"),
+    )
+}
+
+fn error_body(code: u16, description: &str) -> String {
+    serde_json::to_string(&json!({
+        "errors": [{"description": description, "type": code}],
+        "data": []
+    }))
+    .expect("error body")
+}
+
+fn error_envelope(code: u16, description: &str) -> MockResponse {
+    MockResponse::ok(error_body(code, description))
+}
+
+fn light_json(id: &str, name: &str, device: &str, on: bool) -> Value {
+    json!({
+        "id": id,
+        "type": "light",
+        "id_v1": "/lights/1",
+        "owner": {"rid": device, "rtype": "device"},
+        "metadata": {"name": name, "archetype": "classic_bulb"},
+        "on": {"on": on},
+        "dimming": {"brightness": 80.0, "min_dim_level": 0.0},
+        "color_temperature": {"mirek": 300, "mirek_valid": true},
+        "color": {"xy": {"x": 0.3, "y": 0.4}},
+        "mode": "normal"
+    })
+}
+
+fn grouped_light_json(
+    id: &str,
+    owner_rid: &str,
+    owner_rtype: &str,
+    on: bool,
+    brightness: f64,
+    mirek: u16,
+) -> Value {
+    json!({
+        "id": id,
+        "type": "grouped_light",
+        "id_v1": "/groups/1",
+        "owner": {"rid": owner_rid, "rtype": owner_rtype},
+        "on": {"on": on},
+        "dimming": {"brightness": brightness},
+        "color_temperature": {"mirek": mirek},
+        "color": {"xy": {"x": 0.45, "y": 0.5}}
+    })
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        _ => "Status",
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RecordedRequest {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+}
+
+impl RecordedRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(header_name, _)| header_name.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+#[allow(deprecated)]
+fn server_acceptor() -> TlsAcceptor {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let certificate = CertificateDer::from(BRIDGE_CERT_DER.to_vec());
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(BRIDGE_KEY_PKCS8_DER.to_vec()));
+    let mut server_config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], key)
+        .expect("server certificate");
+    server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    TlsAcceptor::from(Arc::new(server_config))
+}
+
+struct MockBridge {
+    endpoint: BridgeEndpoint,
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl MockBridge {
+    async fn start(routes: Vec<(&str, MockResponse)>) -> Self {
+        let route_map: HashMap<String, MockResponse> = routes
+            .into_iter()
+            .map(|(path, response)| (path.to_owned(), response))
+            .collect();
+        let routes = Arc::new(route_map);
+        let acceptor = server_acceptor();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("local address").port();
+        let endpoint = BridgeEndpoint::parse(&format!("127.0.0.1:{port}")).expect("endpoint");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let requests_for_server = requests.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let (socket, _) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                };
+                let _ = serve_connection(
+                    socket,
+                    acceptor.clone(),
+                    routes.clone(),
+                    requests_for_server.clone(),
+                )
+                .await;
+            }
+        });
+        Self {
+            endpoint,
+            requests,
+            handle: Some(handle),
+        }
+    }
+
+    fn requests(&self) -> Vec<RecordedRequest> {
+        self.requests.lock().expect("requests lock").clone()
+    }
+
+    async fn stop(mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+}
+
+async fn serve_connection(
+    socket: TcpStream,
+    acceptor: TlsAcceptor,
+    routes: Arc<HashMap<String, MockResponse>>,
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
+) -> std::io::Result<()> {
+    let mut tls = acceptor.accept(socket).await?;
+    let mut buffer = Vec::new();
+    let mut scratch = [0_u8; 1024];
+    let header_end = loop {
+        if let Some(position) = buffer
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+        {
+            break position;
+        }
+        let count = tls.read(&mut scratch).await?;
+        if count == 0 {
+            return Ok(());
+        }
+        if buffer.len() + count > 64 * 1024 {
+            return Ok(());
+        }
+        buffer.extend_from_slice(&scratch[..count]);
+    };
+    let header_text = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next().unwrap_or_default();
+    let mut request_parts = request_line.split_whitespace();
+    let method = request_parts.next().unwrap_or_default().to_owned();
+    let target = request_parts.next().unwrap_or_default().to_owned();
+    let mut headers = Vec::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
+        }
+    }
+    requests.lock().expect("requests lock").push(RecordedRequest {
+        method,
+        target: target.clone(),
+        headers,
+    });
+    let response = routes
+        .get(&target)
+        .cloned()
+        .unwrap_or_else(|| MockResponse::status(404, error_body(404, "not found")));
+    let payload = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        response.status,
+        reason(response.status),
+        response.body.len(),
+        response.body
+    );
+    tls.write_all(payload.as_bytes()).await?;
+    tls.flush().await?;
+    let _ = tls.shutdown().await;
+    Ok(())
+}
+
+#[test]
+fn bridge_info_returns_typed_bridge_resource() {
+    runtime().block_on(async {
+        let bridge = json!({
+            "id": "bridge-1",
+            "type": "bridge",
+            "id_v1": "/bridges/1",
+            "owner": {"rid": "device-0", "rtype": "device"},
+            "bridge_id": "ecb5fafffe0001",
+            "time_zone": {"time_zone": "Europe/Berlin"},
+            "additive": {"firmware": "1.100.0"}
+        });
+        let server = MockBridge::start(vec![(
+            "/clip/v2/resource/bridge",
+            ok_envelope(vec![bridge]),
+        )])
+        .await;
+        let client = client_for(&server);
+        let resource = client.bridge_info().await.expect("bridge info");
+        assert_eq!(resource.id().as_str(), "bridge-1");
+        assert_eq!(resource.resource_type(), ResourceType::Bridge);
+        assert_eq!(resource.id_v1(), Some("/bridges/1"));
+        assert_eq!(resource.owner().rid().as_str(), "device-0");
+        assert_eq!(resource.bridge_id(), "ecb5fafffe0001");
+        assert_eq!(
+            resource.time_zone().map(|zone| zone.time_zone()),
+            Some("Europe/Berlin")
+        );
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].target, "/clip/v2/resource/bridge");
+        assert_eq!(requests[0].header("hue-application-key"), Some(APP_KEY));
+        server.stop().await;
+    });
+}
+
+#[test]
+fn light_queries_return_typed_resources() {
+    runtime().block_on(async {
+        let server = MockBridge::start(vec![
+            (
+                "/clip/v2/resource/light",
+                ok_envelope(vec![
+                    light_json("light-1", "Desk lamp", "device-1", true),
+                    light_json("light-2", "Floor lamp", "device-2", false),
+                ]),
+            ),
+            (
+                "/clip/v2/resource/light/light-1",
+                ok_envelope(vec![light_json(
+                    "light-1",
+                    "Desk lamp",
+                    "device-1",
+                    true,
+                )]),
+            ),
+        ])
+        .await;
+        let client = client_for(&server);
+        let lights = client.list_lights().await.expect("light list");
+        assert_eq!(lights.len(), 2);
+        assert_eq!(lights[0].id().as_str(), "light-1");
+        assert_eq!(lights[0].metadata().name(), "Desk lamp");
+        assert_eq!(lights[0].metadata().archetype(), Some("classic_bulb"));
+        assert_eq!(lights[0].id_v1(), Some("/lights/1"));
+        assert_eq!(lights[0].owner().rid().as_str(), "device-1");
+        assert!(lights[0].on().on());
+        assert_eq!(lights[0].dimming().expect("dimming").brightness(), 80.0);
+        assert_eq!(
+            lights[0].dimming().expect("dimming").min_dim_level(),
+            Some(0.0)
+        );
+        assert_eq!(
+            lights[0]
+                .color_temperature()
+                .expect("color temperature")
+                .mirek(),
+            Some(300)
+        );
+        assert_eq!(lights[0].color().expect("color").xy().x(), 0.3);
+        assert_eq!(lights[0].color().expect("color").xy().y(), 0.4);
+        assert_eq!(lights[0].mode(), Some("normal"));
+        assert!(!lights[1].on().on());
+
+        let fetched = client
+            .get_light(&ResourceId::parse("light-1").expect("id"))
+            .await
+            .expect("get light");
+        assert_eq!(fetched.id().as_str(), "light-1");
+        assert_eq!(fetched.metadata().name(), "Desk lamp");
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].target, "/clip/v2/resource/light");
+        assert_eq!(requests[1].target, "/clip/v2/resource/light/light-1");
+        assert!(requests.iter().all(|request| request.method == "GET"));
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.header("hue-application-key") == Some(APP_KEY))
+        );
+        server.stop().await;
+    });
+}
+
+#[test]
+fn list_queries_return_empty_lists() {
+    runtime().block_on(async {
+        let server = MockBridge::start(vec![
+            ("/clip/v2/resource/light", ok_envelope(vec![])),
+            ("/clip/v2/resource/room", ok_envelope(vec![])),
+            ("/clip/v2/resource/zone", ok_envelope(vec![])),
+            ("/clip/v2/resource/grouped_light", ok_envelope(vec![])),
+            ("/clip/v2/resource/scene", ok_envelope(vec![])),
+        ])
+        .await;
+        let client = client_for(&server);
+        assert!(client.list_lights().await.expect("lights").is_empty());
+        assert!(client.list_rooms().await.expect("rooms").is_empty());
+        assert!(client.list_zones().await.expect("zones").is_empty());
+        assert!(
+            client
+                .list_grouped_lights()
+                .await
+                .expect("grouped lights")
+                .is_empty()
+        );
+        assert!(client.list_scenes().await.expect("scenes").is_empty());
+        assert!(client.list_groups().await.expect("groups").is_empty());
+        assert_eq!(server.requests().len(), 9);
+        server.stop().await;
+    });
+}
+
+#[test]
+fn missing_resources_map_to_not_found() {
+    runtime().block_on(async {
+        let server = MockBridge::start(vec![
+            (
+                "/clip/v2/resource/light/light-http-404",
+                MockResponse::status(404, error_body(404, "not found")),
+            ),
+            (
+                "/clip/v2/resource/light/light-envelope-404",
+                error_envelope(404, "resource missing"),
+            ),
+            (
+                "/clip/v2/resource/light/light-empty",
+                ok_envelope(vec![]),
+            ),
+            (
+                "/clip/v2/resource/bridge",
+                ok_envelope(vec![]),
+            ),
+            (
+                "/clip/v2/resource/room",
+                ok_envelope(vec![]),
+            ),
+            (
+                "/clip/v2/resource/zone",
+                ok_envelope(vec![]),
+            ),
+            (
+                "/clip/v2/resource/grouped_light",
+                ok_envelope(vec![]),
+            ),
+            (
+                "/clip/v2/resource/light",
+                ok_envelope(vec![]),
+            ),
+        ])
+        .await;
+        let client = client_for(&server);
+        for id in ["light-http-404", "light-envelope-404", "light-empty"] {
+            let error = client
+                .get_light(&ResourceId::parse(id).expect("id"))
+                .await
+                .expect_err("missing light");
+            assert_eq!(error.category(), ErrorCategory::NotFound, "id {id}");
+            assert!(error.context().contains("not found"));
+            assert!(!format!("{error} {error:?}").contains(APP_KEY));
+        }
+        let error = client.bridge_info().await.expect_err("missing bridge");
+        assert_eq!(error.category(), ErrorCategory::NotFound);
+        assert!(error.context().contains("not found"));
+        let secret_id = ResourceId::parse(APP_KEY).expect("secret-shaped id");
+        let error = client
+            .get_light(&secret_id)
+            .await
+            .expect_err("unrouted secret-shaped id");
+        assert_eq!(error.category(), ErrorCategory::NotFound);
+        let rendered = format!("{error} {error:?}");
+        assert!(!rendered.contains(APP_KEY));
+        assert!(error.context().contains("[REDACTED]"));
+        let error = client
+            .get_group(&ResourceId::parse("group-missing").expect("id"))
+            .await
+            .expect_err("missing group");
+        assert_eq!(error.category(), ErrorCategory::NotFound);
+        assert!(error.context().contains("group group-missing was not found"));
+        assert!(!format!("{error} {error:?}").contains(APP_KEY));
+        server.stop().await;
+    });
+}
+
+#[test]
+fn malformed_responses_return_protocol_errors_without_secrets() {
+    runtime().block_on(async {
+        let secret_shape = serde_json::to_string(&json!({
+            "errors": [],
+            "data": [{
+                "id": "light-secret",
+                "type": "light",
+                "owner": {"rid": "device-1", "rtype": "device"},
+                "metadata": {"name": "Secret shape"},
+                "on": APP_KEY
+            }]
+        }))
+        .expect("secret shape");
+        let wrong_type = serde_json::to_string(&json!({
+            "errors": [],
+            "data": [{
+                "id": "light-wrong-type",
+                "type": "room",
+                "owner": {"rid": "device-1", "rtype": "device"},
+                "metadata": {"name": "Wrong type"},
+                "on": {"on": true}
+            }]
+        }))
+        .expect("wrong type");
+        let multiple = serde_json::to_string(&json!({
+            "errors": [],
+            "data": [
+                light_json("light-a", "A", "device-a", true),
+                light_json("light-b", "B", "device-b", false)
+            ]
+        }))
+        .expect("multiple");
+        let server = MockBridge::start(vec![
+            (
+                "/clip/v2/resource/light",
+                MockResponse::ok("not json"),
+            ),
+            (
+                "/clip/v2/resource/light/light-shape",
+                MockResponse::ok(
+                    r#"{"errors":[],"data":[{"id":"light-shape","type":"light"}]}"#,
+                ),
+            ),
+            (
+                "/clip/v2/resource/light/light-secret",
+                MockResponse::ok(secret_shape),
+            ),
+            (
+                "/clip/v2/resource/light/light-wrong-type",
+                MockResponse::ok(wrong_type),
+            ),
+            (
+                "/clip/v2/resource/light/light-multiple",
+                MockResponse::ok(multiple),
+            ),
+        ])
+        .await;
+        let client = client_for(&server);
+        let error = client.list_lights().await.expect_err("malformed JSON");
+        assert_eq!(error.category(), ErrorCategory::Protocol);
+        assert!(error.context().contains("failed to decode light list response"));
+        assert!(!format!("{error} {error:?}").contains(APP_KEY));
+
+        let error = client
+            .get_light(&ResourceId::parse("light-shape").expect("id"))
+            .await
+            .expect_err("missing required fields");
+        assert_eq!(error.category(), ErrorCategory::Protocol);
+        assert!(error.context().contains("failed to decode"));
+        assert!(!format!("{error} {error:?}").contains(APP_KEY));
+
+        let error = client
+            .get_light(&ResourceId::parse("light-secret").expect("id"))
+            .await
+            .expect_err("secret shape");
+        assert_eq!(error.category(), ErrorCategory::Protocol);
+        let rendered = format!("{error} {error:?}");
+        assert!(!rendered.contains(APP_KEY));
+        assert!(error.context().contains("[REDACTED]"));
+
+        let error = client
+            .get_light(&ResourceId::parse("light-wrong-type").expect("id"))
+            .await
+            .expect_err("wrong resource type");
+        assert_eq!(error.category(), ErrorCategory::Protocol);
+        assert!(
+            error
+                .context()
+                .contains("unexpected resource type room")
+        );
+        assert!(!format!("{error} {error:?}").contains(APP_KEY));
+
+        let error = client
+            .get_light(&ResourceId::parse("light-multiple").expect("id"))
+            .await
+            .expect_err("multiple resources");
+        assert_eq!(error.category(), ErrorCategory::Protocol);
+        assert!(error.context().contains("contained 2 resources"));
+        assert!(!format!("{error} {error:?}").contains(APP_KEY));
+        server.stop().await;
+    });
+}
+
+#[test]
+fn unauthorized_and_bridge_error_responses_are_stable_and_secret_free() {
+    runtime().block_on(async {
+        for status in [401_u16, 403_u16] {
+            let server = MockBridge::start(vec![(
+                "/clip/v2/resource/light",
+                MockResponse::status(status, error_body(status, APP_KEY)),
+            )])
+            .await;
+            let client = client_for(&server);
+            let error = client.list_lights().await.expect_err("unauthorized");
+            assert_eq!(error.category(), ErrorCategory::Http);
+            assert_eq!(error.status_code(), Some(status));
+            assert!(error.context().contains("HTTP"));
+            let rendered = format!("{error} {error:?}");
+            assert!(!rendered.contains(APP_KEY));
+            assert_eq!(server.requests().len(), 1);
+            server.stop().await;
+        }
+
+        let server = MockBridge::start(vec![(
+            "/clip/v2/resource/light",
+            error_envelope(400, APP_KEY),
+        )])
+        .await;
+        let client = client_for(&server);
+        let error = client.list_lights().await.expect_err("bridge error");
+        assert_eq!(error.category(), ErrorCategory::Http);
+        assert_eq!(error.status_code(), Some(400));
+        assert!(
+            error
+                .context()
+                .contains("bridge reported error 400 for light list")
+        );
+        let rendered = format!("{error} {error:?}");
+        assert!(!rendered.contains(APP_KEY));
+        assert_eq!(server.requests().len(), 1);
+        server.stop().await;
+    });
+}
+
+#[test]
+fn list_groups_stops_on_first_failing_collection_query() {
+    runtime().block_on(async {
+        let server = MockBridge::start(vec![(
+            "/clip/v2/resource/room",
+            MockResponse::status(401, error_body(401, APP_KEY)),
+        )])
+        .await;
+        let client = client_for(&server);
+        let error = client.list_groups().await.expect_err("rooms failed");
+        assert_eq!(error.category(), ErrorCategory::Http);
+        assert_eq!(error.status_code(), Some(401));
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].target, "/clip/v2/resource/room");
+        assert!(!format!("{error} {error:?}").contains(APP_KEY));
+        server.stop().await;
+    });
+}
+
+#[test]
+fn list_groups_maps_rooms_zones_children_and_grouped_light_state() {
+    runtime().block_on(async {
+        let rooms = vec![
+            json!({
+                "id": "room-1",
+                "type": "room",
+                "id_v1": "/groups/1",
+                "children": [
+                    {"rid": "device-1", "rtype": "device"},
+                    {"rid": "device-2", "rtype": "device"},
+                    {"rid": "device-missing", "rtype": "device"}
+                ],
+                "services": [{"rid": "gl-room-1", "rtype": "grouped_light"}],
+                "metadata": {"name": "Living", "archetype": "living_room"}
+            }),
+            json!({
+                "id": "room-2",
+                "type": "room",
+                "id_v1": "/groups/2",
+                "children": [{"rid": "device-3", "rtype": "device"}],
+                "services": [],
+                "metadata": {"name": "Bedroom", "archetype": "bedroom"}
+            }),
+        ];
+        let zones = vec![json!({
+            "id": "zone-1",
+            "type": "zone",
+            "id_v1": "/groups/3",
+            "children": [
+                {"rid": "light-1", "rtype": "light"},
+                {"rid": "light-3", "rtype": "light"},
+                {"rid": "device-2", "rtype": "device"}
+            ],
+            "services": [{"rid": "gl-zone-1", "rtype": "grouped_light"}],
+            "metadata": {"name": "Zone", "archetype": "ata_zone"}
+        })];
+        let grouped_lights = vec![
+            grouped_light_json("gl-room-1", "room-1", "room", true, 75.0, 300),
+            grouped_light_json("gl-room-2", "room-2", "room", false, 20.0, 400),
+            grouped_light_json("gl-zone-1", "zone-1", "zone", true, 55.0, 250),
+        ];
+        let lights = vec![
+            light_json("light-1", "Lamp one", "device-1", true),
+            light_json("light-2", "Lamp two", "device-2", false),
+            light_json("light-3", "Lamp three", "device-3", true),
+            light_json("light-4", "Orphan", "device-9", false),
+        ];
+        let server = MockBridge::start(vec![
+            ("/clip/v2/resource/room", ok_envelope(rooms)),
+            ("/clip/v2/resource/zone", ok_envelope(zones)),
+            (
+                "/clip/v2/resource/grouped_light",
+                ok_envelope(grouped_lights),
+            ),
+            ("/clip/v2/resource/light", ok_envelope(lights)),
+        ])
+        .await;
+        let client = client_for(&server);
+        let groups = client.list_groups().await.expect("groups");
+        assert_eq!(groups.len(), 3);
+
+        assert_eq!(groups[0].kind(), GroupKind::Room);
+        assert_eq!(groups[0].id().as_str(), "room-2");
+        assert_eq!(groups[0].name(), "Bedroom");
+        assert_eq!(groups[0].archetype(), Some("bedroom"));
+        assert_eq!(groups[0].child_light_ids().len(), 1);
+        assert_eq!(groups[0].child_light_ids()[0].as_str(), "light-3");
+        let state = groups[0].grouped_light().expect("room-2 state");
+        assert_eq!(state.id().as_str(), "gl-room-2");
+        assert!(!state.on().on());
+        assert_eq!(state.dimming().expect("dimming").brightness(), 20.0);
+        assert_eq!(
+            state.color_temperature().expect("temperature").mirek(),
+            Some(400)
+        );
+
+        assert_eq!(groups[1].kind(), GroupKind::Room);
+        assert_eq!(groups[1].id().as_str(), "room-1");
+        assert_eq!(groups[1].name(), "Living");
+        assert_eq!(groups[1].archetype(), Some("living_room"));
+        let child_ids: Vec<&str> = groups[1]
+            .child_light_ids()
+            .iter()
+            .map(|id| id.as_str())
+            .collect();
+        assert_eq!(child_ids, vec!["light-1", "light-2"]);
+        let state = groups[1].grouped_light().expect("room-1 state");
+        assert_eq!(state.id().as_str(), "gl-room-1");
+        assert!(state.on().on());
+        assert_eq!(state.dimming().expect("dimming").brightness(), 75.0);
+        assert_eq!(
+            state.color_temperature().expect("temperature").mirek(),
+            Some(300)
+        );
+        assert_eq!(state.color().expect("color").xy().x(), 0.45);
+
+        assert_eq!(groups[2].kind(), GroupKind::Zone);
+        assert_eq!(groups[2].id().as_str(), "zone-1");
+        assert_eq!(groups[2].name(), "Zone");
+        assert_eq!(groups[2].archetype(), Some("ata_zone"));
+        let child_ids: Vec<&str> = groups[2]
+            .child_light_ids()
+            .iter()
+            .map(|id| id.as_str())
+            .collect();
+        assert_eq!(child_ids, vec!["light-1", "light-2", "light-3"]);
+        let state = groups[2].grouped_light().expect("zone-1 state");
+        assert_eq!(state.id().as_str(), "gl-zone-1");
+        assert!(state.on().on());
+        assert_eq!(state.dimming().expect("dimming").brightness(), 55.0);
+        assert_eq!(
+            state.color_temperature().expect("temperature").mirek(),
+            Some(250)
+        );
+
+        let targets: Vec<String> = server
+            .requests()
+            .into_iter()
+            .map(|request| request.target)
+            .collect();
+        assert_eq!(
+            targets,
+            vec![
+                "/clip/v2/resource/room",
+                "/clip/v2/resource/zone",
+                "/clip/v2/resource/grouped_light",
+                "/clip/v2/resource/light"
+            ]
+        );
+
+        let zone = client
+            .get_group(&ResourceId::parse("zone-1").expect("id"))
+            .await
+            .expect("get group");
+        assert_eq!(zone, groups[2]);
+        assert_eq!(server.requests().len(), 8);
+        server.stop().await;
+    });
+}
+
+#[test]
+fn group_mapping_handles_room_without_light_and_grouped_light_owner() {
+    runtime().block_on(async {
+        let rooms = vec![
+            json!({
+                "id": "room-empty",
+                "type": "room",
+                "children": [{"rid": "device-9", "rtype": "device"}],
+                "services": [{"rid": "gl-orphan", "rtype": "grouped_light"}],
+                "metadata": {"name": "Empty"}
+            }),
+            json!({
+                "id": "room-a",
+                "type": "room",
+                "children": [],
+                "services": [],
+                "metadata": {"name": "Owner"}
+            }),
+        ];
+        let zones = vec![json!({
+            "id": "zone-a",
+            "type": "zone",
+            "children": [],
+            "services": [{"rid": "gl-zone-mismatch", "rtype": "grouped_light"}],
+            "metadata": {"name": "Zone Mismatch"}
+        })];
+        let grouped_lights = vec![
+            grouped_light_json("gl-a", "room-a", "room", true, 10.0, 200),
+            grouped_light_json("gl-orphan", "room-other", "room", true, 20.0, 210),
+            grouped_light_json("gl-zone-mismatch", "zone-a", "room", true, 30.0, 220),
+        ];
+        let server = MockBridge::start(vec![
+            ("/clip/v2/resource/room", ok_envelope(rooms)),
+            ("/clip/v2/resource/zone", ok_envelope(zones)),
+            (
+                "/clip/v2/resource/grouped_light",
+                ok_envelope(grouped_lights),
+            ),
+            ("/clip/v2/resource/light", ok_envelope(vec![])),
+        ])
+        .await;
+        let client = client_for(&server);
+        let groups = client.list_groups().await.expect("groups");
+        assert_eq!(groups.len(), 3);
+
+        assert_eq!(groups[0].id().as_str(), "room-empty");
+        assert!(groups[0].child_light_ids().is_empty());
+        assert!(groups[0].grouped_light().is_none());
+
+        assert_eq!(groups[1].id().as_str(), "room-a");
+        assert!(groups[1].child_light_ids().is_empty());
+        assert_eq!(
+            groups[1]
+                .grouped_light()
+                .expect("owner-matched state")
+                .id()
+                .as_str(),
+            "gl-a"
+        );
+
+        assert_eq!(groups[2].id().as_str(), "zone-a");
+        assert_eq!(groups[2].kind(), GroupKind::Zone);
+        assert!(groups[2].grouped_light().is_none());
+
+        let error = client
+            .get_group(&ResourceId::parse("missing-group").expect("id"))
+            .await
+            .expect_err("missing group");
+        assert_eq!(error.category(), ErrorCategory::NotFound);
+        server.stop().await;
+    });
+}
+
+#[test]
+fn list_scenes_returns_typed_scene_resources() {
+    runtime().block_on(async {
+        let scenes = vec![
+            json!({
+                "id": "scene-1",
+                "type": "scene",
+                "id_v1": "/scenes/1",
+                "actions": [{
+                    "target": {"rid": "light-1", "rtype": "light"},
+                    "action": {
+                        "on": {"on": true},
+                        "dimming": {"brightness": 60.0},
+                        "color_temperature": {"mirek": 350},
+                        "color": {"xy": {"x": 0.5, "y": 0.4}}
+                    }
+                }],
+                "group": {"rid": "room-1", "rtype": "room"},
+                "metadata": {"name": "Relax"},
+                "palette": {"color": [], "dimming": [{"brightness": 60.0}]},
+                "speed": 0.5,
+                "auto_dynamic": false,
+                "status": {"active": "static"}
+            }),
+            json!({
+                "id": "scene-2",
+                "type": "scene",
+                "actions": [],
+                "group": {"rid": "zone-1", "rtype": "zone"},
+                "metadata": {"name": "Bright"},
+                "speed": 0.0,
+                "auto_dynamic": true,
+                "status": {"active": "inactive"}
+            }),
+        ];
+        let server = MockBridge::start(vec![(
+            "/clip/v2/resource/scene",
+            ok_envelope(scenes),
+        )])
+        .await;
+        let client = client_for(&server);
+        let parsed = client.list_scenes().await.expect("scenes");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id().as_str(), "scene-1");
+        assert_eq!(parsed[0].resource_type(), ResourceType::Scene);
+        assert_eq!(parsed[0].id_v1(), Some("/scenes/1"));
+        assert_eq!(parsed[0].metadata().name(), "Relax");
+        assert_eq!(parsed[0].group().rid().as_str(), "room-1");
+        assert_eq!(parsed[0].group().rtype(), "room");
+        assert_eq!(parsed[0].speed(), Some(0.5));
+        assert_eq!(parsed[0].auto_dynamic(), Some(false));
+        assert_eq!(
+            parsed[0].status().map(|status| status.active()),
+            Some("static")
+        );
+        assert_eq!(parsed[0].actions().len(), 1);
+        let action = &parsed[0].actions()[0];
+        assert_eq!(action.target().rid().as_str(), "light-1");
+        assert_eq!(action.target().rtype(), "light");
+        assert!(action.action().on().expect("on").on());
+        assert_eq!(
+            action.action().dimming().expect("dimming").brightness(),
+            60.0
+        );
+        assert_eq!(
+            action
+                .action()
+                .color_temperature()
+                .expect("temperature")
+                .mirek(),
+            Some(350)
+        );
+        assert_eq!(
+            action.action().color().expect("color").xy().y(),
+            0.4
+        );
+
+        assert_eq!(parsed[1].id().as_str(), "scene-2");
+        assert_eq!(parsed[1].id_v1(), None);
+        assert!(parsed[1].actions().is_empty());
+        assert_eq!(parsed[1].group().rtype(), "zone");
+        assert_eq!(parsed[1].metadata().name(), "Bright");
+        assert_eq!(parsed[1].speed(), Some(0.0));
+        assert_eq!(parsed[1].auto_dynamic(), Some(true));
+        assert_eq!(
+            parsed[1].status().map(|status| status.active()),
+            Some("inactive")
+        );
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].target, "/clip/v2/resource/scene");
+        assert_eq!(requests[0].header("hue-application-key"), Some(APP_KEY));
+        server.stop().await;
+    });
+}

@@ -315,7 +315,7 @@ impl HueClient {
         }
     }
 
-    fn redact(&self, text: &str) -> String {
+    pub(crate) fn redact(&self, text: &str) -> String {
         redact_secret(text, &self.application_key)
     }
 
