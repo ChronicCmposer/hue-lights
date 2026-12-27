@@ -128,15 +128,38 @@ impl ResourceMetadata {
     }
 }
 
+fn deserialize_optional_error_type<'de, D>(deserializer: D) -> Result<Option<u16>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RawErrorType {
+        Number(u16),
+        Other(serde::de::IgnoredAny),
+    }
+
+    let raw = Option::<RawErrorType>::deserialize(deserializer)?;
+    Ok(match raw {
+        Some(RawErrorType::Number(value)) => Some(value),
+        _ => None,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceError {
-    #[serde(rename = "type")]
-    error_type: u16,
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_optional_error_type",
+        skip_serializing_if = "Option::is_none"
+    )]
+    error_type: Option<u16>,
     description: String,
 }
 
 impl ResourceError {
-    pub fn error_type(&self) -> u16 {
+    pub fn error_type(&self) -> Option<u16> {
         self.error_type
     }
 

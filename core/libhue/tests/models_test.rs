@@ -358,10 +358,28 @@ fn resource_envelope_exposes_errors_and_data() {
     )
     .expect("envelope with errors");
     assert_eq!(envelope.errors().len(), 1);
-    assert_eq!(envelope.errors()[0].error_type(), 404);
+    assert_eq!(envelope.errors()[0].error_type(), Some(404));
     assert_eq!(envelope.errors()[0].description(), "resource not found");
     assert!(envelope.data().is_empty());
     let rendered = serde_json::to_string(&envelope).expect("serialize envelope");
     assert!(rendered.contains("\"type\":404"));
     assert!(envelope.into_data().is_empty());
+    let description_only: ResourceEnvelope<LightResource> = serde_json::from_str(
+        r#"{"errors":[{"description":"device is unreachable"}],"data":[]}"#,
+    )
+    .expect("description-only error");
+    assert_eq!(description_only.errors()[0].error_type(), None);
+    assert_eq!(
+        description_only.errors()[0].description(),
+        "device is unreachable"
+    );
+    let rendered_description =
+        serde_json::to_string(&description_only).expect("serialize description-only envelope");
+    assert!(!rendered_description.contains("\"type\""));
+    let non_numeric_type: ResourceEnvelope<LightResource> = serde_json::from_str(
+        r#"{"errors":[{"description":"unauthorized","type":"unauthorized"}],"data":[]}"#,
+    )
+    .expect("non-numeric type tolerated");
+    assert_eq!(non_numeric_type.errors()[0].error_type(), None);
+    assert_eq!(non_numeric_type.errors()[0].description(), "unauthorized");
 }

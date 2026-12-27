@@ -2,8 +2,10 @@ pub mod client;
 pub mod endpoint;
 pub mod error;
 pub mod models;
+pub mod mutations;
 pub mod resources;
 pub mod ssdp;
+pub mod state;
 pub mod tls;
 pub mod trust;
 
@@ -17,7 +19,9 @@ pub use models::{
     ResourceType, RoomResource, SceneAction, SceneActionState, SceneResource, SceneStatus,
     XyColor, ZoneResource,
 };
+pub use mutations::MutationResult;
 pub use resources::{GroupKind, GroupView};
+pub use state::{GroupedLightState, LightState, SceneRecall};
 pub use ssdp::{
     BridgeAdvertisement, DEFAULT_SSDP_TIMEOUT, MAX_SSDP_DATAGRAM_BYTES, SSDP_M_SEARCH_REQUEST,
     discover_bridge, discover_bridge_at, discover_bridge_with_timeout, parse_ssdp_response,

@@ -11,8 +11,10 @@ rust_library(
         "src/error.rs",
         "src/lib.rs",
         "src/models.rs",
+        "src/mutations.rs",
         "src/resources.rs",
         "src/ssdp.rs",
+        "src/state.rs",
         "src/tls.rs",
         "src/trust.rs",
     ],
@@ -96,6 +98,35 @@ rust_test(
     compile_data = glob(["tests/fixtures/tls/*"]),
     crate_name = "resource_test",
     crate_root = "tests/resource_test.rs",
+    edition = "2024",
+    deps = [
+        ":libhue",
+        "//third_party/ring:ring",
+        "//third_party/rustls:rustls",
+        "//third_party/serde_json:serde_json",
+        "//third_party/tokio:tokio",
+        "//third_party/tokio_rustls:tokio_rustls",
+    ],
+)
+
+rust_test(
+    name = "state_test",
+    srcs = ["tests/state_test.rs"],
+    crate_name = "state_test",
+    crate_root = "tests/state_test.rs",
+    edition = "2024",
+    deps = [
+        ":libhue",
+        "//third_party/serde_json:serde_json",
+    ],
+)
+
+rust_test(
+    name = "mutation_test",
+    srcs = ["tests/mutation_test.rs"],
+    compile_data = glob(["tests/fixtures/tls/*"]),
+    crate_name = "mutation_test",
+    crate_root = "tests/mutation_test.rs",
     edition = "2024",
     deps = [
         ":libhue",

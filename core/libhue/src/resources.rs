@@ -77,7 +77,7 @@ where
         .await
         .map_err(|error| map_not_found(error, &what))?;
     let envelope: ResourceEnvelope<T> = decode_envelope(client, response.body(), &what)?;
-    map_envelope_errors(envelope.errors(), &what)?;
+    map_envelope_errors(client, envelope.errors(), &what)?;
     validate_items(envelope.data(), &what)?;
     Ok(envelope.into_data())
 }
@@ -92,7 +92,7 @@ where
         .await
         .map_err(|error| map_not_found(error, &what))?;
     let envelope: ResourceEnvelope<T> = decode_envelope(client, response.body(), &what)?;
-    map_envelope_errors(envelope.errors(), &what)?;
+    map_envelope_errors(client, envelope.errors(), &what)?;
     let data = envelope.into_data();
     if data.is_empty() {
         return Err(HueError::not_found(format!("{what} was not found")));
@@ -116,7 +116,7 @@ where
         .ok_or_else(|| HueError::not_found(format!("{what} was not found")))
 }
 
-fn decode_envelope<T: DeserializeOwned>(
+pub(crate) fn decode_envelope<T: DeserializeOwned>(
     client: &HueClient,
     body: &str,
     what: &str,
@@ -126,25 +126,34 @@ fn decode_envelope<T: DeserializeOwned>(
     })
 }
 
-fn map_not_found(error: HueError, what: &str) -> HueError {
+pub(crate) fn map_not_found(error: HueError, what: &str) -> HueError {
     if error.category() == ErrorCategory::Http && error.status_code() == Some(404) {
         return HueError::not_found(format!("{what} was not found"));
     }
     error
 }
 
-fn map_envelope_errors(errors: &[ResourceError], what: &str) -> Result<(), HueError> {
+pub(crate) fn map_envelope_errors(
+    client: &HueClient,
+    errors: &[ResourceError],
+    what: &str,
+) -> Result<(), HueError> {
     let Some(error) = errors.first() else {
         return Ok(());
     };
-    let code = error.error_type();
-    if code == 404 {
-        return Err(HueError::not_found(format!("{what} was not found")));
+    let description = client.redact(error.description());
+    match error.error_type() {
+        Some(404) => Err(HueError::not_found(format!("{what} was not found"))),
+        Some(code) => Err(HueError::http_status(
+            code,
+            client.redact(&format!(
+                "bridge reported error {code} for {what}: {description}"
+            )),
+        )),
+        None => Err(HueError::http(client.redact(&format!(
+            "bridge reported an error for {what}: {description}"
+        )))),
     }
-    Err(HueError::http_status(
-        code,
-        format!("bridge reported error {code} for {what}"),
-    ))
 }
 
 fn validate_items<T: ResourceModel>(items: &[T], what: &str) -> Result<(), HueError> {
