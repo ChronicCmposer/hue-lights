@@ -843,6 +843,21 @@
         }
       }
     },
+    "//third_party/libharness:libharness-module-extension.bzl%libharness": {
+      "general": {
+        "bzlTransitiveDigest": "W+HesJikw5LrX5h95D70qzMJr9r7IK/2g5riUxZYNzA=",
+        "usagesDigest": "jJQpa9eGKEH/35PF8f1D2BfJBhONBP0x6KTkw51HiIo=",
+        "recordedInputs": [],
+        "generatedRepoSpecs": {
+          "libharness": {
+            "repoRuleId": "@@//third_party/libharness:libharness-module-extension.bzl%_libharness_archive",
+            "attributes": {
+              "pin": "@@//third_party/libharness:pin.json"
+            }
+          }
+        }
+      }
+    },
     "//third_party/linters:linters-module-extension.bzl%linters": {
       "general": {
         "bzlTransitiveDigest": "MOZjHdt1r1BjSagsSO8qDPI1evhm6S/loZjMrI1/FXI=",

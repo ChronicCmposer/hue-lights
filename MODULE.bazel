@@ -358,6 +358,10 @@ zeroize = use_extension("//third_party/zeroize:zeroize-module-extension.bzl", "z
 zeroize.archive(name = "zeroize")
 use_repo(zeroize, "zeroize")
 
+libharness = use_extension("//third_party/libharness:libharness-module-extension.bzl", "libharness")
+libharness.archive(name = "libharness")
+use_repo(libharness, "libharness")
+
 linters = use_extension("//third_party/linters:linters-module-extension.bzl", "linters")
 linters.archive(name = "linters_c_aarch64", pin = "//third_party/linters:pin_c_aarch64.json")
 linters.archive(name = "linters_c_x86_64", pin = "//third_party/linters:pin_c_x86_64.json")

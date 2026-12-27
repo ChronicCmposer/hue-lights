@@ -62,6 +62,16 @@ No overlay or patch files are needed for these crates.
 
 `third_party/linters` pins the precompiled Starlark and C lint archives, and
 `third_party/workspace-tools` pins the build-provenance and publish binaries.
+`third_party/libharness` pins the stripped `libharness` `linux/aarch64` musl
+release archive `libharness-linux-aarch64-musl-v0.3.27.tar.gz`
+(`e198522fc3bf3d92555fd0da3b9c10f4f5d313479af08d0a1c54bcafaaa9f4f8`) from
+`ChronicCmposer/harness`, verifies the extracted `lib/libharness.a`
+(`63aac15c7a7dbabf3687086014bd18f7ffe3259b1dba24bb0bd6ba5bead6afcf`) and
+`include/libharness.h`
+(`cd487163c967cda519b5f4db7dbad9dc9677e0aa17308e28cf168fb6c176cf54`), and
+exposes a `cc_import`/`cc_library` `libharness` target. Its extension uses
+Bazel-native archive extraction and file-URL downloads only, so no host archive
+or hashing tool runs.
 `third_party/starlark-go` source-vendors the `go.starlark.net/syntax` parser
 used by the third-party verifier.
 

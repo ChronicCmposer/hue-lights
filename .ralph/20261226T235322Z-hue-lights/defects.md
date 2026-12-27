@@ -161,3 +161,14 @@ No defects found. Checked archive exact layout/required files/content/modes and 
 - Evidence: `third_party/BUILD.bazel` passes `"ring": {"extra_srcs": ["overlays/ring_native.bzl"]}` to the third-party verifier, but `third_party/ring/BUILD.bazel` initially exported only `pin.json` and the module extension; unlike the serde overrides, the overlay file was not exported for the cross-package `extra_srcs` label. After adding `overlays/ring_native.bzl` to `exports_files`, `//third_party:verify_ring` passes.
 - Description: The ring native overlay is a committed source-side artifact of the pin, and the verifier test rule consumes it as a label from the parent `//third_party` package; without the export the ring pin's verify target cannot resolve the overlay input.
 - Resolution or next step: Exported `overlays/ring_native.bzl` from `third_party/ring/BUILD.bazel`; `//third_party:verifier_test`, `//third_party:verify_ring`, and `bazel run //tools:verify` pass.
+
+
+## Phase L6 — Pin libharness release archive and link smoke test — 2026-12-27
+
+### L6-01
+- Severity: Low
+- Category: Rust 2024 FFI declaration
+- Status: fixed
+- Evidence: The first build of `//tools/smoke:libharness_smoke_test` failed with `error: extern blocks must be unsafe` at `tools/smoke/libharness_smoke_test.rs:4`; changing the declaration to `unsafe extern "C"` made the test compile and pass both checks against the pinned `libharness` archive.
+- Description: Rust 2024 edition requires `unsafe` on `extern` blocks, so the C ABI functions `libharness_build_info` and `libharness_string_free` must be declared in an `unsafe extern "C"` block.
+- Resolution or next step: Changed the smoke test declaration to `unsafe extern "C"`; `//tools/smoke:libharness_smoke_test` passes 2/2 and `bazel run //tools:verify` passes.

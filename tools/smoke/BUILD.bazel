@@ -52,6 +52,17 @@ rust_test(
 )
 
 rust_test(
+    name = "libharness_smoke_test",
+    srcs = ["libharness_smoke_test.rs"],
+    crate_name = "libharness_smoke_test",
+    crate_root = "libharness_smoke_test.rs",
+    edition = "2024",
+    link_deps = [
+        "//third_party/libharness:libharness",
+    ],
+)
+
+rust_test(
     name = "tls_smoke_test",
     srcs = ["tls_smoke_test.rs"],
     compile_data = glob(["fixtures/tls/*"]),
