@@ -186,14 +186,15 @@ The previous Hue-lights plan is complete and pinned `libharness` `v0.3.27`. This
 ## Notes
 
 - Created 2026-12-27 from the completed shared-session design discussion. No implementation has started.
-- Phase S9 is the only release phase. Its approval gate must be satisfied before `v0.3.29` is tagged, pushed, published, or uploaded; until then no Hue-lights pin update is possible.
-- Existing `v0.3.28` (published for the H2-04 nested tool-call parameter fix) remains the current pin until Phase U1 updates it to the approved shared-session release.
+- Phase S9 is the only release phase for the shared-session work. Its approval gate must be satisfied before a shared-session `libharness` release is tagged, pushed, published, or uploaded; until then no shared-session Hue-lights pin update is possible.
+- Current measured pin is `v0.3.29` (the minimal H2-05 session-header release); Phase U1 will update it to the approved shared-session release after S9.
 - The shared session work must not introduce new third-party crates; use existing pinned Harness dependencies.
 - All session output, observer output, and error text must be secret-free. Keep Hue tool-output redaction at the host tool callback boundary in addition to shared display redaction.
 - Full session parity includes `harness_cli`'s existing TTY editor, commands, colors, stats, and shutdown semantics. Legacy Hue bare line-based tool stderr output and custom observer rendering are removed by default.
 - When a phase changes source files, move the files rather than copying them; keep only one implementation of each shared UI behavior.
 - For Bazel commands that compile or link heavy Rust targets, use `--jobs=1`; record environment-blocked results with command and evidence rather than treating them as code defects.
-- 2026-12-27: The H2-04 MiniCPM nested tool-call parameter fix was published as `libharness` `v0.3.28` (commit `83e920457004fb8cab8c2e99d3c8cd8a69bd3dbd`) and pinned in Hue-lights; the shared-session release in Phase S9/U1 will therefore use the next patch after `v0.3.28` (`v0.3.29`).
+- 2026-12-27: The H2-04 MiniCPM nested tool-call parameter fix was published as `libharness` `v0.3.28` (commit `83e920457004fb8cab8c2e99d3c8cd8a69bd3dbd`) and pinned in Hue-lights; the shared-session release in Phase S9/U1 will therefore use a later patch; see the v0.3.29 minimal-release note below.
+- 2026-12-27: `libharness` `v0.3.29` was released as the minimal H2-05 session-header fix from commit `e39cd42aa9b0337c08e9e1e0615616a68e9347aa`, published at `https://github.com/ChronicCmposer/harness/releases/tag/v0.3.29` (asset SHA-256 `d6fbcc2486235c07d04de7ded9ac83b70577a30a26775c430552ac0e089e0f27`, `lib/libharness.a` SHA-256 `5490985f8cc4b115c6f786f9a02b74ca47fc3325f65c2ac507849832164d9335`), and pinned in Hue-lights. This supersedes `v0.3.28`; Phase S9/U1 will use the next patch after `v0.3.29`.
 - 2026-12-27: Phase S1 completed and passed its phase gate (all S1 tasks verified, reviewed, and logged with no open defects).
 - 2026-12-27: Phase S2 completed and passed its phase gate (all S2 tasks verified, reviewed, and logged with no open defects).
 - 2026-12-27: Phase S3 completed and passed its phase gate (all S3 tasks verified, reviewed, and logged with no open defects).
