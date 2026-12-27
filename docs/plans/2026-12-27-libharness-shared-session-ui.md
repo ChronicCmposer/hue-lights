@@ -1,6 +1,6 @@
 ---
 status: planned
-phase: 0
+phase: 1
 updated: 2026-12-27
 ---
 
@@ -71,13 +71,13 @@ The previous Hue-lights plan is complete and pinned `libharness` `v0.3.27`. This
 
 ### Phase S1: Shared common config color fields
 
-- [ ] S1.1 Move the four UI color fields into `core/framework/src/config_file.rs`: add `textColor`, `thinkingTextColor`, `toolCallColor`, and `agentResponseColor` to the common field schema, with defaults `#ffffff`, `#b0b0b0`, `#ffffff`, and `#ffffff`. Validate each as `#RRGGBB` case-insensitive hex with field-specific errors; parse, serialize, debug-format, and bootstrap-write all four fields.
-- [ ] S1.2 Update `CommonConfig` to carry the four color values and validate them through the shared config path. Keep existing endpoint, model, budget, and limit validation behavior unchanged.
-- [ ] S1.3 Update `core/harness_cli/src/config.rs` to stop listing color fields as extension fields and instead populate its existing public `Config` color fields from the shared common config. Preserve all existing `Config` parsing, defaults, serialization, bootstrap behavior, and public API for `harness_cli` callers.
-- [ ] S1.4 Update framework config tests and `harness_cli` config tests: missing colors use defaults, custom colors parse and serialize, invalid color is rejected with the field name, old config JSON remains accepted, bootstrap writes the color fields, and unknown fields still fail.
-- [ ] S1.5 Document the shared color schema and defaults in `core/framework/README.md` and `core/harness_cli/README.md`.
-- [ ] S1.6 Verify: `bazel test //core/framework:config_file_test //core/framework:config_test //core/harness_cli:config_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` and `bazel build //core/framework:framework_core //core/harness_cli:harness_cli_core --jobs=1`.
-- [ ] S1.7 Review and log defects: review schema compatibility, default/validation parity, secret handling, comment-free sources, ownership and modes; log `S1-NN` in the harness defect log; commit locally.
+- [x] S1.1 Move the four UI color fields into `core/framework/src/config_file.rs`: add `textColor`, `thinkingTextColor`, `toolCallColor`, and `agentResponseColor` to the common field schema, with defaults `#ffffff`, `#b0b0b0`, `#ffffff`, and `#ffffff`. Validate each as `#RRGGBB` case-insensitive hex with field-specific errors; parse, serialize, debug-format, and bootstrap-write all four fields.
+- [x] S1.2 Update `CommonConfig` to carry the four color values and validate them through the shared config path. Keep existing endpoint, model, budget, and limit validation behavior unchanged.
+- [x] S1.3 Update `core/harness_cli/src/config.rs` to stop listing color fields as extension fields and instead populate its existing public `Config` color fields from the shared common config. Preserve all existing `Config` parsing, defaults, serialization, bootstrap behavior, and public API for `harness_cli` callers.
+- [x] S1.4 Update framework config tests and `harness_cli` config tests: missing colors use defaults, custom colors parse and serialize, invalid color is rejected with the field name, old config JSON remains accepted, bootstrap writes the color fields, and unknown fields still fail.
+- [x] S1.5 Document the shared color schema and defaults in `core/framework/README.md` and `core/harness_cli/README.md`.
+- [x] S1.6 Verify: `bazel test //core/framework:config_file_test //core/framework:config_test //core/harness_cli:config_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` and `bazel build //core/framework:framework_core //core/harness_cli:harness_cli_core --jobs=1`.
+- [x] S1.7 Review and log defects: review schema compatibility, default/validation parity, secret handling, comment-free sources, ownership and modes; log `S1-NN` in the harness defect log; commit locally.
 
 ### Phase S2: Framework session library — theme, renderer, and stats
 
@@ -194,3 +194,4 @@ The previous Hue-lights plan is complete and pinned `libharness` `v0.3.27`. This
 - When a phase changes source files, move the files rather than copying them; keep only one implementation of each shared UI behavior.
 - For Bazel commands that compile or link heavy Rust targets, use `--jobs=1`; record environment-blocked results with command and evidence rather than treating them as code defects.
 - 2026-12-27: The H2-04 MiniCPM nested tool-call parameter fix was published as `libharness` `v0.3.28` (commit `83e920457004fb8cab8c2e99d3c8cd8a69bd3dbd`) and pinned in Hue-lights; the shared-session release in Phase S9/U1 will therefore use the next patch after `v0.3.28` (`v0.3.29`).
+- 2026-12-27: Phase S1 completed and passed its phase gate (all S1 tasks verified, reviewed, and logged with no open defects).
