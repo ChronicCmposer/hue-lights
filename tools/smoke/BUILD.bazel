@@ -50,3 +50,17 @@ rust_test(
         "//third_party/tokio:tokio",
     ],
 )
+
+rust_test(
+    name = "tls_smoke_test",
+    srcs = ["tls_smoke_test.rs"],
+    compile_data = glob(["fixtures/tls/*"]),
+    crate_name = "tls_smoke_test",
+    crate_root = "tls_smoke_test.rs",
+    edition = "2024",
+    deps = [
+        "//third_party/rustls:rustls",
+        "//third_party/tokio:tokio",
+        "//third_party/tokio_rustls:tokio_rustls",
+    ],
+)

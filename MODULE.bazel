@@ -162,6 +162,10 @@ futures_util = use_extension("//third_party/futures_util:futures_util-module-ext
 futures_util.archive(name = "futures_util")
 use_repo(futures_util, "futures_util")
 
+getrandom = use_extension("//third_party/getrandom:getrandom-module-extension.bzl", "getrandom")
+getrandom.archive(name = "getrandom")
+use_repo(getrandom, "getrandom")
+
 h2 = use_extension("//third_party/h2:h2-module-extension.bzl", "h2")
 h2.archive(name = "h2")
 use_repo(h2, "h2")
@@ -189,6 +193,10 @@ use_repo(httparse, "httparse")
 hyper = use_extension("//third_party/hyper:hyper-module-extension.bzl", "hyper")
 hyper.archive(name = "hyper")
 use_repo(hyper, "hyper")
+
+hyper_rustls = use_extension("//third_party/hyper_rustls:hyper_rustls-module-extension.bzl", "hyper_rustls")
+hyper_rustls.archive(name = "hyper_rustls")
+use_repo(hyper_rustls, "hyper_rustls")
 
 hyper_util = use_extension("//third_party/hyper_util:hyper_util-module-extension.bzl", "hyper_util")
 hyper_util.archive(name = "hyper_util")
@@ -218,6 +226,10 @@ mio = use_extension("//third_party/mio:mio-module-extension.bzl", "mio")
 mio.archive(name = "mio")
 use_repo(mio, "mio")
 
+once_cell = use_extension("//third_party/once_cell:once_cell-module-extension.bzl", "once_cell")
+once_cell.archive(name = "once_cell")
+use_repo(once_cell, "once_cell")
+
 percent_encoding = use_extension("//third_party/percent_encoding:percent_encoding-module-extension.bzl", "percent_encoding")
 percent_encoding.archive(name = "percent_encoding")
 use_repo(percent_encoding, "percent_encoding")
@@ -229,6 +241,22 @@ use_repo(pin_project_lite, "pin_project_lite")
 reqwest = use_extension("//third_party/reqwest:reqwest-module-extension.bzl", "reqwest")
 reqwest.archive(name = "reqwest")
 use_repo(reqwest, "reqwest")
+
+ring = use_extension("//third_party/ring:ring-module-extension.bzl", "ring")
+ring.archive(name = "ring")
+use_repo(ring, "ring")
+
+rustls = use_extension("//third_party/rustls:rustls-module-extension.bzl", "rustls")
+rustls.archive(name = "rustls")
+use_repo(rustls, "rustls")
+
+rustls_pki_types = use_extension("//third_party/rustls_pki_types:rustls_pki_types-module-extension.bzl", "rustls_pki_types")
+rustls_pki_types.archive(name = "rustls_pki_types")
+use_repo(rustls_pki_types, "rustls_pki_types")
+
+rustls_webpki = use_extension("//third_party/rustls_webpki:rustls_webpki-module-extension.bzl", "rustls_webpki")
+rustls_webpki.archive(name = "rustls_webpki")
+use_repo(rustls_webpki, "rustls_webpki")
 
 ryu = use_extension("//third_party/ryu:ryu-module-extension.bzl", "ryu")
 ryu.archive(name = "ryu")
@@ -254,6 +282,10 @@ socket2 = use_extension("//third_party/socket2:socket2-module-extension.bzl", "s
 socket2.archive(name = "socket2")
 use_repo(socket2, "socket2")
 
+subtle = use_extension("//third_party/subtle:subtle-module-extension.bzl", "subtle")
+subtle.archive(name = "subtle")
+use_repo(subtle, "subtle")
+
 sync_wrapper = use_extension("//third_party/sync_wrapper:sync_wrapper-module-extension.bzl", "sync_wrapper")
 sync_wrapper.archive(name = "sync_wrapper")
 use_repo(sync_wrapper, "sync_wrapper")
@@ -265,6 +297,10 @@ use_repo(tinyvec, "tinyvec")
 tokio = use_extension("//third_party/tokio:tokio-module-extension.bzl", "tokio")
 tokio.archive(name = "tokio")
 use_repo(tokio, "tokio")
+
+tokio_rustls = use_extension("//third_party/tokio_rustls:tokio_rustls-module-extension.bzl", "tokio_rustls")
+tokio_rustls.archive(name = "tokio_rustls")
+use_repo(tokio_rustls, "tokio_rustls")
 
 tokio_util = use_extension("//third_party/tokio_util:tokio_util-module-extension.bzl", "tokio_util")
 tokio_util.archive(name = "tokio_util")
@@ -306,6 +342,10 @@ unicode_normalization = use_extension("//third_party/unicode_normalization:unico
 unicode_normalization.archive(name = "unicode_normalization")
 use_repo(unicode_normalization, "unicode_normalization")
 
+untrusted = use_extension("//third_party/untrusted:untrusted-module-extension.bzl", "untrusted")
+untrusted.archive(name = "untrusted")
+use_repo(untrusted, "untrusted")
+
 url = use_extension("//third_party/url:url-module-extension.bzl", "url")
 url.archive(name = "url")
 use_repo(url, "url")
@@ -313,6 +353,10 @@ use_repo(url, "url")
 want = use_extension("//third_party/want:want-module-extension.bzl", "want")
 want.archive(name = "want")
 use_repo(want, "want")
+
+zeroize = use_extension("//third_party/zeroize:zeroize-module-extension.bzl", "zeroize")
+zeroize.archive(name = "zeroize")
+use_repo(zeroize, "zeroize")
 
 linters = use_extension("//third_party/linters:linters-module-extension.bzl", "linters")
 linters.archive(name = "linters_c_aarch64", pin = "//third_party/linters:pin_c_aarch64.json")

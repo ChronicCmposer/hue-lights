@@ -135,3 +135,29 @@ No defects found. Checked archive exact layout/required files/content/modes and 
 - Evidence: Explicit user approval granted on 2026-12-27 to republish the `libharness` archive to GitHub and update the downstream pin. Harness `main` at `8547bfb9555087e7b882f34927db9891c99e2506` was pushed to `origin` and `github`; `bazel run //:bump_version -- patch` tagged and pushed annotated tag `v0.3.27`. `bazel build --config=release --jobs=1 //:harness_opencode_arm64_deployment //:harness_deepseek_arm64_deployment //:libharness_linux_aarch64_musl` and `bazel run --config=release --jobs=1 //:publish` succeeded, publishing three archives under `/root/Downloads`. Created GitHub release `https://github.com/ChronicCmposer/harness/releases/tag/v0.3.27` and uploaded `libharness-linux-aarch64-musl-v0.3.27.tar.gz` at `https://github.com/ChronicCmposer/harness/releases/download/v0.3.27/libharness-linux-aarch64-musl-v0.3.27.tar.gz` (16,504,578 bytes); GitHub digest and local SHA-256 both `e198522fc3bf3d92555fd0da3b9c10f4f5d313479af08d0a1c54bcafaaa9f4f8`. Inspected archive: `BUILD-INFO.txt` has `GIT_TAG=v0.3.27` and `GIT_COMMIT=8547bfb9555087e7b882f34927db9891c99e2506`; `lib/libharness.a` is 52,540,910 bytes with 1,875 members, 0 `.debug_*` bytes, and retained `libharness_agent_new`, `libharness_config_load`, and `libharness_build_info` symbols. Hue-lights plan Notes and Phase L6 now name `v0.3.27` as the downstream pin source; `v0.3.26` remains superseded and unstripped.
 - Description: Resolves the H5-03 limitation where the already-published `v0.3.26` asset remained unstripped; creates a new immutable release instead of rewriting the existing tag or asset.
 - Resolution or next step: Release and upload complete; downstream pin source updated to `v0.3.27` for Phase L6 implementation. No open Critical or High defect.
+
+## Phase L5 — TLS dependency closure and ring native overlay — 2026-12-27
+
+### L5-01
+- Severity: Low
+- Category: Build overlay / Starlark evaluation context
+- Status: fixed
+- Evidence: The first build of the ring native overlay failed evaluation because `ring_native.bzl` called `glob(...)` inside a macro; Starlark exposes `glob` only to BUILD files. Switching the source and header globs to `native.glob` made `//third_party/ring:ring` build and the rustls+ring smoke test pass.
+- Description: The committed ring overlay defines a macro loaded from a `.bzl` file, so it must use `native.glob` for glob expansion; the direct `glob` call cannot resolve when the generated external `@ring` BUILD invokes the macro.
+- Resolution or next step: Fixed in `third_party/ring/overlays/ring_native.bzl` by replacing `glob` with `native.glob` for the C/assembly sources and headers; `//third_party:verify_ring`, `//tools/smoke:tls_smoke_test`, and `bazel run //tools:verify` pass.
+
+### L5-02
+- Severity: Low
+- Category: Test fixture validity / X.509 time encoding
+- Status: fixed
+- Evidence: The hand-generated leaf certificate fixture used `notAfter` `600101000000Z`; the rustls+ring loopback smoke handshake failed until the fixture was regenerated with `notAfter` `491231235959Z`. The smoke test then completed the TLS handshake over `127.0.0.1`.
+- Description: `600101000000Z` is a UTCTime value, and X.509 UTCTime years 50-99 map to 1950-1999, so the fixture encoded 1960 rather than the intended 2060 and was already expired relative to 2026; a 2060 date would require GeneralizedTime.
+- Resolution or next step: Regenerated the committed DER fixtures under `tools/smoke/fixtures/tls` with leaf `notAfter` `491231235959Z`; `//tools/smoke:tls_smoke_test` passes.
+
+### L5-03
+- Severity: Low
+- Category: Pin package visibility / verifier overlay wiring
+- Status: fixed
+- Evidence: `third_party/BUILD.bazel` passes `"ring": {"extra_srcs": ["overlays/ring_native.bzl"]}` to the third-party verifier, but `third_party/ring/BUILD.bazel` initially exported only `pin.json` and the module extension; unlike the serde overrides, the overlay file was not exported for the cross-package `extra_srcs` label. After adding `overlays/ring_native.bzl` to `exports_files`, `//third_party:verify_ring` passes.
+- Description: The ring native overlay is a committed source-side artifact of the pin, and the verifier test rule consumes it as a label from the parent `//third_party` package; without the export the ring pin's verify target cannot resolve the overlay input.
+- Resolution or next step: Exported `overlays/ring_native.bzl` from `third_party/ring/BUILD.bazel`; `//third_party:verifier_test`, `//third_party:verify_ring`, and `bazel run //tools:verify` pass.

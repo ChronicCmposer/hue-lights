@@ -42,6 +42,7 @@ third_party_verify_all(
     overrides = {
         "linters": {"skip": True},
         "workspace-tools": {"skip": True},
+        "ring": {"extra_srcs": ["overlays/ring_native.bzl"]},
         "serde": {"extra_srcs": ["patches/serde_private_include.patch", "overlays/private.rs"]},
         "serde_core": {"extra_srcs": ["patches/serde_core_private_include.patch", "overlays/private.rs"]},
         "serde_json": {"extra_srcs": ["patches/serde_json_private_include.patch", "overlays/private.rs"]},
