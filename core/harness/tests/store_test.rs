@@ -1593,8 +1593,75 @@ fn dispatch_runs_fetch_effect_after_commit_and_accepts_result_dispatch() {
     assert_eq!(light.metadata().name(), "Lamp");
 }
 
+fn replay_state(records: &[Value]) -> Value {
+    let mut state = serde_json::to_value(StoreState::default()).expect("default state json");
+    for record in records {
+        if record["action"] == json!("session_started") {
+            state = serde_json::to_value(StoreState::default()).expect("default state json");
+            continue;
+        }
+        let delta = record["delta"].as_object().expect("delta object");
+        for (key, change) in delta["resources"].as_object().expect("resources map") {
+            apply_delta_change(
+                state["resources"]
+                    .as_object_mut()
+                    .expect("replayed resources map"),
+                key,
+                change,
+            );
+        }
+        for (field, change) in delta["state"].as_object().expect("state map") {
+            replay_state_change(&mut state, field, change);
+        }
+        for (key, change) in delta["fetches"].as_object().expect("fetches map") {
+            apply_delta_change(
+                state["fetches"]
+                    .as_object_mut()
+                    .expect("replayed fetches map"),
+                key,
+                change,
+            );
+        }
+    }
+    state
+}
+
+fn apply_delta_change(
+    section: &mut serde_json::Map<String, Value>,
+    key: &str,
+    change: &Value,
+) {
+    let before = change.get("before");
+    let after = change.get("after");
+    match (before, after) {
+        (None, Some(after)) => {
+            assert!(
+                section.insert(key.to_owned(), after.clone()).is_none(),
+                "added entry already existed"
+            );
+        }
+        (Some(before), None) => {
+            let removed = section.remove(key).expect("removed entry existed");
+            assert_eq!(&removed, before, "removed entry matches before");
+        }
+        (Some(before), Some(after)) => {
+            let current = section.get_mut(key).expect("updated entry existed");
+            assert_eq!(current, before, "updated entry matches before");
+            *current = after.clone();
+        }
+        (None, None) => panic!("delta entry has neither before nor after"),
+    }
+}
+
+fn replay_state_change(state: &mut Value, field: &str, change: &Value) {
+    let before = change.get("before").expect("state change before");
+    let after = change.get("after").expect("state change after");
+    assert_eq!(state.get(field), Some(before), "state field matches before");
+    state[field] = after.clone();
+}
+
 struct FailingLogger {
-    seen: Mutex<Vec<(u64, bool)>>,
+    seen: Mutex<Vec<(u64, String)>>,
 }
 
 impl StateUpdateLogger for FailingLogger {
@@ -1602,7 +1669,7 @@ impl StateUpdateLogger for FailingLogger {
         self.seen
             .lock()
             .expect("seen lock")
-            .push((record.sequence(), record.changed()));
+            .push((record.sequence(), record.action().to_owned()));
         Err(StateLogError::Write {
             path: "test-sink".to_owned(),
             message: "disk full".to_owned(),
@@ -1611,11 +1678,12 @@ impl StateUpdateLogger for FailingLogger {
 }
 
 #[test]
-fn state_log_records_one_ordered_jsonl_line_per_dispatch() {
+fn state_log_records_session_envelope_and_skip_no_op_dispatches() {
     let logger = Arc::new(MemoryStateLogger::new());
     let store = Store::with_logger_and_clock(logger.clone(), fixed_clock(1_577_882_096_789));
     let key = resource_key("light", "light-2");
 
+    store.start_session().expect("start session");
     apply(&store, StoreAction::SeedStarted);
     apply(&store, StoreAction::SeedSucceeded {
         generation: 1,
@@ -1640,9 +1708,34 @@ fn state_log_records_one_ordered_jsonl_line_per_dispatch() {
         snapshots: Vec::new(),
     });
     apply(&store, StoreAction::LiveFetchStarted { key: key.clone() });
-    apply(&store, StoreAction::SeedFailed {
-        generation: 1,
-        error: HueError::protocol("seed rejected"),
+    apply(&store, StoreAction::LiveFetchFailed {
+        key: key.clone(),
+        error: HueError::timeout("live timeout"),
+    });
+    apply(&store, StoreAction::LiveFetchStarted { key: key.clone() });
+    apply(&store, StoreAction::LiveFetchSucceeded {
+        snapshot: snapshot(light_json("light-2", "device-1", "Lamp", false, 10.0)),
+    });
+
+    let mid_count = logger.lines().len();
+    let mid_state = serde_json::to_value(store.state()).expect("mid state json");
+
+    apply(&store, StoreAction::EventReceived {
+        messages: vec![event_message(
+            "update",
+            vec![json!({
+                "id": "light-1",
+                "type": "light",
+                "on": {"on": false},
+                "dimming": {"brightness": 80.0}
+            })],
+        )],
+    });
+    apply(&store, StoreAction::EventReceived {
+        messages: vec![event_message(
+            "delete",
+            vec![json!({"id": "light-2", "type": "light"})],
+        )],
     });
     apply(&store, StoreAction::EventReceived {
         messages: vec![event_message(
@@ -1655,127 +1748,195 @@ fn state_log_records_one_ordered_jsonl_line_per_dispatch() {
     });
 
     let lines = logger.lines();
-    assert_eq!(lines.len(), 11);
+    assert_eq!(lines.len(), 10);
     let records = log_values(&logger);
-    let action_types: Vec<&str> = records
+    let actions: Vec<&str> = records
         .iter()
-        .map(|record| record["action"]["type"].as_str().expect("action type"))
+        .map(|record| record["action"].as_str().expect("action name"))
         .collect();
     assert_eq!(
-        action_types,
+        actions,
         vec![
+            "session_started",
             "seed_started",
             "seed_succeeded",
-            "seed_succeeded",
             "listener_connected",
-            "listener_connected",
-            "live_fetch_failed",
-            "resources_stored",
             "live_fetch_started",
-            "seed_failed",
-            "event_received",
+            "live_fetch_failed",
+            "live_fetch_started",
             "live_fetch_succeeded",
+            "event_received",
+            "event_received",
         ]
-    );
-    let changed: Vec<bool> = records
-        .iter()
-        .map(|record| record["changed"].as_bool().expect("changed flag"))
-        .collect();
-    assert_eq!(
-        changed,
-        vec![true, true, false, true, false, false, false, true, false, false, false]
     );
     for (index, (line, record)) in lines.iter().zip(records.iter()).enumerate() {
         assert!(!line.contains('\n'));
-        assert_eq!(record["sequence"], json!(index as u64 + 1));
-        assert_eq!(record["timestamp"], json!("2020-01-01T12:34:56.789Z"));
-        assert!(record.get("action").is_some());
-        assert!(record.get("effects").is_some());
-        if changed[index] {
-            assert_ne!(record["before"], record["after"]);
-        } else {
-            assert_eq!(record["before"], record["after"]);
+        let object = record.as_object().expect("record object");
+        assert_eq!(object.len(), 4);
+        for obsolete in ["before", "after", "effects", "changed"] {
+            assert!(object.get(obsolete).is_none(), "obsolete field {obsolete}");
         }
+        assert_eq!(record["sequence"], json!(index as u64 + 1));
+        assert_eq!(record["timestamp"], json!(FIXED_TIMESTAMP));
+        assert!(record["action"].is_string());
+        let delta = record["delta"].as_object().expect("delta object");
+        assert_eq!(delta.len(), 3);
+        assert!(delta["resources"].is_object());
+        assert!(delta["state"].is_object());
+        assert!(delta["fetches"].is_object());
     }
 
     assert_eq!(
-        records[0]["before"],
+        records[0]["delta"],
+        json!({"resources": {}, "state": {}, "fetches": {}})
+    );
+    assert_eq!(
+        records[1]["delta"],
         json!({
             "resources": {},
-            "listener_status": "disconnected",
-            "seed_status": {"state": "idle"},
-            "seed_generation": 0,
-            "fetches": {},
-        })
-    );
-    assert_eq!(records[0]["action"], json!({"type": "seed_started"}));
-    assert_eq!(
-        records[0]["effects"],
-        json!([{"type": "load_seed", "generation": 1}])
-    );
-    assert_eq!(records[0]["after"]["seed_status"], json!({"state": "loading"}));
-    assert_eq!(records[0]["after"]["seed_generation"], json!(1));
-    assert_eq!(records[1]["before"], records[0]["after"]);
-    assert_eq!(
-        records[1]["action"],
-        json!({
-            "type": "seed_succeeded",
-            "generation": 1,
-            "resources": [light_json("light-1", "device-1", "Desk", true, 42.5)],
-        })
-    );
-    assert_eq!(records[1]["effects"], json!([]));
-    assert_eq!(
-        records[1]["after"],
-        json!({
-            "resources": {
-                "light/light-1": with_updated_at(
-                    light_json("light-1", "device-1", "Desk", true, 42.5),
-                    FIXED_TIMESTAMP,
-                ),
+            "state": {
+                "seed_generation": {"before": 0, "after": 1},
+                "seed_status": {
+                    "before": {"state": "idle"},
+                    "after": {"state": "loading"}
+                }
             },
-            "listener_status": "disconnected",
-            "seed_status": {"state": "ready"},
-            "seed_generation": 1,
-            "fetches": {},
+            "fetches": {}
         })
     );
-    assert_eq!(records[3]["after"]["listener_status"], json!("connected"));
-    assert_eq!(records[3]["before"]["listener_status"], json!("disconnected"));
-    assert_eq!(records[6]["action"]["replace"], json!(false));
-    assert_eq!(records[6]["action"]["snapshots"], json!([]));
     assert_eq!(
-        records[8]["action"]["error"],
-        json!({"category": "protocol", "context": "seed rejected", "status_code": null})
+        records[2]["delta"]["resources"],
+        json!({
+            "light/light-1": {
+                "after": with_updated_at(
+                    light_json("light-1", "device-1", "Desk", true, 42.5),
+                    FIXED_TIMESTAMP
+                )
+            }
+        })
     );
-    assert_eq!(records[9]["action"]["messages"][0]["type"], json!("update"));
-    assert_eq!(records[9]["action"]["messages"][0]["id"], json!("event-1"));
-    assert_eq!(
-        records[10]["action"]["snapshot"],
-        json!(light_json("light-3", "device-1", "Third", true, 25.0))
-    );
-    assert_eq!(records[7]["action"]["key"], json!("light/light-2"));
-    assert_eq!(
-        records[7]["effects"],
-        json!([{"type": "fetch_resource", "key": "light/light-2"}])
+    assert!(
+        records[2]["delta"]["resources"]["light/light-1"]
+            .get("before")
+            .is_none()
     );
     assert_eq!(
-        records[7]["after"]["fetches"],
-        json!({"light/light-2": {"state": "loading"}})
+        records[2]["delta"]["state"],
+        json!({
+            "seed_status": {
+                "before": {"state": "loading"},
+                "after": {"state": "ready"}
+            }
+        })
+    );
+    assert_eq!(records[2]["delta"]["fetches"], json!({}));
+    assert_eq!(
+        records[3]["delta"],
+        json!({
+            "resources": {},
+            "state": {
+                "listener_status": {
+                    "before": "disconnected",
+                    "after": "connected"
+                }
+            },
+            "fetches": {}
+        })
     );
     assert_eq!(
-        records[7]["after"]["resources"]["light/light-1"],
+        records[4]["delta"],
+        json!({
+            "resources": {},
+            "state": {},
+            "fetches": {
+                "light/light-2": {
+                    "after": {"state": "loading"}
+                }
+            }
+        })
+    );
+    let timeout_error = json!({
+        "category": "timeout",
+        "context": "live timeout",
+        "status_code": null
+    });
+    assert_eq!(
+        records[5]["delta"]["fetches"]["light/light-2"],
+        json!({
+            "before": {"state": "loading"},
+            "after": {"state": "failed", "error": timeout_error}
+        })
+    );
+    assert_eq!(
+        records[6]["delta"]["fetches"]["light/light-2"],
+        json!({
+            "before": {"state": "failed", "error": timeout_error},
+            "after": {"state": "loading"}
+        })
+    );
+    assert_eq!(
+        records[7]["delta"]["fetches"]["light/light-2"],
+        json!({"before": {"state": "loading"}})
+    );
+    assert!(
+        records[7]["delta"]["fetches"]["light/light-2"]
+            .get("after")
+            .is_none()
+    );
+    assert_eq!(
+        records[7]["delta"]["resources"]["light/light-2"]["after"],
         with_updated_at(
-            light_json("light-1", "device-1", "Desk", true, 42.5),
-            FIXED_TIMESTAMP,
+            light_json("light-2", "device-1", "Lamp", false, 10.0),
+            FIXED_TIMESTAMP
         )
+    );
+    assert!(
+        records[7]["delta"]["resources"]["light/light-2"]
+            .get("before")
+            .is_none()
+    );
+    assert_eq!(
+        records[8]["delta"]["resources"]["light/light-1"],
+        json!({
+            "before": with_updated_at(
+                light_json("light-1", "device-1", "Desk", true, 42.5),
+                FIXED_TIMESTAMP
+            ),
+            "after": with_updated_at(
+                light_json("light-1", "device-1", "Desk", false, 80.0),
+                FIXED_TIMESTAMP
+            )
+        })
+    );
+    assert_eq!(records[8]["delta"]["state"], json!({}));
+    assert_eq!(records[8]["delta"]["fetches"], json!({}));
+    assert_eq!(
+        records[9]["delta"]["resources"]["light/light-2"],
+        json!({
+            "before": with_updated_at(
+                light_json("light-2", "device-1", "Lamp", false, 10.0),
+                FIXED_TIMESTAMP
+            )
+        })
+    );
+    assert!(
+        records[9]["delta"]["resources"]["light/light-2"]
+            .get("after")
+            .is_none()
+    );
+    assert_eq!(mid_count, 8);
+    assert_eq!(replay_state(&records[..mid_count]), mid_state);
+    assert_eq!(
+        replay_state(&records),
+        serde_json::to_value(store.state()).expect("final state json")
     );
 }
 
 #[test]
-fn state_log_records_capture_seed_failure_and_state_transitions() {
+fn state_log_records_capture_seed_failure_state_changes() {
     let logger = Arc::new(MemoryStateLogger::new());
     let store = Store::with_logger_and_clock(logger.clone(), fixed_clock(0));
+    store.start_session().expect("start session");
     apply(&store, StoreAction::SeedStarted);
     apply(&store, StoreAction::SeedFailed {
         generation: 1,
@@ -1798,51 +1959,91 @@ fn state_log_records_capture_seed_failure_and_state_transitions() {
     });
 
     let records = log_values(&logger);
-    assert_eq!(records.len(), 5);
-    assert_eq!(records[0]["timestamp"], json!("1970-01-01T00:00:00.000Z"));
+    assert_eq!(records.len(), 6);
     let expected_error = json!({
         "category": "http",
         "context": "bridge unavailable",
         "status_code": 503,
     });
-    assert_eq!(records[1]["changed"], json!(true));
-    assert_eq!(records[1]["action"]["error"], expected_error);
+    for record in &records {
+        assert_eq!(record["timestamp"], json!(EPOCH_TIMESTAMP));
+        assert!(record["action"].is_string());
+    }
     assert_eq!(
-        records[1]["after"]["seed_status"],
-        json!({"state": "failed", "error": expected_error})
+        records[2]["delta"]["state"],
+        json!({
+            "seed_status": {
+                "before": {"state": "loading"},
+                "after": {"state": "failed", "error": expected_error}
+            }
+        })
     );
-    assert_eq!(records[2]["after"]["seed_generation"], json!(2));
     assert_eq!(
-        records[3]["after"]["resources"]["bridge/bridge-1"],
+        records[3]["delta"]["state"],
+        json!({
+            "seed_generation": {"before": 1, "after": 2},
+            "seed_status": {
+                "before": {"state": "failed", "error": expected_error},
+                "after": {"state": "loading"}
+            }
+        })
+    );
+    assert_eq!(
+        records[4]["delta"]["resources"]["bridge/bridge-1"]["after"],
         with_updated_at(bridge_json(), EPOCH_TIMESTAMP)
     );
-    assert_eq!(records[4]["changed"], json!(true));
     assert_eq!(
-        records[4]["after"]["resources"]["bridge/bridge-1"]["metadata"],
+        records[4]["delta"]["state"],
+        json!({
+            "seed_status": {
+                "before": {"state": "loading"},
+                "after": {"state": "ready"}
+            }
+        })
+    );
+    assert_eq!(
+        records[5]["delta"]["resources"]["bridge/bridge-1"]["after"]["metadata"],
         json!({"name": "Renamed", "archetype": "bridge"})
     );
     assert_eq!(
-        records[4]["before"]["resources"]["bridge/bridge-1"]["metadata"],
+        records[5]["delta"]["resources"]["bridge/bridge-1"]["before"]["metadata"],
         Value::Null
+    );
+    assert_eq!(
+        replay_state(&records),
+        serde_json::to_value(store.state()).expect("final state json")
     );
 }
 
 #[test]
 fn state_log_records_contain_no_secrets() {
-    let logger = Arc::new(MemoryStateLogger::new());
-    let store = Store::with_logger_and_clock(logger.clone(), fixed_clock(1_577_882_096_789));
+    let path = temp_log_path("redaction");
+    let secret = "secret-app-key-0123456789";
+    let logger = FileStateLogger::open_with_redaction(
+        &path,
+        &[secret, "bridge-certificate-fingerprint"],
+    )
+    .expect("open file state log");
+    let store = Store::with_logger_and_clock(
+        Arc::new(logger),
+        fixed_clock(1_577_882_096_789),
+    );
 
+    store.start_session().expect("start session");
     apply(&store, StoreAction::SeedStarted);
     apply(&store, StoreAction::SeedSucceeded {
         generation: 1,
         resources: vec![
             snapshot(bridge_json()),
-            snapshot(light_json("light-1", "device-1", "Desk", true, 42.5)),
+            snapshot(light_json("light-1", "device-1", secret, true, 42.5)),
         ],
+    });
+    apply(&store, StoreAction::LiveFetchStarted {
+        key: resource_key("light", "light-1"),
     });
     apply(&store, StoreAction::LiveFetchFailed {
         key: resource_key("light", "light-1"),
-        error: HueError::http_status(401, "bridge rejected request"),
+        error: HueError::http_status(401, format!("bridge rejected {secret}")),
     });
     apply(&store, StoreAction::EventReceived {
         messages: vec![event_message(
@@ -1851,22 +2052,75 @@ fn state_log_records_contain_no_secrets() {
         )],
     });
 
-    let lines = logger.lines();
-    assert_eq!(lines.len(), 4);
-    for line in &lines {
-        for forbidden in [
-            "apiToken",
-            "api_token",
-            "application_key",
-            "applicationKey",
-            "HUE_APPLICATION_KEY",
-            "HUE_BRIDGE_CERT_SHA256",
-            "secret-app-key-0123456789",
-            "bridge-certificate-fingerprint",
-        ] {
-            assert!(!line.contains(forbidden), "secret-like value in record: {line}");
-        }
+    let contents = fs::read_to_string(&path).expect("read state log");
+    assert_eq!(contents.lines().count(), 6);
+    assert!(!contents.contains(secret));
+    assert!(!contents.contains("bridge-certificate-fingerprint"));
+    assert!(contents.contains("[REDACTED]"));
+    for forbidden in [
+        "apiToken",
+        "api_token",
+        "application_key",
+        "applicationKey",
+        "HUE_APPLICATION_KEY",
+        "HUE_BRIDGE_CERT_SHA256",
+    ] {
+        assert!(
+            !contents.contains(forbidden),
+            "secret-like value in state log: {forbidden}"
+        );
     }
+    fs::remove_dir_all(path.parent().expect("log parent")).expect("cleanup redaction log");
+}
+
+#[test]
+fn state_log_records_replay_resets_on_session_started() {
+    let logger = Arc::new(MemoryStateLogger::new());
+    let first = Store::with_logger_and_clock(logger.clone(), fixed_clock(0));
+    first.start_session().expect("start first session");
+    apply(&first, StoreAction::SeedStarted);
+    apply(&first, StoreAction::SeedSucceeded {
+        generation: 1,
+        resources: vec![snapshot(light_json(
+            "light-1", "device-1", "Desk", true, 42.5,
+        ))],
+    });
+    let second = Store::with_logger_and_clock(logger.clone(), fixed_clock(0));
+    second.start_session().expect("start second session");
+    apply(&second, StoreAction::ListenerConnected);
+
+    let records = log_values(&logger);
+    let actions: Vec<&str> = records
+        .iter()
+        .map(|record| record["action"].as_str().expect("action name"))
+        .collect();
+    assert_eq!(
+        actions,
+        vec![
+            "session_started",
+            "seed_started",
+            "seed_succeeded",
+            "session_started",
+            "listener_connected",
+        ]
+    );
+    let sequences: Vec<u64> = records
+        .iter()
+        .map(|record| record["sequence"].as_u64().expect("sequence"))
+        .collect();
+    assert_eq!(sequences, vec![1, 2, 3, 1, 2]);
+    assert_eq!(
+        replay_state(&records[..3]),
+        serde_json::to_value(first.state()).expect("first state json")
+    );
+    assert_eq!(
+        replay_state(&records[..4]),
+        serde_json::to_value(StoreState::default()).expect("default state json")
+    );
+    assert_eq!(
+        replay_state(&records),
+        serde_json::to_value(second.state()).expect("second state json")
+    );
 }
 
 #[test]
@@ -1878,6 +2132,7 @@ fn file_state_logger_appends_flushed_jsonl_records() {
     assert_eq!(logger.path(), path.as_path());
     let store = Store::with_logger_and_clock(Arc::new(logger), fixed_clock(1_577_882_096_789));
 
+    store.start_session().expect("start session");
     apply(&store, StoreAction::SeedStarted);
     apply(&store, StoreAction::SeedSucceeded {
         generation: 1,
@@ -1889,30 +2144,46 @@ fn file_state_logger_appends_flushed_jsonl_records() {
     let first = fs::read_to_string(&path).expect("first read");
     assert!(first.starts_with("{\"existing\":true}\n"));
     assert!(first.ends_with('\n'));
-    assert_eq!(first.lines().count(), 3);
-    let first_line: Value = serde_json::from_str(first.lines().nth(1).expect("first line"))
-        .expect("first json line");
-    let second_line: Value = serde_json::from_str(first.lines().nth(2).expect("second line"))
-        .expect("second json line");
-    assert_eq!(first_line["sequence"], json!(1));
-    assert_eq!(second_line["sequence"], json!(2));
-    assert_eq!(second_line["timestamp"], json!("2020-01-01T12:34:56.789Z"));
+    assert_eq!(first.lines().count(), 4);
+    let session_line: Value = serde_json::from_str(first.lines().nth(1).expect("session line"))
+        .expect("session json line");
+    let seed_line: Value = serde_json::from_str(first.lines().nth(2).expect("seed line"))
+        .expect("seed json line");
+    let seed_success_line: Value =
+        serde_json::from_str(first.lines().nth(3).expect("seed success line"))
+            .expect("seed success json line");
+    assert_eq!(session_line["sequence"], json!(1));
+    assert_eq!(session_line["action"], json!("session_started"));
     assert_eq!(
-        second_line["after"]["resources"]["light/light-1"],
+        session_line["delta"],
+        json!({"resources": {}, "state": {}, "fetches": {}})
+    );
+    assert_eq!(seed_line["sequence"], json!(2));
+    assert_eq!(seed_line["action"], json!("seed_started"));
+    assert_eq!(seed_success_line["sequence"], json!(3));
+    assert_eq!(seed_success_line["action"], json!("seed_succeeded"));
+    assert_eq!(seed_success_line["timestamp"], json!(FIXED_TIMESTAMP));
+    assert_eq!(
+        seed_success_line["delta"]["resources"]["light/light-1"]["after"],
         with_updated_at(
             light_json("light-1", "device-1", "Desk", true, 42.5),
-            FIXED_TIMESTAMP,
+            FIXED_TIMESTAMP
         )
     );
 
     apply(&store, StoreAction::ListenerConnected);
     let second = fs::read_to_string(&path).expect("second read");
     assert!(second.starts_with(&first));
-    assert_eq!(second.lines().count(), 4);
-    let third_line: Value = serde_json::from_str(second.lines().nth(3).expect("third line"))
-        .expect("third json line");
-    assert_eq!(third_line["sequence"], json!(3));
-    assert_eq!(third_line["action"]["type"], json!("listener_connected"));
+    assert_eq!(second.lines().count(), 5);
+    let listener_line: Value =
+        serde_json::from_str(second.lines().nth(4).expect("listener line"))
+            .expect("listener json line");
+    assert_eq!(listener_line["sequence"], json!(4));
+    assert_eq!(listener_line["action"], json!("listener_connected"));
+    assert_eq!(
+        listener_line["delta"]["state"]["listener_status"],
+        json!({"before": "disconnected", "after": "connected"})
+    );
 
     fs::remove_dir_all(path.parent().expect("log parent")).expect("cleanup file log");
 }
@@ -1953,21 +2224,46 @@ fn state_log_records_reentrant_effect_dispatches_in_order() {
     });
     let store = Store::with_effects_and_logger(effects.clone(), logger.clone());
 
+    store.start_session().expect("start session");
     apply(&store, StoreAction::SeedStarted);
 
     let records = log_values(&logger);
-    assert_eq!(records.len(), 2);
-    assert_eq!(records[0]["sequence"], json!(1));
-    assert_eq!(records[0]["action"]["type"], json!("seed_started"));
+    assert_eq!(records.len(), 3);
     assert_eq!(
-        records[0]["effects"],
-        json!([{"type": "load_seed", "generation": 1}])
+        records
+            .iter()
+            .map(|record| record["action"].as_str().expect("action name"))
+            .collect::<Vec<_>>(),
+        vec!["session_started", "seed_started", "seed_succeeded"]
     );
-    assert_eq!(records[1]["sequence"], json!(2));
-    assert_eq!(records[1]["action"]["type"], json!("seed_succeeded"));
-    assert_eq!(records[1]["effects"], json!([]));
-    assert_eq!(records[0]["after"], records[1]["before"]);
-    assert_eq!(records[1]["after"]["seed_status"], json!({"state": "ready"}));
+    let sequences: Vec<u64> = records
+        .iter()
+        .map(|record| record["sequence"].as_u64().expect("sequence"))
+        .collect();
+    assert_eq!(sequences, vec![1, 2, 3]);
+    assert_eq!(
+        records[1]["delta"]["state"]["seed_status"],
+        json!({
+            "before": {"state": "idle"},
+            "after": {"state": "loading"}
+        })
+    );
+    assert_eq!(
+        records[2]["delta"]["state"]["seed_status"],
+        json!({
+            "before": {"state": "loading"},
+            "after": {"state": "ready"}
+        })
+    );
+    assert!(
+        records[2]["delta"]["resources"]["light/light-1"]
+            .get("before")
+            .is_none()
+    );
+    assert_eq!(
+        replay_state(&records),
+        serde_json::to_value(store.state()).expect("final state json")
+    );
 }
 
 #[test]
@@ -1997,7 +2293,7 @@ fn dispatch_surfaces_logger_write_failures_without_swallowing_them() {
     assert_eq!(effects.calls(), vec!["seed:1"]);
     assert_eq!(
         *logger.seen.lock().expect("seen lock"),
-        vec![(1, true)]
+        vec![(1, "seed_started".to_owned())]
     );
 
     let second = store
@@ -2007,7 +2303,28 @@ fn dispatch_surfaces_logger_write_failures_without_swallowing_them() {
     assert_eq!(store.state().listener_status(), ListenerStatus::Connected);
     assert_eq!(
         *logger.seen.lock().expect("seen lock"),
-        vec![(1, true), (2, true)]
+        vec![
+            (1, "seed_started".to_owned()),
+            (2, "listener_connected".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn store_start_session_surfaces_logger_write_failures() {
+    let logger = Arc::new(FailingLogger {
+        seen: Mutex::new(Vec::new()),
+    });
+    let store = Store::with_logger(logger.clone());
+
+    let error = store
+        .start_session()
+        .expect_err("session start write failure surfaced");
+    assert!(matches!(error, StateLogError::Write { .. }));
+    assert_eq!(store.state(), StoreState::default());
+    assert_eq!(
+        *logger.seen.lock().expect("seen lock"),
+        vec![(1, "session_started".to_owned())]
     );
 }
 

@@ -7,8 +7,11 @@ use crate::effects::{Effect, StoreEffects};
 use crate::reducer::{Transition, reduce};
 use crate::state::StoreState;
 use crate::state_log::{
-    Clock, StateLogError, StateUpdateLogger, StateUpdateRecord, SystemClock, format_timestamp,
+    Clock, StateDelta, StateLogError, StateUpdateLogger, StateUpdateRecord, SystemClock,
+    format_timestamp,
 };
+
+const SESSION_STARTED_ACTION: &str = "session_started";
 
 struct StoreInner {
     state: RwLock<StoreState>,
@@ -76,18 +79,41 @@ impl Store {
         }
     }
 
+    pub fn start_session(&self) -> Result<(), StateLogError> {
+        let logger = match &self.inner.logger {
+            Some(logger) => logger,
+            None => return Ok(()),
+        };
+        let gate = self
+            .inner
+            .dispatch_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let timestamp = format_timestamp(self.inner.clock.now());
+        let sequence = self
+            .inner
+            .next_sequence
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
+        let record = StateUpdateRecord::new(
+            sequence,
+            timestamp,
+            SESSION_STARTED_ACTION.to_owned(),
+            StateDelta::default(),
+        );
+        let result = logger.log(&record);
+        drop(gate);
+        result
+    }
+
     pub fn dispatch(&self, action: StoreAction) -> Result<(), StateLogError> {
         let gate = self
             .inner
             .dispatch_gate
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let action_for_log = if self.inner.logger.is_some() {
-            Some(action.clone())
-        } else {
-            None
-        };
         let timestamp = format_timestamp(self.inner.clock.now());
+        let action_name = action.type_name();
         let effects;
         let log_result;
         {
@@ -105,17 +131,13 @@ impl Store {
                 state: after,
                 effects: transition_effects,
             } = reduce(&guard, action, &timestamp);
-            let changed = before.as_ref().is_some_and(|before| before != &after);
-            let after_for_log = before.as_ref().map(|_| after.clone());
+            let delta = before
+                .as_ref()
+                .map(|before| StateDelta::between(before, &after));
             *guard = after;
             drop(guard);
-            log_result = match (
-                &self.inner.logger,
-                action_for_log,
-                before,
-                after_for_log,
-            ) {
-                (Some(logger), Some(action), Some(before), Some(after)) => {
+            log_result = match (self.inner.logger.as_ref(), delta) {
+                (Some(logger), Some(delta)) if !delta.is_empty() => {
                     let sequence = self
                         .inner
                         .next_sequence
@@ -124,11 +146,8 @@ impl Store {
                     let record = StateUpdateRecord::new(
                         sequence,
                         timestamp,
-                        action,
-                        changed,
-                        transition_effects.clone(),
-                        before,
-                        after,
+                        action_name.to_owned(),
+                        delta,
                     );
                     logger.log(&record)
                 }

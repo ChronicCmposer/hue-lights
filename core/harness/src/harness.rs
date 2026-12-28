@@ -113,6 +113,7 @@ impl Harness {
             options.clock.clone(),
         );
         let seed_result = (|| -> Result<(), HueError> {
+            store.start_session().map_err(map_state_log_error)?;
             store
                 .dispatch(StoreAction::SeedStarted)
                 .map_err(map_state_log_error)?;

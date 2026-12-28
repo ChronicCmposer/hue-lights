@@ -1,6 +1,6 @@
 ---
 status: in_progress
-phase: 0
+phase: 1
 updated: 2026-12-28
 ---
 
@@ -70,14 +70,14 @@ Settled by design grilling on 2026-12-28 (Q1-Q14), then confirmed by the user.
 
 ### Phase S1: Delta record model, store emission, and replay tests
 
-- [ ] S1.1 In `core/harness/src/state_log.rs`, replace `StateUpdateRecord` with the new envelope (`sequence`, `timestamp`, `action` string, `delta`) and add internal delta types serializing as map-form `delta: {"resources": {...}, "state": {...}, "fetches": {...}}`. Resource and fetch entries use optional `before`/`after` (`before` absent means added, `after` absent means removed); state entries carry `before`/`after` values. Keep deterministic ordering, remove obsolete `before`/`after`/`effects`/`changed` fields and accessors, and keep the new delta types internal rather than adding public exports.
-- [ ] S1.2 Add a compact action type-name mapping for every `StoreAction` variant matching the current snake_case action names. Remove payload serialization from the record path; remove the `Serialize` implementation for `StoreAction` if no other code uses it.
-- [ ] S1.3 Add `Store::start_session` (or equivalent store-owned session start) that logs the `session_started` record with sequence 1, timestamp from the injected clock, action `"session_started"`, and empty delta, without a reducer transition. Call it from `Harness::start` after store creation and before `SeedStarted`, mapping a state-log error to the existing startup failure path. Ensure sequence numbers advance only for emitted records and reset per `Store` instance.
-- [ ] S1.4 Rewrite `Store::dispatch` to compute the delta by diffing `before` and `after` (in a small internal delta module or store helper), skipping logger calls and sequence increments when the delta is empty. Preserve the dispatch gate, state-lock release before logger I/O, effect execution order, reentrant dispatch behavior, and `StateLogError` propagation.
-- [ ] S1.5 Update `MemoryStateLogger` and `FileStateLogger` for the new record shape while preserving JSONL encoding, append mode, per-record flush, parent-directory creation, and secret redaction.
-- [ ] S1.6 Rewrite the state-log tests in `core/harness/tests/store_test.rs` for the new envelope and delta shape: resource add/update/remove snapshots, state field before/after changes, fetch entry add/remove/update, no-op skip, per-session sequence with a `session_started` first record, absence of old fields (`before`, `after`, `effects`, `changed`) and action payloads, secret redaction, and file logger append/flush. Add a private test-only replay helper that applies logged deltas in order to `StoreState`, resets to the default state on `session_started`, and tests that mid-stream and final reconstructed states match the live store.
-- [ ] S1.7 Verify: `bazel build //core/harness:harness_lib //core/harness:store_test --jobs=1` and `bazel test //core/harness:store_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`. Host/e2e state-log assertions are updated in Phase S2.
-- [ ] S1.8 Review and log defects (`S1-NN` or `No defects found.` with what was checked); commit locally.
+- [x] S1.1 In `core/harness/src/state_log.rs`, replace `StateUpdateRecord` with the new envelope (`sequence`, `timestamp`, `action` string, `delta`) and add internal delta types serializing as map-form `delta: {"resources": {...}, "state": {...}, "fetches": {...}}`. Resource and fetch entries use optional `before`/`after` (`before` absent means added, `after` absent means removed); state entries carry `before`/`after` values. Keep deterministic ordering, remove obsolete `before`/`after`/`effects`/`changed` fields and accessors, and keep the new delta types internal rather than adding public exports.
+- [x] S1.2 Add a compact action type-name mapping for every `StoreAction` variant matching the current snake_case action names. Remove payload serialization from the record path; remove the `Serialize` implementation for `StoreAction` if no other code uses it.
+- [x] S1.3 Add `Store::start_session` (or equivalent store-owned session start) that logs the `session_started` record with sequence 1, timestamp from the injected clock, action `"session_started"`, and empty delta, without a reducer transition. Call it from `Harness::start` after store creation and before `SeedStarted`, mapping a state-log error to the existing startup failure path. Ensure sequence numbers advance only for emitted records and reset per `Store` instance.
+- [x] S1.4 Rewrite `Store::dispatch` to compute the delta by diffing `before` and `after` (in a small internal delta module or store helper), skipping logger calls and sequence increments when the delta is empty. Preserve the dispatch gate, state-lock release before logger I/O, effect execution order, reentrant dispatch behavior, and `StateLogError` propagation.
+- [x] S1.5 Update `MemoryStateLogger` and `FileStateLogger` for the new record shape while preserving JSONL encoding, append mode, per-record flush, parent-directory creation, and secret redaction.
+- [x] S1.6 Rewrite the state-log tests in `core/harness/tests/store_test.rs` for the new envelope and delta shape: resource add/update/remove snapshots, state field before/after changes, fetch entry add/remove/update, no-op skip, per-session sequence with a `session_started` first record, absence of old fields (`before`, `after`, `effects`, `changed`) and action payloads, secret redaction, and file logger append/flush. Add a private test-only replay helper that applies logged deltas in order to `StoreState`, resets to the default state on `session_started`, and tests that mid-stream and final reconstructed states match the live store.
+- [x] S1.7 Verify: `bazel build //core/harness:harness_lib //core/harness:store_test --jobs=1` and `bazel test //core/harness:store_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`. Host/e2e state-log assertions are updated in Phase S2.
+- [x] S1.8 Review and log defects (`S1-NN` or `No defects found.` with what was checked); commit locally.
 
 ### Phase S2: Host integration, end-to-end coverage, and documentation
 
@@ -99,3 +99,4 @@ Settled by design grilling on 2026-12-28 (Q1-Q14), then confirmed by the user.
 - 2026-12-28: Plan created from design grilling Q1-Q14. No implementation changes have been made.
 - Option two (rotation, retention, opt-out) is a separate future change and is not part of this plan.
 - The state log remains append-only with per-record flush and secret redaction; only the record payload shape and emitted-record selection change.
+- 2026-12-28: Phase S1 complete (S1.1-S1.8). Verification: `bazel build //core/harness:harness_lib //core/harness:store_test --jobs=1` passed; `bazel test //core/harness:store_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 4/4. Review found no defects; no open Critical or High defect.

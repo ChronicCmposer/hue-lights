@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -5,11 +6,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
-use crate::actions::StoreAction;
-use crate::effects::Effect;
-use crate::state::StoreState;
+use crate::state::{
+    FetchStatus, ListenerStatus, ResourceKey, ResourceSnapshot, SeedStatus, StoreState,
+};
 
 pub trait Clock: Send + Sync {
     fn now(&self) -> SystemTime;
@@ -66,35 +67,178 @@ impl fmt::Display for StateLogError {
 
 impl std::error::Error for StateLogError {}
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct ResourceChange {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    before: Option<ResourceSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    after: Option<ResourceSnapshot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct FetchChange {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    before: Option<FetchStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    after: Option<FetchStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum StateValue {
+    ListenerStatus(ListenerStatus),
+    SeedStatus(SeedStatus),
+    SeedGeneration(u64),
+}
+
+impl Serialize for StateValue {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::ListenerStatus(value) => value.serialize(serializer),
+            Self::SeedStatus(value) => value.serialize(serializer),
+            Self::SeedGeneration(value) => value.serialize(serializer),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct StateChange {
+    before: StateValue,
+    after: StateValue,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub(crate) struct StateDelta {
+    resources: BTreeMap<ResourceKey, ResourceChange>,
+    state: BTreeMap<String, StateChange>,
+    fetches: BTreeMap<ResourceKey, FetchChange>,
+}
+
+impl StateDelta {
+    pub(crate) fn between(before: &StoreState, after: &StoreState) -> Self {
+        let mut delta = Self::default();
+        for (key, after_snapshot) in &after.resources {
+            match before.resources.get(key) {
+                Some(before_snapshot) if before_snapshot == after_snapshot => {}
+                Some(before_snapshot) => {
+                    delta.resources.insert(
+                        key.clone(),
+                        ResourceChange {
+                            before: Some(before_snapshot.clone()),
+                            after: Some(after_snapshot.clone()),
+                        },
+                    );
+                }
+                None => {
+                    delta.resources.insert(
+                        key.clone(),
+                        ResourceChange {
+                            before: None,
+                            after: Some(after_snapshot.clone()),
+                        },
+                    );
+                }
+            }
+        }
+        for (key, before_snapshot) in &before.resources {
+            if !after.resources.contains_key(key) {
+                delta.resources.insert(
+                    key.clone(),
+                    ResourceChange {
+                        before: Some(before_snapshot.clone()),
+                        after: None,
+                    },
+                );
+            }
+        }
+        if before.listener_status != after.listener_status {
+            delta.state.insert(
+                "listener_status".to_owned(),
+                StateChange {
+                    before: StateValue::ListenerStatus(before.listener_status),
+                    after: StateValue::ListenerStatus(after.listener_status),
+                },
+            );
+        }
+        if before.seed_status != after.seed_status {
+            delta.state.insert(
+                "seed_status".to_owned(),
+                StateChange {
+                    before: StateValue::SeedStatus(before.seed_status.clone()),
+                    after: StateValue::SeedStatus(after.seed_status.clone()),
+                },
+            );
+        }
+        if before.seed_generation != after.seed_generation {
+            delta.state.insert(
+                "seed_generation".to_owned(),
+                StateChange {
+                    before: StateValue::SeedGeneration(before.seed_generation),
+                    after: StateValue::SeedGeneration(after.seed_generation),
+                },
+            );
+        }
+        for (key, after_status) in &after.fetches {
+            match before.fetches.get(key) {
+                Some(before_status) if before_status == after_status => {}
+                Some(before_status) => {
+                    delta.fetches.insert(
+                        key.clone(),
+                        FetchChange {
+                            before: Some(before_status.clone()),
+                            after: Some(after_status.clone()),
+                        },
+                    );
+                }
+                None => {
+                    delta.fetches.insert(
+                        key.clone(),
+                        FetchChange {
+                            before: None,
+                            after: Some(after_status.clone()),
+                        },
+                    );
+                }
+            }
+        }
+        for (key, before_status) in &before.fetches {
+            if !after.fetches.contains_key(key) {
+                delta.fetches.insert(
+                    key.clone(),
+                    FetchChange {
+                        before: Some(before_status.clone()),
+                        after: None,
+                    },
+                );
+            }
+        }
+        delta
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.resources.is_empty() && self.state.is_empty() && self.fetches.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StateUpdateRecord {
     sequence: u64,
     timestamp: String,
-    action: StoreAction,
-    changed: bool,
-    effects: Vec<Effect>,
-    before: StoreState,
-    after: StoreState,
+    action: String,
+    delta: StateDelta,
 }
 
 impl StateUpdateRecord {
     pub(crate) fn new(
         sequence: u64,
         timestamp: String,
-        action: StoreAction,
-        changed: bool,
-        effects: Vec<Effect>,
-        before: StoreState,
-        after: StoreState,
+        action: String,
+        delta: StateDelta,
     ) -> Self {
         Self {
             sequence,
             timestamp,
             action,
-            changed,
-            effects,
-            before,
-            after,
+            delta,
         }
     }
 
@@ -106,24 +250,8 @@ impl StateUpdateRecord {
         &self.timestamp
     }
 
-    pub fn action(&self) -> &StoreAction {
+    pub fn action(&self) -> &str {
         &self.action
-    }
-
-    pub fn changed(&self) -> bool {
-        self.changed
-    }
-
-    pub fn effects(&self) -> &[Effect] {
-        &self.effects
-    }
-
-    pub fn before(&self) -> &StoreState {
-        &self.before
-    }
-
-    pub fn after(&self) -> &StoreState {
-        &self.after
     }
 }
 
