@@ -1,6 +1,8 @@
 use libhue::{
-    BridgeResource, ErrorCategory, GroupedLightResource, LightResource, ResourceEnvelope,
-    ResourceId, ResourceType, RoomResource, SceneResource, ZoneResource,
+    BehaviorInstanceResource, BehaviorScriptResource, BridgeResource, ErrorCategory,
+    GroupedLightResource, LightResource, ResourceEnvelope, ResourceId, ResourceType, RoomResource,
+    SceneResource, SmartSceneResource, SmartSceneStartTimeKind, SmartSceneState, Weekday,
+    ZoneResource,
 };
 
 #[test]
@@ -439,4 +441,194 @@ fn resource_envelope_exposes_errors_and_data() {
     .expect("non-numeric type tolerated");
     assert_eq!(non_numeric_type.errors()[0].error_type(), None);
     assert_eq!(non_numeric_type.errors()[0].description(), "unauthorized");
+}
+
+
+#[test]
+fn scheduling_models_parse_and_roundtrip() {
+    assert_eq!(ResourceType::SmartScene.as_str(), "smart_scene");
+    assert_eq!(ResourceType::BehaviorInstance.as_str(), "behavior_instance");
+    assert_eq!(ResourceType::BehaviorScript.as_str(), "behavior_script");
+
+    let smart_scene_json = r#"{
+        "id": "smart-1",
+        "type": "smart_scene",
+        "id_v1": "/smart_scene/1",
+        "metadata": {"name": "Morning ramp", "image": {"rid": "image-1", "rtype": "public_image"}},
+        "group": {"rid": "room-1", "rtype": "room"},
+        "week_timeslots": [{
+            "recurrence": ["monday", "wednesday"],
+            "timeslots": [
+                {
+                    "start_time": {"kind": "time", "time": {"hour": 7, "minute": 30, "second": 0}},
+                    "target": {"rid": "scene-1", "rtype": "scene"}
+                },
+                {
+                    "start_time": {"kind": "sunrise"},
+                    "target": {"rid": "scene-2", "rtype": "scene"}
+                }
+            ]
+        }],
+        "transition_duration": 300000,
+        "state": "active",
+        "active_timeslot": {"timeslot_id": 1, "weekday": "monday"}
+    }"#;
+    let smart_scene: SmartSceneResource =
+        serde_json::from_str(smart_scene_json).expect("smart scene model");
+    assert_eq!(smart_scene.id().as_str(), "smart-1");
+    assert_eq!(smart_scene.resource_type(), ResourceType::SmartScene);
+    assert_eq!(smart_scene.id_v1(), Some("/smart_scene/1"));
+    assert_eq!(smart_scene.metadata().name(), "Morning ramp");
+    assert_eq!(smart_scene.group().rid().as_str(), "room-1");
+    assert_eq!(smart_scene.group().rtype(), "room");
+    assert_eq!(smart_scene.week_timeslots().len(), 1);
+    let day = &smart_scene.week_timeslots()[0];
+    assert_eq!(day.recurrence(), &[Weekday::Monday, Weekday::Wednesday]);
+    assert_eq!(day.timeslots().len(), 2);
+    let timed = &day.timeslots()[0];
+    assert_eq!(timed.start_time().kind(), SmartSceneStartTimeKind::Time);
+    let time = timed.start_time().time().expect("time");
+    assert_eq!(time.hour(), Some(7));
+    assert_eq!(time.minute(), Some(30));
+    assert_eq!(time.second(), Some(0));
+    assert_eq!(timed.target().rid().as_str(), "scene-1");
+    assert_eq!(timed.target().rtype(), "scene");
+    assert_eq!(
+        day.timeslots()[1].start_time().kind(),
+        SmartSceneStartTimeKind::Sunrise
+    );
+    assert!(day.timeslots()[1].start_time().time().is_none());
+    assert_eq!(smart_scene.transition_duration(), Some(300000));
+    assert_eq!(smart_scene.state(), SmartSceneState::Active);
+    let active = smart_scene.active_timeslot().expect("active timeslot");
+    assert_eq!(active.timeslot_id(), 1);
+    assert_eq!(active.weekday(), Weekday::Monday);
+    let roundtrip: SmartSceneResource =
+        serde_json::from_str(&serde_json::to_string(&smart_scene).expect("serialize"))
+            .expect("deserialize smart scene");
+    assert_eq!(roundtrip, smart_scene);
+
+    let behavior_script_json = r#"{
+        "id": "script-1",
+        "type": "behavior_script",
+        "id_v1": "/behavior_script/1",
+        "metadata": {"name": "Wake up", "category": "light"},
+        "description": "Wake up gently",
+        "version": "1.0.0",
+        "configuration_schema": {
+            "type": "object",
+            "required": ["where"],
+            "properties": {"where": {"type": "array"}, "duration": {"type": "integer"}}
+        },
+        "state_schema": {"type": "object"},
+        "trigger_schema": {"type": "object"}
+    }"#;
+    let script: BehaviorScriptResource =
+        serde_json::from_str(behavior_script_json).expect("behavior script model");
+    assert_eq!(script.id().as_str(), "script-1");
+    assert_eq!(script.resource_type(), ResourceType::BehaviorScript);
+    assert_eq!(script.id_v1(), Some("/behavior_script/1"));
+    let script_metadata = script.metadata().expect("script metadata");
+    assert_eq!(script_metadata.name(), Some("Wake up"));
+    assert_eq!(script_metadata.category(), Some("light"));
+    assert_eq!(script.description(), Some("Wake up gently"));
+    assert_eq!(script.version(), Some("1.0.0"));
+    let schema = script.configuration_schema().expect("configuration schema");
+    assert_eq!(schema.get("type").and_then(|value| value.as_str()), Some("object"));
+    assert!(script.state_schema().is_some());
+    assert!(script.trigger_schema().is_some());
+    let script_roundtrip: BehaviorScriptResource =
+        serde_json::from_str(&serde_json::to_string(&script).expect("serialize"))
+            .expect("deserialize behavior script");
+    assert_eq!(script_roundtrip, script);
+
+    let behavior_instance_json = r#"{
+        "id": "instance-1",
+        "type": "behavior_instance",
+        "id_v1": "/behavior_instance/1",
+        "script_id": "script-1",
+        "enabled": true,
+        "configuration": {"where": []},
+        "metadata": {"name": "Wake"},
+        "state": {"progress": 0},
+        "status": "running",
+        "last_error": null,
+        "dependees": [{"rid": "script-1", "rtype": "behavior_script"}]
+    }"#;
+    let instance: BehaviorInstanceResource =
+        serde_json::from_str(behavior_instance_json).expect("behavior instance model");
+    assert_eq!(instance.id().as_str(), "instance-1");
+    assert_eq!(instance.resource_type(), ResourceType::BehaviorInstance);
+    assert_eq!(instance.id_v1(), Some("/behavior_instance/1"));
+    assert_eq!(
+        instance.script_id().map(|id| id.as_str()),
+        Some("script-1")
+    );
+    assert_eq!(instance.enabled(), Some(true));
+    assert!(instance.configuration().expect("configuration").contains_key("where"));
+    assert_eq!(
+        instance.metadata().and_then(|metadata| metadata.name()),
+        Some("Wake")
+    );
+    assert!(instance.state().expect("state").contains_key("progress"));
+    assert_eq!(instance.status(), Some("running"));
+    assert_eq!(instance.last_error(), None);
+    assert_eq!(
+        instance.dependees().expect("dependees")[0].rid().as_str(),
+        "script-1"
+    );
+    let instance_roundtrip: BehaviorInstanceResource =
+        serde_json::from_str(&serde_json::to_string(&instance).expect("serialize"))
+            .expect("deserialize behavior instance");
+    assert_eq!(instance_roundtrip, instance);
+}
+
+#[test]
+fn scheduling_models_reject_unknown_state_and_resource_type() {
+    let error = serde_json::from_str::<SmartSceneResource>(
+        r#"{
+            "id": "smart-1",
+            "type": "smart_scene",
+            "metadata": {"name": "Bad state"},
+            "group": {"rid": "room-1", "rtype": "room"},
+            "week_timeslots": [],
+            "state": "paused"
+        }"#,
+    )
+    .expect_err("unknown smart scene state");
+    assert!(error.to_string().contains("unknown variant"));
+
+    let error = serde_json::from_str::<SmartSceneResource>(
+        r#"{
+            "id": "smart-1",
+            "type": "sensor",
+            "metadata": {"name": "Wrong type"},
+            "group": {"rid": "room-1", "rtype": "room"},
+            "week_timeslots": [],
+            "state": "active"
+        }"#,
+    )
+    .expect_err("unknown resource type in smart scene");
+    assert!(error.to_string().contains("unknown variant"));
+
+    assert_eq!(SmartSceneState::parse("active").expect("active"), SmartSceneState::Active);
+    assert_eq!(
+        SmartSceneState::parse("inactive").expect("inactive"),
+        SmartSceneState::Inactive
+    );
+    assert_eq!(SmartSceneState::Active.as_str(), "active");
+    assert_eq!(SmartSceneState::Inactive.to_string(), "inactive");
+    assert_eq!(Weekday::parse("monday").expect("monday"), Weekday::Monday);
+    assert_eq!(
+        Weekday::parse("someday")
+            .expect_err("invalid weekday")
+            .category(),
+        ErrorCategory::Validation
+    );
+    assert_eq!(
+        SmartSceneState::parse("paused")
+            .expect_err("invalid state")
+            .category(),
+        ErrorCategory::Validation
+    );
 }

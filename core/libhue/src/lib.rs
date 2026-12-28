@@ -5,6 +5,7 @@ pub mod events;
 pub mod models;
 pub mod mutations;
 pub mod resources;
+pub mod scheduling;
 pub mod ssdp;
 pub mod state;
 pub mod tls;
@@ -25,7 +26,17 @@ pub use models::{
     XyColor, ZoneResource,
 };
 pub use mutations::MutationResult;
-pub use resources::{GroupKind, GroupView, build_group_views};
+pub use resources::{DiagnosticResourceType, GroupKind, GroupView, build_group_views};
+pub use scheduling::{
+    BehaviorInstanceCreate, BehaviorInstanceMetadata, BehaviorInstanceResource,
+    BehaviorInstanceUpdate, BehaviorScriptMetadata, BehaviorScriptResource,
+    ConfigurationValidation, MAX_CONFIGURATION_ERRORS, MAX_CONFIGURATION_SCHEMA_DEPTH,
+    MAX_CONFIGURATION_SCHEMA_NODES, MAX_CONFIGURATION_VALIDATION_STEPS, MAX_RESOURCE_NAME_LEN,
+    ResourceMetadataInput, SceneActionInput, SceneActionStateInput, SceneCreate, SmartSceneActiveTimeslot,
+    SmartSceneCreate, SmartSceneDayTimeslots, SmartSceneRecall, SmartSceneRecallAction,
+    SmartSceneResource, SmartSceneStartTime, SmartSceneStartTimeKind, SmartSceneState,
+    SmartSceneTimeslot, SmartSceneUpdate, TimeOfDay, Weekday, validate_behavior_configuration,
+};
 pub use state::{
     GroupedLightState, LightState, MAX_TRANSITION_DURATION_MS, SceneRecall,
 };

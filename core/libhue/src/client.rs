@@ -322,6 +322,16 @@ impl HueClient {
             .await
     }
 
+    pub async fn post(&self, path: &str, body: &str) -> Result<HueResponse, HueError> {
+        self.execute_once(reqwest::Method::POST, path, Some(body))
+            .await
+    }
+
+    pub async fn delete(&self, path: &str) -> Result<HueResponse, HueError> {
+        self.execute_once(reqwest::Method::DELETE, path, None)
+            .await
+    }
+
     fn request_url(&self, path: &str) -> String {
         let trimmed = path.trim_start_matches('/');
         if trimmed.is_empty() {

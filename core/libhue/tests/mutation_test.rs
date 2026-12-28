@@ -8,8 +8,9 @@ use libhue::state::{
     GroupedLightState, LightState, RecallAction, SceneRecall, Signal, SignalingState, XyColor,
 };
 use libhue::{
-    BridgeEndpoint, BridgeTrustConfig, ErrorCategory, HueClient, HueClientOptions, HttpTimeouts,
-    MAX_TRANSITION_DURATION_MS, ResourceId, ResourceType, RetryPolicy,
+    BehaviorInstanceCreate, BehaviorInstanceUpdate, BridgeEndpoint, BridgeTrustConfig, ErrorCategory,
+    HueClient, HueClientOptions, HttpTimeouts, MAX_TRANSITION_DURATION_MS, ResourceId, ResourceType,
+    RetryPolicy, SceneCreate, SmartSceneCreate, SmartSceneUpdate,
 };
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -95,6 +96,12 @@ fn error_envelope(code: u16, description: &str) -> MockResponse {
 fn ok_command(data: Vec<Value>) -> MockResponse {
     MockResponse::ok(
         serde_json::to_string(&json!({"errors": [], "data": data})).expect("command envelope"),
+    )
+}
+
+fn ok_resources(data: Vec<Value>) -> MockResponse {
+    MockResponse::ok(
+        serde_json::to_string(&json!({"errors": [], "data": data})).expect("resource envelope"),
     )
 }
 
@@ -971,6 +978,675 @@ fn mutation_errors_redact_application_key() {
         assert!(!rendered.contains(APP_KEY));
         assert_eq!(error.category(), ErrorCategory::Rejected);
         assert_eq!(error.diagnostics(), &["[REDACTED]".to_owned()]);
+        server.stop().await;
+    });
+}
+
+
+fn smart_scene_create_request() -> SmartSceneCreate {
+    serde_json::from_value(json!({
+        "metadata": {"name": "Ramp"},
+        "group": {"rid": "room-1", "rtype": "room"},
+        "week_timeslots": [{
+            "recurrence": ["monday"],
+            "timeslots": [{
+                "start_time": {"kind": "time", "time": {"hour": 7, "minute": 0, "second": 0}},
+                "target": {"rid": "scene-1", "rtype": "scene"}
+            }]
+        }],
+        "transition_duration": 600000,
+        "recall": {"action": "activate"}
+    }))
+    .expect("smart scene create request")
+}
+
+fn scene_create_request() -> SceneCreate {
+    serde_json::from_value(json!({
+        "metadata": {"name": "Evening"},
+        "group": {"rid": "room-1", "rtype": "room"},
+        "actions": [{
+            "target": {"rid": "light-1", "rtype": "light"},
+            "action": {"on": {"on": true}, "dimming": {"brightness": 40.0}}
+        }],
+        "speed": 0.5,
+        "auto_dynamic": false
+    }))
+    .expect("scene create request")
+}
+
+fn behavior_script_json(id: &str, schema: Value) -> Value {
+    json!({
+        "id": id,
+        "type": "behavior_script",
+        "configuration_schema": schema
+    })
+}
+
+fn behavior_instance_json(id: &str, script_id: &str) -> Value {
+    json!({
+        "id": id,
+        "type": "behavior_instance",
+        "script_id": script_id,
+        "enabled": true,
+        "configuration": {}
+    })
+}
+
+fn behavior_create_request(configuration: Value) -> BehaviorInstanceCreate {
+    serde_json::from_value(json!({
+        "script_id": "script-1",
+        "enabled": true,
+        "configuration": configuration
+    }))
+    .expect("behavior instance create request")
+}
+
+fn behavior_update_request(body: Value) -> BehaviorInstanceUpdate {
+    serde_json::from_value(body).expect("behavior instance update request")
+}
+
+fn configuration_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+            "name": {"type": "string", "enum": ["wakeup", "sleep"]},
+            "minutes": {"type": "integer"},
+            "enabled": {"type": "boolean"},
+            "points": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["x"],
+                    "properties": {"x": {"type": "number"}}
+                }
+            }
+        },
+        "additionalProperties": false
+    })
+}
+
+#[test]
+fn smart_scene_crud_methods_send_bodies_and_confirm_identifiers() {
+    runtime().block_on(async {
+        let server = MockBridge::start(vec![
+            (
+                "POST",
+                "/clip/v2/resource/smart_scene",
+                ok_command(vec![target_identifier("smart-new", "smart_scene")]),
+            ),
+            (
+                "PUT",
+                "/clip/v2/resource/smart_scene/smart-1",
+                ok_command(vec![target_identifier("smart-1", "smart_scene")]),
+            ),
+            (
+                "DELETE",
+                "/clip/v2/resource/smart_scene/smart-1",
+                ok_command(vec![target_identifier("smart-1", "smart_scene")]),
+            ),
+        ])
+        .await;
+        let client = client_for(&server);
+        let create = smart_scene_create_request();
+        let created = client
+            .create_smart_scene(&create)
+            .await
+            .expect("create smart scene");
+        assert_eq!(created.as_str(), "smart-new");
+        let id = ResourceId::parse("smart-1").expect("smart scene id");
+        let update: SmartSceneUpdate =
+            serde_json::from_value(json!({"transition_duration": 420000})).expect("update");
+        client
+            .update_smart_scene(&id, &update)
+            .await
+            .expect("update smart scene");
+        client
+            .delete_smart_scene(&id)
+            .await
+            .expect("delete smart scene");
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].target, "/clip/v2/resource/smart_scene");
+        let created_body: Value =
+            serde_json::from_str(&requests[0].body).expect("create smart scene body");
+        assert_eq!(created_body["metadata"]["name"], "Ramp");
+        assert_eq!(created_body["group"]["rtype"], "room");
+        assert_eq!(created_body["week_timeslots"][0]["recurrence"][0], "monday");
+        assert_eq!(created_body["transition_duration"], 600000);
+        assert_eq!(created_body["recall"]["action"], "activate");
+        assert!(created_body.get("state").is_none());
+        assert_eq!(requests[1].method, "PUT");
+        assert_eq!(requests[1].target, "/clip/v2/resource/smart_scene/smart-1");
+        let update_body: Value =
+            serde_json::from_str(&requests[1].body).expect("update smart scene body");
+        assert_eq!(update_body, json!({"transition_duration": 420000}));
+        assert_eq!(requests[2].method, "DELETE");
+        assert_eq!(requests[2].target, "/clip/v2/resource/smart_scene/smart-1");
+        assert!(requests[2].body.is_empty());
+        server.stop().await;
+    });
+}
+
+#[test]
+fn scene_crud_methods_validate_before_request_and_confirm_identifier() {
+    runtime().block_on(async {
+        let server = MockBridge::start(vec![
+            (
+                "POST",
+                "/clip/v2/resource/scene",
+                ok_command(vec![target_identifier("scene-new", "scene")]),
+            ),
+            (
+                "DELETE",
+                "/clip/v2/resource/scene/scene-1",
+                ok_command(vec![target_identifier("scene-1", "scene")]),
+            ),
+            (
+                "DELETE",
+                "/clip/v2/resource/scene/unconfirmed",
+                ok_command(vec![target_identifier("unconfirmed", "light")]),
+            ),
+        ])
+        .await;
+        let client = client_for(&server);
+        let create = scene_create_request();
+        let created = client.create_scene(&create).await.expect("create scene");
+        assert_eq!(created.as_str(), "scene-new");
+        let id = ResourceId::parse("scene-1").expect("scene id");
+        client.delete_scene(&id).await.expect("delete scene");
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].target, "/clip/v2/resource/scene");
+        let body: Value = serde_json::from_str(&requests[0].body).expect("scene create body");
+        assert_eq!(body["metadata"]["name"], "Evening");
+        assert_eq!(body["group"]["rtype"], "room");
+        assert_eq!(body["actions"][0]["target"]["rtype"], "light");
+        assert_eq!(body["actions"][0]["action"]["on"]["on"], true);
+        assert_eq!(body["actions"][0]["action"]["dimming"]["brightness"], 40.0);
+        assert_eq!(body["speed"], 0.5);
+        assert_eq!(body["auto_dynamic"], false);
+        assert_eq!(requests[1].method, "DELETE");
+        assert_eq!(requests[1].target, "/clip/v2/resource/scene/scene-1");
+
+        let invalid_cases = vec![
+            json!({
+                "metadata": {"name": ""},
+                "group": {"rid": "room-1", "rtype": "room"},
+                "actions": []
+            }),
+            json!({
+                "metadata": {"name": "Bad group"},
+                "group": {"rid": "room-1", "rtype": "light"},
+                "actions": []
+            }),
+            json!({
+                "metadata": {"name": "Empty action"},
+                "group": {"rid": "room-1", "rtype": "room"},
+                "actions": [{"target": {"rid": "light-1", "rtype": "light"}, "action": {}}]
+            }),
+            json!({
+                "metadata": {"name": "Bad speed"},
+                "group": {"rid": "room-1", "rtype": "room"},
+                "actions": [],
+                "speed": 2.0
+            }),
+        ];
+        for value in invalid_cases {
+            let request: SceneCreate =
+                serde_json::from_value(value).expect("decode invalid scene");
+            let error = client
+                .create_scene(&request)
+                .await
+                .expect_err("invalid scene create");
+            assert_eq!(error.category(), ErrorCategory::Validation);
+        }
+        assert_eq!(server.requests().len(), 2);
+
+        let error = client
+            .delete_scene(&ResourceId::parse("unconfirmed").expect("id"))
+            .await
+            .expect_err("unconfirmed scene delete");
+        assert_eq!(error.category(), ErrorCategory::Protocol);
+        assert!(error
+            .context()
+            .contains("did not confirm the target resource"));
+        assert_eq!(server.requests().len(), 3);
+        server.stop().await;
+    });
+}
+
+#[test]
+fn behavior_instance_writes_validate_configuration_strictly_when_schema_usable() {
+    runtime().block_on(async {
+        let server = MockBridge::start(vec![
+            (
+                "GET",
+                "/clip/v2/resource/behavior_script/script-1",
+                ok_resources(vec![behavior_script_json("script-1", configuration_schema())]),
+            ),
+            (
+                "GET",
+                "/clip/v2/resource/behavior_script/script-unsupported",
+                ok_resources(vec![behavior_script_json(
+                    "script-unsupported",
+                    json!({"type": "object", "properties": {"x": {"oneOf": []}}}),
+                )]),
+            ),
+            (
+                "GET",
+                "/clip/v2/resource/behavior_script/script-no-schema",
+                ok_resources(vec![json!({"id": "script-no-schema", "type": "behavior_script"})]),
+            ),
+            (
+                "POST",
+                "/clip/v2/resource/behavior_instance",
+                ok_command(vec![target_identifier("behavior-new", "behavior_instance")]),
+            ),
+        ])
+        .await;
+        let client = client_for(&server);
+        let valid = behavior_create_request(json!({
+            "name": "wakeup",
+            "minutes": 20,
+            "enabled": true,
+            "points": [{"x": 1.5}]
+        }));
+        let created = client
+            .create_behavior_instance(&valid)
+            .await
+            .expect("create behavior instance");
+        assert_eq!(created.as_str(), "behavior-new");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].target, "/clip/v2/resource/behavior_script/script-1");
+        assert_eq!(requests[1].method, "POST");
+        assert_eq!(requests[1].target, "/clip/v2/resource/behavior_instance");
+        let body: Value = serde_json::from_str(&requests[1].body).expect("behavior create body");
+        assert_eq!(body["script_id"], "script-1");
+        assert_eq!(body["enabled"], true);
+        assert_eq!(body["configuration"]["name"], "wakeup");
+        assert_eq!(body["configuration"]["points"][0]["x"], 1.5);
+        assert!(body.get("metadata").is_none());
+
+        let invalid = behavior_create_request(json!({
+            "name": "invalid",
+            "minutes": "20",
+            "enabled": true,
+            "extra": true
+        }));
+        let error = client
+            .create_behavior_instance(&invalid)
+            .await
+            .expect_err("invalid behavior configuration");
+        assert_eq!(error.category(), ErrorCategory::Validation);
+        assert!(error.context().contains("configuration.name"));
+        assert!(error.context().contains("configuration.minutes"));
+        assert!(error.context().contains("configuration.extra"));
+        assert!(!format!("{error} {error:?}").contains(APP_KEY));
+        let requests = server.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].method, "GET");
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.method == "POST")
+                .count(),
+            1
+        );
+
+        let missing_script: BehaviorInstanceCreate = serde_json::from_value(json!({
+            "script_id": "script-missing",
+            "enabled": true,
+            "configuration": {"name": "anything"}
+        }))
+        .expect("missing script request");
+        let created = client
+            .create_behavior_instance(&missing_script)
+            .await
+            .expect("missing script falls back to bridge validation");
+        assert_eq!(created.as_str(), "behavior-new");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(
+            requests[3].target,
+            "/clip/v2/resource/behavior_script/script-missing"
+        );
+        assert_eq!(requests[4].method, "POST");
+
+        let unsupported: BehaviorInstanceCreate = serde_json::from_value(json!({
+            "script_id": "script-unsupported",
+            "enabled": true,
+            "configuration": {"anything": 1}
+        }))
+        .expect("unsupported schema request");
+        let created = client
+            .create_behavior_instance(&unsupported)
+            .await
+            .expect("unsupported schema falls back to bridge validation");
+        assert_eq!(created.as_str(), "behavior-new");
+        assert_eq!(server.requests().len(), 7);
+
+        let no_schema: BehaviorInstanceCreate = serde_json::from_value(json!({
+            "script_id": "script-no-schema",
+            "enabled": true,
+            "configuration": {"anything": 1}
+        }))
+        .expect("missing schema request");
+        let created = client
+            .create_behavior_instance(&no_schema)
+            .await
+            .expect("missing schema falls back to bridge validation");
+        assert_eq!(created.as_str(), "behavior-new");
+        assert_eq!(server.requests().len(), 9);
+        server.stop().await;
+    });
+}
+
+#[test]
+fn behavior_instance_updates_validate_configuration_and_allow_partial_updates() {
+    runtime().block_on(async {
+        let server = MockBridge::start(vec![
+            (
+                "GET",
+                "/clip/v2/resource/behavior_instance/instance-1",
+                ok_resources(vec![behavior_instance_json("instance-1", "script-1")]),
+            ),
+            (
+                "GET",
+                "/clip/v2/resource/behavior_script/script-1",
+                ok_resources(vec![behavior_script_json("script-1", configuration_schema())]),
+            ),
+            (
+                "PUT",
+                "/clip/v2/resource/behavior_instance/instance-1",
+                ok_command(vec![target_identifier("instance-1", "behavior_instance")]),
+            ),
+            (
+                "PUT",
+                "/clip/v2/resource/behavior_instance/instance-missing",
+                ok_command(vec![target_identifier("instance-missing", "behavior_instance")]),
+            ),
+            (
+                "DELETE",
+                "/clip/v2/resource/behavior_instance/instance-1",
+                ok_command(vec![target_identifier("instance-1", "behavior_instance")]),
+            ),
+        ])
+        .await;
+        let client = client_for(&server);
+        let id = ResourceId::parse("instance-1").expect("instance id");
+        let valid_update = behavior_update_request(json!({
+            "configuration": {
+                "name": "sleep",
+                "minutes": 10,
+                "enabled": false,
+                "points": [{"x": 1.0}]
+            }
+        }));
+        client
+            .update_behavior_instance(&id, &valid_update)
+            .await
+            .expect("valid behavior update");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].target, "/clip/v2/resource/behavior_instance/instance-1");
+        assert_eq!(requests[1].target, "/clip/v2/resource/behavior_script/script-1");
+        assert_eq!(requests[2].method, "PUT");
+        let body: Value = serde_json::from_str(&requests[2].body).expect("update body");
+        assert_eq!(body["configuration"]["name"], "sleep");
+        assert!(body.get("enabled").is_none());
+
+        let invalid_update = behavior_update_request(json!({
+            "configuration": {"minutes": "ten", "extra": true}
+        }));
+        let error = client
+            .update_behavior_instance(&id, &invalid_update)
+            .await
+            .expect_err("invalid behavior update");
+        assert_eq!(error.category(), ErrorCategory::Validation);
+        assert!(error.context().contains("configuration.name is required"));
+        assert!(error.context().contains("configuration.minutes"));
+        assert!(error.context().contains("configuration.extra"));
+        let requests = server.requests();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(requests[3].method, "GET");
+        assert_eq!(requests[4].method, "GET");
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.method == "PUT")
+                .count(),
+            1
+        );
+
+        let enabled_update = behavior_update_request(json!({"enabled": false}));
+        client
+            .update_behavior_instance(&id, &enabled_update)
+            .await
+            .expect("enabled-only update");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 6);
+        assert_eq!(requests[5].method, "PUT");
+        let body: Value = serde_json::from_str(&requests[5].body).expect("enabled update body");
+        assert_eq!(body, json!({"enabled": false}));
+
+        let empty_update = behavior_update_request(json!({}));
+        let error = client
+            .update_behavior_instance(&id, &empty_update)
+            .await
+            .expect_err("empty behavior update");
+        assert_eq!(error.category(), ErrorCategory::Validation);
+        assert_eq!(server.requests().len(), 6);
+
+        client
+            .delete_behavior_instance(&id)
+            .await
+            .expect("delete behavior instance");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 7);
+        assert_eq!(requests[6].method, "DELETE");
+        assert_eq!(
+            requests[6].target,
+            "/clip/v2/resource/behavior_instance/instance-1"
+        );
+
+        let missing_id = ResourceId::parse("instance-missing").expect("id");
+        let fallback_update = behavior_update_request(json!({
+            "configuration": {"name": "anything"}
+        }));
+        client
+            .update_behavior_instance(&missing_id, &fallback_update)
+            .await
+            .expect("missing instance falls back to bridge validation");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 9);
+        assert_eq!(requests[7].method, "GET");
+        assert_eq!(
+            requests[7].target,
+            "/clip/v2/resource/behavior_instance/instance-missing"
+        );
+        assert_eq!(requests[8].method, "PUT");
+        server.stop().await;
+    });
+}
+
+#[test]
+fn scheduling_command_envelope_rejections_and_confirmations() {
+    runtime().block_on(async {
+        let rejection = MockResponse::ok(
+            serde_json::to_string(&json!({
+                "errors": [
+                    {"description": "bad schedule", "type": 400},
+                    {"description": APP_KEY, "type": 400}
+                ],
+                "data": []
+            }))
+            .expect("rejection envelope"),
+        );
+        let server = MockBridge::start(vec![
+            (
+                "POST",
+                "/clip/v2/resource/smart_scene",
+                rejection.clone(),
+            ),
+            (
+                "PUT",
+                "/clip/v2/resource/smart_scene/smart-1",
+                ok_command(vec![target_identifier("other", "smart_scene")]),
+            ),
+            (
+                "DELETE",
+                "/clip/v2/resource/smart_scene/smart-1",
+                ok_command(vec![]),
+            ),
+            (
+                "POST",
+                "/clip/v2/resource/behavior_instance",
+                MockResponse::ok(
+                    serde_json::to_string(&json!({
+                        "errors": [{"description": APP_KEY, "type": 400}],
+                        "data": []
+                    }))
+                    .expect("rejection envelope"),
+                ),
+            ),
+            (
+                "DELETE",
+                "/clip/v2/resource/behavior_instance/instance-1",
+                ok_command(vec![target_identifier("instance-1", "light")]),
+            ),
+            (
+                "POST",
+                "/clip/v2/resource/scene",
+                ok_command(vec![target_identifier("scene-new", "light")]),
+            ),
+        ])
+        .await;
+        let client = client_for(&server);
+
+        let create = smart_scene_create_request();
+        let error = client
+            .create_smart_scene(&create)
+            .await
+            .expect_err("smart scene rejection");
+        assert_eq!(error.category(), ErrorCategory::Rejected);
+        assert_eq!(
+            error.diagnostics(),
+            &["bad schedule".to_owned(), "[REDACTED]".to_owned()]
+        );
+        assert!(error
+            .context()
+            .contains("smart scene create command was rejected by the bridge"));
+        assert!(!format!("{error} {error:?}").contains(APP_KEY));
+
+        let id = ResourceId::parse("smart-1").expect("smart scene id");
+        let update: SmartSceneUpdate =
+            serde_json::from_value(json!({"transition_duration": 1000})).expect("update");
+        let error = client
+            .update_smart_scene(&id, &update)
+            .await
+            .expect_err("unconfirmed smart scene update");
+        assert_eq!(error.category(), ErrorCategory::Protocol);
+        assert!(error
+            .context()
+            .contains("did not confirm the target resource"));
+        let error = client
+            .delete_smart_scene(&id)
+            .await
+            .expect_err("unconfirmed smart scene delete");
+        assert_eq!(error.category(), ErrorCategory::Protocol);
+
+        let behavior_create = behavior_create_request(json!({"name": "wakeup"}));
+        let error = client
+            .create_behavior_instance(&behavior_create)
+            .await
+            .expect_err("behavior instance rejection");
+        assert_eq!(error.category(), ErrorCategory::Rejected);
+        assert_eq!(error.diagnostics(), &["[REDACTED]".to_owned()]);
+        assert!(!format!("{error} {error:?}").contains(APP_KEY));
+
+        let instance_id = ResourceId::parse("instance-1").expect("instance id");
+        let error = client
+            .delete_behavior_instance(&instance_id)
+            .await
+            .expect_err("wrong behavior instance type");
+        assert_eq!(error.category(), ErrorCategory::Protocol);
+
+        let scene_create = scene_create_request();
+        let error = client
+            .create_scene(&scene_create)
+            .await
+            .expect_err("wrong scene create type");
+        assert_eq!(error.category(), ErrorCategory::Protocol);
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 7);
+        assert_eq!(
+            requests[3].target,
+            "/clip/v2/resource/behavior_script/script-1"
+        );
+        assert_eq!(requests[4].method, "POST");
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.target == "/clip/v2/resource/behavior_instance")
+                .count(),
+            1
+        );
+        server.stop().await;
+    });
+}
+
+#[test]
+fn scheduling_command_http_errors_preserve_redaction_and_diagnostics() {
+    runtime().block_on(async {
+        let server = MockBridge::start(vec![
+            (
+                "POST",
+                "/clip/v2/resource/scene",
+                MockResponse::status(401, error_body(401, APP_KEY)),
+            ),
+            (
+                "DELETE",
+                "/clip/v2/resource/scene/scene-1",
+                MockResponse::status(500, error_body(500, "server failure")),
+            ),
+        ])
+        .await;
+        let client = client_for(&server);
+        let create = scene_create_request();
+        let error = client
+            .create_scene(&create)
+            .await
+            .expect_err("scene create HTTP error");
+        assert_eq!(error.category(), ErrorCategory::Http);
+        assert_eq!(error.status_code(), Some(401));
+        assert_eq!(error.diagnostics(), &["[REDACTED]".to_owned()]);
+        assert!(error.context().contains("POST /clip/v2/resource/scene returned HTTP 401"));
+        assert!(!format!("{error} {error:?}").contains(APP_KEY));
+
+        let id = ResourceId::parse("scene-1").expect("scene id");
+        let error = client
+            .delete_scene(&id)
+            .await
+            .expect_err("scene delete HTTP error");
+        assert_eq!(error.category(), ErrorCategory::Http);
+        assert_eq!(error.status_code(), Some(500));
+        assert_eq!(error.diagnostics(), &["server failure".to_owned()]);
+
+        let missing = ResourceId::parse("missing").expect("id");
+        let error = client
+            .delete_scene(&missing)
+            .await
+            .expect_err("missing scene delete");
+        assert_eq!(error.category(), ErrorCategory::NotFound);
+        assert_eq!(server.requests().len(), 3);
         server.stop().await;
     });
 }

@@ -3,8 +3,13 @@ use libhue::state::{
     DimmingState, DynamicsState, Effect, EffectsState, GradientMode, GradientPoint, GradientState,
     GroupedLightState, LightState, RecallAction, SceneRecall, Signal, SignalingState, XyColor,
 };
-use libhue::{ErrorCategory, HueError, MAX_TRANSITION_DURATION_MS};
-use serde_json::{Value, json};
+use libhue::{
+    BehaviorInstanceCreate, BehaviorInstanceUpdate, ConfigurationValidation, ErrorCategory,
+    HueError, MAX_CONFIGURATION_ERRORS, MAX_CONFIGURATION_SCHEMA_DEPTH, MAX_RESOURCE_NAME_LEN,
+    MAX_TRANSITION_DURATION_MS, SceneCreate, SmartSceneCreate, SmartSceneUpdate,
+    validate_behavior_configuration,
+};
+use serde_json::{Map, Value, json};
 
 fn light_value(state: &LightState) -> Value {
     serde_json::to_value(state).expect("serialize light state")
@@ -809,5 +814,523 @@ fn transition_duration_cap_is_enforced_for_dynamics_and_scene_recall() {
             .with_duration(MAX_TRANSITION_DURATION_MS + 1)
             .validate(),
         "6000000",
+    );
+}
+
+
+fn map_value(value: Value) -> Map<String, Value> {
+    value.as_object().expect("object").clone()
+}
+
+#[test]
+fn smart_scene_requests_validate_structure_and_serialize() {
+    let valid = json!({
+        "metadata": {"name": "Ramp"},
+        "group": {"rid": "room-1", "rtype": "room"},
+        "week_timeslots": [{
+            "recurrence": ["monday", "wednesday"],
+            "timeslots": [{
+                "start_time": {"kind": "time", "time": {"hour": 7, "minute": 0, "second": 0}},
+                "target": {"rid": "scene-1", "rtype": "scene"}
+            }]
+        }],
+        "transition_duration": 600000,
+        "recall": {"action": "activate"}
+    });
+    let request: SmartSceneCreate =
+        serde_json::from_value(valid.clone()).expect("smart scene create");
+    request.validate().expect("valid smart scene create");
+    let serialized = serde_json::to_value(&request).expect("serialize smart scene create");
+    assert_eq!(serialized["metadata"]["name"], "Ramp");
+    assert_eq!(serialized["group"]["rtype"], "room");
+    assert_eq!(serialized["week_timeslots"][0]["recurrence"][0], "monday");
+    assert_eq!(serialized["recall"]["action"], "activate");
+    assert_eq!(serialized["transition_duration"], 600000);
+    assert!(serialized.get("state").is_none());
+    assert_eq!(request.metadata().name(), Some("Ramp"));
+    assert_eq!(request.group().rtype(), "room");
+    assert_eq!(request.week_timeslots().len(), 1);
+    assert_eq!(request.transition_duration(), Some(600000));
+    assert!(request.recall().is_some());
+
+    let mut missing_name = valid.clone();
+    missing_name["metadata"]
+        .as_object_mut()
+        .expect("metadata")
+        .remove("name");
+    let mut empty_name = valid.clone();
+    empty_name["metadata"]["name"] = json!("   ");
+    let mut long_name = valid.clone();
+    long_name["metadata"]["name"] = json!("a".repeat(MAX_RESOURCE_NAME_LEN + 1));
+    let mut wrong_group = valid.clone();
+    wrong_group["group"]["rtype"] = json!("light");
+    let mut empty_week = valid.clone();
+    empty_week["week_timeslots"] = json!([]);
+    let mut empty_recurrence = valid.clone();
+    empty_recurrence["week_timeslots"][0]["recurrence"] = json!([]);
+    let mut repeated_recurrence = valid.clone();
+    repeated_recurrence["week_timeslots"][0]["recurrence"] = json!(["monday", "monday"]);
+    let mut empty_timeslots = valid.clone();
+    empty_timeslots["week_timeslots"][0]["timeslots"] = json!([]);
+    let mut missing_time_object = valid.clone();
+    missing_time_object["week_timeslots"][0]["timeslots"][0]["start_time"] = json!({"kind": "time"});
+    let mut missing_minute = valid.clone();
+    missing_minute["week_timeslots"][0]["timeslots"][0]["start_time"]["time"] = json!({"hour": 7});
+    let mut bad_hour = valid.clone();
+    bad_hour["week_timeslots"][0]["timeslots"][0]["start_time"]["time"]["hour"] = json!(24);
+    let mut bad_minute = valid.clone();
+    bad_minute["week_timeslots"][0]["timeslots"][0]["start_time"]["time"]["minute"] = json!(60);
+    let mut bad_second = valid.clone();
+    bad_second["week_timeslots"][0]["timeslots"][0]["start_time"]["time"]["second"] = json!(60);
+    let mut sunrise_with_time = valid.clone();
+    sunrise_with_time["week_timeslots"][0]["timeslots"][0]["start_time"] =
+        json!({"kind": "sunrise", "time": {"hour": 7, "minute": 0}});
+    let mut wrong_target = valid.clone();
+    wrong_target["week_timeslots"][0]["timeslots"][0]["target"]["rtype"] = json!("light");
+    let mut over_cap = valid.clone();
+    over_cap["transition_duration"] = json!(MAX_TRANSITION_DURATION_MS + 1);
+
+    let cases = vec![
+        ("metadata.name", missing_name),
+        ("metadata.name", empty_name),
+        ("metadata.name", long_name),
+        ("group rtype", wrong_group),
+        ("week_timeslots", empty_week),
+        ("recurrence", empty_recurrence),
+        ("repeat", repeated_recurrence),
+        ("timeslots", empty_timeslots),
+        ("time object", missing_time_object),
+        ("hour and minute", missing_minute),
+        ("hour must be at most 23", bad_hour),
+        ("minute must be at most 59", bad_minute),
+        ("second must be at most 59", bad_second),
+        ("must be omitted", sunrise_with_time),
+        ("target rtype", wrong_target),
+        ("6000000", over_cap),
+    ];
+    for (needle, value) in cases {
+        let request: SmartSceneCreate =
+            serde_json::from_value(value).expect("decode invalid smart scene");
+        assert_validation(request.validate(), needle);
+    }
+
+    let mut unknown_state = valid.clone();
+    unknown_state["state"] = json!("active");
+    assert!(serde_json::from_value::<SmartSceneCreate>(unknown_state).is_err());
+    let mut bad_kind = valid.clone();
+    bad_kind["week_timeslots"][0]["timeslots"][0]["start_time"]["kind"] = json!("dawn");
+    assert!(serde_json::from_value::<SmartSceneCreate>(bad_kind).is_err());
+    let mut bad_day = valid.clone();
+    bad_day["week_timeslots"][0]["recurrence"] = json!(["funday"]);
+    assert!(serde_json::from_value::<SmartSceneCreate>(bad_day).is_err());
+    let mut bad_recall = valid.clone();
+    bad_recall["recall"]["action"] = json!("start");
+    assert!(serde_json::from_value::<SmartSceneCreate>(bad_recall).is_err());
+
+    let update: SmartSceneUpdate =
+        serde_json::from_value(json!({"transition_duration": 420000})).expect("update");
+    update.validate().expect("valid update");
+    assert_eq!(
+        serde_json::to_value(&update).expect("serialize update"),
+        json!({"transition_duration": 420000})
+    );
+    assert_eq!(update.transition_duration(), Some(420000));
+
+    let empty_update: SmartSceneUpdate =
+        serde_json::from_value(json!({})).expect("empty update");
+    assert_validation(empty_update.validate(), "at least one field");
+    let bad_update: SmartSceneUpdate =
+        serde_json::from_value(json!({"metadata": {"name": ""}})).expect("bad update");
+    assert_validation(bad_update.validate(), "metadata.name");
+    let bad_update_week: SmartSceneUpdate =
+        serde_json::from_value(json!({"week_timeslots": []})).expect("bad week update");
+    assert_validation(bad_update_week.validate(), "week_timeslots");
+    let recall_update: SmartSceneUpdate =
+        serde_json::from_value(json!({"recall": {"action": "deactivate"}})).expect("recall update");
+    recall_update.validate().expect("valid recall update");
+    assert!(serde_json::from_value::<SmartSceneUpdate>(json!({"state": "active"})).is_err());
+    assert!(serde_json::from_value::<SmartSceneUpdate>(json!({"group": {"rid": "room-1", "rtype": "room"}})).is_err());
+}
+
+#[test]
+fn scene_create_validates_name_group_actions_and_speed() {
+    let valid = json!({
+        "metadata": {"name": "Evening"},
+        "group": {"rid": "zone-1", "rtype": "zone"},
+        "actions": [
+            {
+                "target": {"rid": "light-1", "rtype": "light"},
+                "action": {"on": {"on": true}, "dimming": {"brightness": 40.0}}
+            },
+            {
+                "target": {"rid": "light-2", "rtype": "light"},
+                "action": {"color_temperature": {"mirek": 300}, "dynamics": {"duration": 6000000}}
+            }
+        ],
+        "speed": 0.5,
+        "auto_dynamic": true
+    });
+    let request: SceneCreate = serde_json::from_value(valid.clone()).expect("scene create");
+    request.validate().expect("valid scene create");
+    let serialized = serde_json::to_value(&request).expect("serialize scene create");
+    assert_eq!(serialized["metadata"]["name"], "Evening");
+    assert_eq!(serialized["group"]["rtype"], "zone");
+    assert_eq!(serialized["actions"].as_array().expect("actions").len(), 2);
+    assert!(serialized["actions"][0]["action"].get("color").is_none());
+    assert_eq!(serialized["speed"], 0.5);
+    assert_eq!(serialized["auto_dynamic"], true);
+    assert_eq!(request.metadata().name(), Some("Evening"));
+    assert_eq!(request.actions().len(), 2);
+    assert_eq!(request.speed(), Some(0.5));
+
+    let mut missing_name = valid.clone();
+    missing_name["metadata"]
+        .as_object_mut()
+        .expect("metadata")
+        .remove("name");
+    let mut wrong_group = valid.clone();
+    wrong_group["group"]["rtype"] = json!("light");
+    let mut wrong_target = valid.clone();
+    wrong_target["actions"][0]["target"]["rtype"] = json!("room");
+    let mut empty_action = valid.clone();
+    empty_action["actions"][0]["action"] = json!({});
+    let mut mutually_exclusive = valid.clone();
+    mutually_exclusive["actions"][0]["action"]["color"] = json!({"xy": {"x": 0.3, "y": 0.3}});
+    mutually_exclusive["actions"][0]["action"]["color_temperature"] = json!({"mirek": 300});
+    let mut bad_brightness = valid.clone();
+    bad_brightness["actions"][0]["action"]["dimming"]["brightness"] = json!(101.0);
+    let mut bad_color = valid.clone();
+    bad_color["actions"][0]["action"]["color"] = json!({"xy": {"x": 1.5, "y": 0.2}});
+    let mut bad_mirek = valid.clone();
+    bad_mirek["actions"][1]["action"]["color_temperature"]["mirek"] = json!(100);
+    let mut bad_gradient = valid.clone();
+    bad_gradient["actions"][0]["action"]["gradient"] =
+        json!({"points": [{"color": {"xy": {"x": 0.1, "y": 0.2}}}]});
+    let mut dynamics_speed = valid.clone();
+    dynamics_speed["actions"][1]["action"]["dynamics"] = json!({"speed": 0.5});
+    let mut dynamics_over_cap = valid.clone();
+    dynamics_over_cap["actions"][1]["action"]["dynamics"] =
+        json!({"duration": MAX_TRANSITION_DURATION_MS + 1});
+    let mut bad_speed_high = valid.clone();
+    bad_speed_high["speed"] = json!(1.1);
+    let mut bad_speed_low = valid.clone();
+    bad_speed_low["speed"] = json!(-0.1);
+
+    let cases = vec![
+        ("metadata.name", missing_name),
+        ("scene group rtype", wrong_group),
+        ("scene action target rtype", wrong_target),
+        ("at least one field", empty_action),
+        ("mutually exclusive", mutually_exclusive),
+        ("dimming brightness", bad_brightness),
+        ("color xy.x", bad_color),
+        ("color_temperature mirek", bad_mirek),
+        ("gradient points", bad_gradient),
+        ("supports duration only", dynamics_speed),
+        ("6000000", dynamics_over_cap),
+        ("scene speed", bad_speed_high),
+        ("scene speed", bad_speed_low),
+    ];
+    for (needle, value) in cases {
+        let request: SceneCreate = serde_json::from_value(value).expect("decode invalid scene");
+        assert_validation(request.validate(), needle);
+    }
+    let mut unknown_action_field = valid.clone();
+    unknown_action_field["actions"][0]["action"]["dimming_delta"] =
+        json!({"action": "up"});
+    assert!(serde_json::from_value::<SceneCreate>(unknown_action_field).is_err());
+}
+
+#[test]
+fn behavior_instance_requests_enforce_required_fields_and_metadata() {
+    let valid = json!({
+        "script_id": "script-1",
+        "enabled": true,
+        "configuration": {"where": []},
+        "metadata": {"name": "Wake"}
+    });
+    let request: BehaviorInstanceCreate =
+        serde_json::from_value(valid).expect("behavior instance create");
+    request.validate().expect("valid behavior instance create");
+    assert_eq!(request.script_id().as_str(), "script-1");
+    assert!(request.enabled());
+    assert!(request.configuration().contains_key("where"));
+    assert_eq!(
+        request.metadata().and_then(|metadata| metadata.name()),
+        Some("Wake")
+    );
+    let serialized = serde_json::to_value(&request).expect("serialize behavior instance create");
+    assert_eq!(serialized["script_id"], "script-1");
+    assert_eq!(serialized["enabled"], true);
+    assert_eq!(serialized["configuration"]["where"], json!([]));
+
+    assert!(serde_json::from_value::<BehaviorInstanceCreate>(
+        json!({"enabled": true, "configuration": {}})
+    )
+    .expect_err("missing script_id")
+    .to_string()
+    .contains("missing field `script_id`"));
+    assert!(serde_json::from_value::<BehaviorInstanceCreate>(
+        json!({"script_id": "script-1", "configuration": {}})
+    )
+    .expect_err("missing enabled")
+    .to_string()
+    .contains("missing field `enabled`"));
+    assert!(serde_json::from_value::<BehaviorInstanceCreate>(
+        json!({"script_id": "script-1", "enabled": true})
+    )
+    .expect_err("missing configuration")
+    .to_string()
+    .contains("missing field `configuration`"));
+    assert!(serde_json::from_value::<BehaviorInstanceCreate>(
+        json!({"script_id": "script-1", "enabled": "yes", "configuration": {}})
+    )
+    .is_err());
+    assert!(serde_json::from_value::<BehaviorInstanceCreate>(
+        json!({"script_id": "script-1", "enabled": true, "configuration": []})
+    )
+    .is_err());
+    assert!(serde_json::from_value::<BehaviorInstanceCreate>(
+        json!({"script_id": "script-1", "enabled": true, "configuration": {}, "state": {}})
+    )
+    .is_err());
+
+    for metadata in [json!({}), json!({"name": ""}), json!({"name": "a".repeat(MAX_RESOURCE_NAME_LEN + 1)})] {
+        let request: BehaviorInstanceCreate = serde_json::from_value(json!({
+            "script_id": "script-1",
+            "enabled": true,
+            "configuration": {},
+            "metadata": metadata
+        }))
+        .expect("behavior instance create with metadata");
+        assert_validation(request.validate(), "metadata.name");
+    }
+
+    let empty_update: BehaviorInstanceUpdate =
+        serde_json::from_value(json!({})).expect("empty update");
+    assert_validation(empty_update.validate(), "at least one field");
+    let update: BehaviorInstanceUpdate =
+        serde_json::from_value(json!({"enabled": false})).expect("update");
+    update.validate().expect("valid update");
+    assert_eq!(update.enabled(), Some(false));
+    let config_update: BehaviorInstanceUpdate =
+        serde_json::from_value(json!({"configuration": {"where": []}})).expect("config update");
+    config_update.validate().expect("valid config update");
+    assert!(config_update.configuration().is_some());
+    let bad_update: BehaviorInstanceUpdate =
+        serde_json::from_value(json!({"metadata": {"name": ""}})).expect("bad update");
+    assert_validation(bad_update.validate(), "metadata.name");
+    assert!(serde_json::from_value::<BehaviorInstanceUpdate>(json!({"script_id": "script-1"})).is_err());
+}
+
+#[test]
+fn configuration_schema_subset_validator_handles_supported_constructs() {
+    let schema = map_value(json!({
+        "type": "object",
+        "required": ["name", "mode"],
+        "properties": {
+            "name": {"type": "string"},
+            "mode": {"type": "string", "enum": ["wakeup", "sleep"]},
+            "count": {"type": "integer"},
+            "ratio": {"type": "number"},
+            "enabled": {"type": "boolean"},
+            "flags": {"type": "array", "items": {"type": "boolean"}},
+            "nested": {
+                "type": "object",
+                "required": ["x"],
+                "properties": {"x": {"type": "number"}},
+                "additionalProperties": false
+            }
+        },
+        "additionalProperties": false
+    }));
+
+    let valid = map_value(json!({
+        "name": "Wake",
+        "mode": "wakeup",
+        "count": 2,
+        "ratio": 1.5,
+        "enabled": true,
+        "flags": [true, false],
+        "nested": {"x": 0.5}
+    }));
+    assert_eq!(
+        validate_behavior_configuration(&schema, &valid),
+        ConfigurationValidation::Valid
+    );
+
+    let missing = map_value(json!({"mode": "wakeup"}));
+    match validate_behavior_configuration(&schema, &missing) {
+        ConfigurationValidation::Invalid(errors) => {
+            assert!(errors.iter().any(|error| error.contains("configuration.name is required")));
+        }
+        other => panic!("expected invalid, got {other:?}"),
+    }
+
+    let invalid = map_value(json!({
+        "name": "Wake",
+        "mode": "sleep",
+        "count": "2",
+        "ratio": 1.5,
+        "enabled": true,
+        "flags": [true, 1],
+        "nested": {"x": 0.5, "extra": 1},
+        "extra": "nope"
+    }));
+    match validate_behavior_configuration(&schema, &invalid) {
+        ConfigurationValidation::Invalid(errors) => {
+            assert!(errors
+                .iter()
+                .any(|error| error.contains("configuration.count must be an integer")));
+            assert!(errors
+                .iter()
+                .any(|error| error.contains("configuration.flags[1] must be a boolean")));
+            assert!(errors
+                .iter()
+                .any(|error| error.contains("configuration.nested.extra is not allowed")));
+            assert!(errors
+                .iter()
+                .any(|error| error.contains("configuration.extra is not allowed")));
+        }
+        other => panic!("expected invalid, got {other:?}"),
+    }
+
+    let bad_enum = map_value(json!({"name": "Wake", "mode": "nap"}));
+    match validate_behavior_configuration(&schema, &bad_enum) {
+        ConfigurationValidation::Invalid(errors) => {
+            assert!(errors
+                .iter()
+                .any(|error| error.contains("configuration.mode must be one of the allowed values")));
+        }
+        other => panic!("expected invalid, got {other:?}"),
+    }
+
+    let extra_schema = map_value(json!({
+        "type": "object",
+        "additionalProperties": {"type": "string"}
+    }));
+    assert_eq!(
+        validate_behavior_configuration(&extra_schema, &map_value(json!({"a": "x", "b": "y"}))),
+        ConfigurationValidation::Valid
+    );
+    match validate_behavior_configuration(&extra_schema, &map_value(json!({"a": 1}))) {
+        ConfigurationValidation::Invalid(errors) => {
+            assert!(errors
+                .iter()
+                .any(|error| error.contains("configuration.a must be a string")));
+        }
+        other => panic!("expected invalid, got {other:?}"),
+    }
+
+    let closed = map_value(json!({"type": "object", "additionalProperties": false}));
+    assert_eq!(
+        validate_behavior_configuration(&closed, &Map::new()),
+        ConfigurationValidation::Valid
+    );
+    match validate_behavior_configuration(&closed, &map_value(json!({"x": 1}))) {
+        ConfigurationValidation::Invalid(errors) => {
+            assert!(errors
+                .iter()
+                .any(|error| error.contains("configuration.x is not allowed")));
+        }
+        other => panic!("expected invalid, got {other:?}"),
+    }
+
+    let string_schema = map_value(json!({"type": "string"}));
+    match validate_behavior_configuration(&string_schema, &Map::new()) {
+        ConfigurationValidation::Invalid(errors) => {
+            assert!(errors
+                .iter()
+                .any(|error| error.contains("configuration must be a string")));
+        }
+        other => panic!("expected invalid, got {other:?}"),
+    }
+
+    let annotations = map_value(json!({
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "$id": "wakeup",
+        "title": "Wake up",
+        "description": "Wake up configuration",
+        "type": "object",
+        "properties": {"minutes": {"type": "integer", "default": 20}},
+        "examples": [{"minutes": 20}]
+    }));
+    assert_eq!(
+        validate_behavior_configuration(&annotations, &map_value(json!({"minutes": 10}))),
+        ConfigurationValidation::Valid
+    );
+}
+
+#[test]
+fn configuration_schema_subset_validator_bounds_and_unsupported_constructs() {
+    let compatible = map_value(json!({"type": "object"}));
+    let unsupported_schemas = vec![
+        json!({"type": "object", "properties": {"x": {"oneOf": [{"type": "string"}]}}}),
+        json!({"type": "object", "properties": {"x": {"type": "string", "minimum": 1}}}),
+        json!({"type": "object", "properties": {"x": {"$ref": "#/x"}}}),
+        json!({"type": "object", "properties": []}),
+        json!({"type": "object", "required": "name"}),
+        json!({"type": "object", "required": [1]}),
+        json!({"type": "object", "enum": "yes"}),
+        json!({"type": "object", "items": true}),
+        json!({"type": "object", "additionalProperties": 1}),
+        json!({"type": ["object", "null"]}),
+        json!({"type": "date"}),
+        json!({"type": "object", "properties": {"x": true}}),
+    ];
+    for schema in unsupported_schemas {
+        let schema = map_value(schema);
+        match validate_behavior_configuration(&schema, &Map::new()) {
+            ConfigurationValidation::Unsupported(_) => {}
+            other => panic!("expected unsupported, got {other:?}"),
+        }
+    }
+
+    let mut deep_schema = json!({"type": "string"});
+    for _ in 0..(MAX_CONFIGURATION_SCHEMA_DEPTH + 2) {
+        deep_schema = json!({"type": "object", "properties": {"nested": deep_schema}});
+    }
+    match validate_behavior_configuration(&map_value(deep_schema), &Map::new()) {
+        ConfigurationValidation::Unsupported(reason) => assert!(reason.contains("nesting")),
+        other => panic!("expected unsupported depth, got {other:?}"),
+    }
+
+    let mut wide = Map::new();
+    for index in 0..1100 {
+        wide.insert(format!("field{index}"), json!({"type": "string"}));
+    }
+    let wide_schema = map_value(json!({"type": "object", "properties": wide}));
+    match validate_behavior_configuration(&wide_schema, &Map::new()) {
+        ConfigurationValidation::Unsupported(reason) => assert!(reason.contains("too large")),
+        other => panic!("expected unsupported size, got {other:?}"),
+    }
+
+    let mut many_errors_schema = Map::new();
+    let mut many_errors_config = Map::new();
+    for index in 0..20 {
+        many_errors_schema.insert(format!("field{index}"), json!({"type": "string"}));
+        many_errors_config.insert(format!("field{index}"), json!(index));
+    }
+    let many_errors_schema = map_value(json!({
+        "type": "object",
+        "properties": many_errors_schema
+    }));
+    match validate_behavior_configuration(&many_errors_schema, &many_errors_config) {
+        ConfigurationValidation::Invalid(errors) => {
+            assert_eq!(errors.len(), MAX_CONFIGURATION_ERRORS);
+        }
+        other => panic!("expected invalid, got {other:?}"),
+    }
+
+    let array_schema = map_value(json!({"type": "object", "properties": {"list": {"type": "array", "items": {"type": "string"}}}}));
+    let huge_list = json!({"list": (0..5000).collect::<Vec<u32>>()});
+    match validate_behavior_configuration(&array_schema, &map_value(huge_list)) {
+        ConfigurationValidation::Unsupported(reason) => assert!(reason.contains("too large")),
+        other => panic!("expected unsupported steps, got {other:?}"),
+    }
+
+    assert_eq!(
+        validate_behavior_configuration(&compatible, &Map::new()),
+        ConfigurationValidation::Valid
     );
 }

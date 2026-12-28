@@ -14,6 +14,7 @@ rust_library(
         "src/models.rs",
         "src/mutations.rs",
         "src/resources.rs",
+        "src/scheduling.rs",
         "src/ssdp.rs",
         "src/state.rs",
         "src/tls.rs",

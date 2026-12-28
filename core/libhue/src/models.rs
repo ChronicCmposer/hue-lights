@@ -90,6 +90,9 @@ pub enum ResourceType {
     Zone,
     GroupedLight,
     Scene,
+    SmartScene,
+    BehaviorInstance,
+    BehaviorScript,
 }
 
 impl ResourceType {
@@ -101,6 +104,9 @@ impl ResourceType {
             Self::Zone => "zone",
             Self::GroupedLight => "grouped_light",
             Self::Scene => "scene",
+            Self::SmartScene => "smart_scene",
+            Self::BehaviorInstance => "behavior_instance",
+            Self::BehaviorScript => "behavior_script",
         }
     }
 }

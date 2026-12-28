@@ -672,3 +672,13 @@ Checked: Phase P2 diff (`core/tools/src/schema.rs`, `core/tools/src/backend.rs`,
 
 No defects found.
 Checked: Phase P3 diff (`core/harness/src/backend.rs`, `core/harness/tests/backend_test.rs`) against the code-review layers and loaded philosophy: rejected envelope writes surface as rejected/partial target results with bridge diagnostics, pre-write and post-write observed state, changed_fields, no rollback, and no transition timing; `partial` only when at least one requested field changed in the refreshed post-write live state; bounded post-write observed refresh after rejected writes, `verify: false`, unconfirmed timeouts, and accepted-but-unverified scene recall; out-of-cap durations fail pre-flight before any PUT or state change with zero PUT metric and no later transition timing; accepted 6,000,000 ms transition timing and flat default verification cap; obsolete advisory-success tests updated to the rejected-write contract (no test weakened without documented behavior change); comment-free Rust sources; ownership/modes `999:992`/`0660`; clean `git diff --check`. `bazel build //core/harness:harness_lib --jobs=1` passed and `bazel test //core/harness:backend_test //core/harness:store_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 4/4; no open Critical or High defect.
+
+## Phase P4 — libhue scheduling and diagnostic resource APIs with validation — 2026-12-28
+
+### P4-01
+- Severity: Low
+- Category: Plan / verification command
+- Status: fixed
+- Evidence: Running the Phase P4.6 command `bazel build //core/libhue/libhue --jobs=1` failed with `no such package 'core/libhue/libhue': BUILD file not found`; the repository package target is `//core/libhue:libhue`, which built successfully.
+- Description: The Phase P4.6 verification command named a non-existent Bazel package path for the libhue library target.
+- Resolution or next step: Corrected P4.6 in both synchronized plan copies to `bazel build //core/libhue:libhue --jobs=1` and ran the canonical target plus the required P4.6 tests successfully. No code defects were found in the Phase P4 review; no open Critical or High defect remains.

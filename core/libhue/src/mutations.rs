@@ -1,9 +1,14 @@
 use serde::Serialize;
+use serde_json::{Map, Value};
 
 use crate::client::HueClient;
-use crate::error::HueError;
+use crate::error::{ErrorCategory, HueError};
 use crate::models::{ResourceEnvelope, ResourceId, ResourceIdentifier, ResourceType};
 use crate::resources::{decode_envelope, map_not_found};
+use crate::scheduling::{
+    BehaviorInstanceCreate, BehaviorInstanceUpdate, ConfigurationValidation, SceneCreate,
+    SmartSceneCreate, SmartSceneUpdate, validate_behavior_configuration,
+};
 use crate::state::{GroupedLightState, LightState, SceneRecall};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -115,26 +120,156 @@ impl HueClient {
             *recall,
         ))
     }
+
+    pub async fn create_smart_scene(
+        &self,
+        request: &SmartSceneCreate,
+    ) -> Result<ResourceId, HueError> {
+        request.validate()?;
+        send_create(
+            self,
+            "/clip/v2/resource/smart_scene",
+            "smart scene create",
+            "smart_scene",
+            request,
+        )
+        .await
+    }
+
+    pub async fn update_smart_scene(
+        &self,
+        id: &ResourceId,
+        request: &SmartSceneUpdate,
+    ) -> Result<(), HueError> {
+        request.validate()?;
+        let path = format!("/clip/v2/resource/smart_scene/{}", id.as_str());
+        let what = format!("smart scene {id}");
+        send_mutation(self, &path, &what, id, "smart_scene", request).await
+    }
+
+    pub async fn delete_smart_scene(&self, id: &ResourceId) -> Result<(), HueError> {
+        let path = format!("/clip/v2/resource/smart_scene/{}", id.as_str());
+        let what = format!("smart scene {id}");
+        send_delete(self, &path, &what, id, "smart_scene").await
+    }
+
+    pub async fn create_behavior_instance(
+        &self,
+        request: &BehaviorInstanceCreate,
+    ) -> Result<ResourceId, HueError> {
+        request.validate()?;
+        self.validate_configuration_for_script(request.script_id(), request.configuration())
+            .await?;
+        send_create(
+            self,
+            "/clip/v2/resource/behavior_instance",
+            "behavior instance create",
+            "behavior_instance",
+            request,
+        )
+        .await
+    }
+
+    pub async fn update_behavior_instance(
+        &self,
+        id: &ResourceId,
+        request: &BehaviorInstanceUpdate,
+    ) -> Result<(), HueError> {
+        request.validate()?;
+        if let Some(configuration) = request.configuration() {
+            self.validate_configuration_for_instance(id, configuration)
+                .await?;
+        }
+        let path = format!("/clip/v2/resource/behavior_instance/{}", id.as_str());
+        let what = format!("behavior instance {id}");
+        send_mutation(self, &path, &what, id, "behavior_instance", request).await
+    }
+
+    pub async fn delete_behavior_instance(&self, id: &ResourceId) -> Result<(), HueError> {
+        let path = format!("/clip/v2/resource/behavior_instance/{}", id.as_str());
+        let what = format!("behavior instance {id}");
+        send_delete(self, &path, &what, id, "behavior_instance").await
+    }
+
+    pub async fn create_scene(&self, request: &SceneCreate) -> Result<ResourceId, HueError> {
+        request.validate()?;
+        send_create(
+            self,
+            "/clip/v2/resource/scene",
+            "scene create",
+            "scene",
+            request,
+        )
+        .await
+    }
+
+    pub async fn delete_scene(&self, id: &ResourceId) -> Result<(), HueError> {
+        let path = format!("/clip/v2/resource/scene/{}", id.as_str());
+        let what = format!("scene {id}");
+        send_delete(self, &path, &what, id, "scene").await
+    }
+
+    async fn validate_configuration_for_script(
+        &self,
+        script_id: &ResourceId,
+        configuration: &Map<String, Value>,
+    ) -> Result<(), HueError> {
+        match self.get_behavior_script(script_id).await {
+            Ok(script) => match script.configuration_schema() {
+                Some(schema) => match validate_behavior_configuration(schema, configuration) {
+                    ConfigurationValidation::Valid
+                    | ConfigurationValidation::Unsupported(_) => Ok(()),
+                    ConfigurationValidation::Invalid(errors) => {
+                        Err(HueError::validation(self.redact(&format!(
+                            "behavior configuration does not match script schema: {}",
+                            errors.join("; ")
+                        ))))
+                    }
+                },
+                None => Ok(()),
+            },
+            Err(error) if error.category() == ErrorCategory::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn validate_configuration_for_instance(
+        &self,
+        id: &ResourceId,
+        configuration: &Map<String, Value>,
+    ) -> Result<(), HueError> {
+        match self.get_behavior_instance(id).await {
+            Ok(instance) => match instance.script_id().cloned() {
+                Some(script_id) => {
+                    self.validate_configuration_for_script(&script_id, configuration)
+                        .await
+                }
+                None => Ok(()),
+            },
+            Err(error) if error.category() == ErrorCategory::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
 }
 
-async fn send_mutation<B: Serialize>(
+fn encode_command_body<B: Serialize>(
     client: &HueClient,
-    path: &str,
     what: &str,
-    target_id: &ResourceId,
-    target_type: &str,
     body: &B,
-) -> Result<(), HueError> {
-    let what = client.redact(what);
-    let encoded = serde_json::to_string(body).map_err(|error| {
+) -> Result<String, HueError> {
+    serde_json::to_string(body).map_err(|error| {
         HueError::validation(client.redact(&format!("failed to encode {what}: {error}")))
-    })?;
-    let response = client
-        .put(path, &encoded)
-        .await
-        .map_err(|error| map_not_found(error, &what))?;
-    let envelope: ResourceEnvelope<ResourceIdentifier> =
-        decode_envelope(client, response.body(), &what)?;
+    })
+}
+
+fn confirm_command_response(
+    client: &HueClient,
+    body: &str,
+    what: &str,
+    target_id: Option<&ResourceId>,
+    target_type: &str,
+) -> Result<ResourceId, HueError> {
+    let envelope: ResourceEnvelope<ResourceIdentifier> = decode_envelope(client, body, what)?;
     let diagnostics: Vec<String> = envelope
         .errors()
         .iter()
@@ -149,14 +284,78 @@ async fn send_mutation<B: Serialize>(
             diagnostics,
         ));
     }
-    let confirmed = envelope
-        .data()
-        .iter()
-        .any(|identifier| identifier.rid() == target_id && identifier.rtype() == target_type);
-    if !confirmed {
-        return Err(HueError::protocol(client.redact(&format!(
+    let confirmed = envelope.data().iter().find(|identifier| {
+        identifier.rtype() == target_type
+            && target_id
+                .map(|id| identifier.rid() == id)
+                .unwrap_or(true)
+    });
+    match confirmed {
+        Some(identifier) => Ok(identifier.rid().clone()),
+        None => Err(HueError::protocol(client.redact(&format!(
             "{what} command response did not confirm the target resource"
-        ))));
+        )))),
     }
+}
+
+async fn send_mutation<B: Serialize>(
+    client: &HueClient,
+    path: &str,
+    what: &str,
+    target_id: &ResourceId,
+    target_type: &str,
+    body: &B,
+) -> Result<(), HueError> {
+    let what = client.redact(what);
+    let encoded = encode_command_body(client, &what, body)?;
+    let response = client
+        .put(path, &encoded)
+        .await
+        .map_err(|error| map_not_found(error, &what))?;
+    confirm_command_response(
+        client,
+        response.body(),
+        &what,
+        Some(target_id),
+        target_type,
+    )?;
+    Ok(())
+}
+
+async fn send_create<B: Serialize>(
+    client: &HueClient,
+    path: &str,
+    what: &str,
+    target_type: &str,
+    body: &B,
+) -> Result<ResourceId, HueError> {
+    let what = client.redact(what);
+    let encoded = encode_command_body(client, &what, body)?;
+    let response = client
+        .post(path, &encoded)
+        .await
+        .map_err(|error| map_not_found(error, &what))?;
+    confirm_command_response(client, response.body(), &what, None, target_type)
+}
+
+async fn send_delete(
+    client: &HueClient,
+    path: &str,
+    what: &str,
+    target_id: &ResourceId,
+    target_type: &str,
+) -> Result<(), HueError> {
+    let what = client.redact(what);
+    let response = client
+        .delete(path)
+        .await
+        .map_err(|error| map_not_found(error, &what))?;
+    confirm_command_response(
+        client,
+        response.body(),
+        &what,
+        Some(target_id),
+        target_type,
+    )?;
     Ok(())
 }

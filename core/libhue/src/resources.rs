@@ -12,6 +12,9 @@ use crate::models::{
     ResourceId, ResourceIdentifier, ResourceModel, ResourceType, RoomResource, SceneResource,
     ZoneResource,
 };
+use crate::scheduling::{
+    BehaviorInstanceResource, BehaviorScriptResource, SmartSceneResource,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -30,6 +33,51 @@ impl GroupKind {
 }
 
 impl fmt::Display for GroupKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticResourceType {
+    Device,
+    ZigbeeConnectivity,
+    DevicePower,
+    DeviceSoftwareUpdate,
+}
+
+impl DiagnosticResourceType {
+    pub const ALL: [Self; 4] = [
+        Self::Device,
+        Self::ZigbeeConnectivity,
+        Self::DevicePower,
+        Self::DeviceSoftwareUpdate,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Device => "device",
+            Self::ZigbeeConnectivity => "zigbee_connectivity",
+            Self::DevicePower => "device_power",
+            Self::DeviceSoftwareUpdate => "device_software_update",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, HueError> {
+        match value {
+            "device" => Ok(Self::Device),
+            "zigbee_connectivity" => Ok(Self::ZigbeeConnectivity),
+            "device_power" => Ok(Self::DevicePower),
+            "device_software_update" => Ok(Self::DeviceSoftwareUpdate),
+            _ => Err(HueError::validation(
+                "diagnostic resource type must be one of device, zigbee_connectivity, device_power, device_software_update",
+            )),
+        }
+    }
+}
+
+impl fmt::Display for DiagnosticResourceType {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
     }
@@ -118,6 +166,66 @@ where
     data.into_iter()
         .next()
         .ok_or_else(|| HueError::not_found(format!("{what} was not found")))
+}
+
+async fn fetch_event_list(
+    client: &HueClient,
+    path: &str,
+    what: &str,
+    expected_type: &str,
+) -> Result<Vec<EventResource>, HueError> {
+    let what = client.redact(what);
+    let response = client
+        .get(path)
+        .await
+        .map_err(|error| map_not_found(error, &what))?;
+    let envelope: ResourceEnvelope<EventResource> =
+        decode_envelope(client, response.body(), &what)?;
+    map_envelope_errors(client, envelope.errors(), &what)?;
+    let data = envelope.into_data();
+    for item in &data {
+        if item.resource_type() != expected_type {
+            return Err(HueError::protocol(format!(
+                "{what} response contained unexpected resource type {}",
+                item.resource_type()
+            )));
+        }
+    }
+    Ok(data)
+}
+
+async fn fetch_event_resource(
+    client: &HueClient,
+    path: &str,
+    what: &str,
+    expected_type: &str,
+    expected_id: &ResourceId,
+) -> Result<EventResource, HueError> {
+    let what = client.redact(what);
+    let response = client
+        .get(path)
+        .await
+        .map_err(|error| map_not_found(error, &what))?;
+    let envelope: ResourceEnvelope<EventResource> =
+        decode_envelope(client, response.body(), &what)?;
+    map_envelope_errors(client, envelope.errors(), &what)?;
+    let data = envelope.into_data();
+    if data.len() != 1 {
+        return Err(HueError::protocol(format!(
+            "{what} response contained {} resources",
+            data.len()
+        )));
+    }
+    let resource = data
+        .into_iter()
+        .next()
+        .ok_or_else(|| HueError::not_found(format!("{what} was not found")))?;
+    if resource.resource_type() != expected_type || resource.id() != expected_id {
+        return Err(HueError::protocol(format!(
+            "{what} response did not match the requested resource"
+        )));
+    }
+    Ok(resource)
 }
 
 pub(crate) fn decode_envelope<T: DeserializeOwned>(
@@ -209,31 +317,31 @@ impl HueClient {
             resource_type.as_str(),
             id.as_str()
         );
-        let what = self.redact(&format!("{} {}", resource_type.as_str(), id.as_str()));
-        let response = self
-            .get(&path)
-            .await
-            .map_err(|error| map_not_found(error, &what))?;
-        let envelope: ResourceEnvelope<EventResource> =
-            decode_envelope(self, response.body(), &what)?;
-        map_envelope_errors(self, envelope.errors(), &what)?;
-        let data = envelope.into_data();
-        if data.len() != 1 {
-            return Err(HueError::protocol(format!(
-                "{what} response contained {} resources",
-                data.len()
-            )));
-        }
-        let resource = data
-            .into_iter()
-            .next()
-            .ok_or_else(|| HueError::not_found(format!("{what} was not found")))?;
-        if resource.resource_type() != resource_type.as_str() || resource.id() != id {
-            return Err(HueError::protocol(format!(
-                "{what} response did not match the requested resource"
-            )));
-        }
-        Ok(resource)
+        let what = format!("{} {}", resource_type.as_str(), id.as_str());
+        fetch_event_resource(self, &path, &what, resource_type.as_str(), id).await
+    }
+
+    pub async fn list_diagnostic_resources(
+        &self,
+        resource_type: DiagnosticResourceType,
+    ) -> Result<Vec<EventResource>, HueError> {
+        let path = format!("/clip/v2/resource/{}", resource_type.as_str());
+        let what = format!("{} list", resource_type.as_str());
+        fetch_event_list(self, &path, &what, resource_type.as_str()).await
+    }
+
+    pub async fn get_diagnostic_resource(
+        &self,
+        resource_type: DiagnosticResourceType,
+        id: &ResourceId,
+    ) -> Result<EventResource, HueError> {
+        let path = format!(
+            "/clip/v2/resource/{}/{}",
+            resource_type.as_str(),
+            id.as_str()
+        );
+        let what = format!("{} {}", resource_type.as_str(), id.as_str());
+        fetch_event_resource(self, &path, &what, resource_type.as_str(), id).await
     }
 
     pub async fn bridge_info(&self) -> Result<BridgeResource, HueError> {
@@ -268,6 +376,53 @@ impl HueClient {
 
     pub async fn list_scenes(&self) -> Result<Vec<SceneResource>, HueError> {
         fetch_list(self, "/clip/v2/resource/scene", "scene list").await
+    }
+
+    pub async fn list_smart_scenes(&self) -> Result<Vec<SmartSceneResource>, HueError> {
+        fetch_list(self, "/clip/v2/resource/smart_scene", "smart scene list").await
+    }
+
+    pub async fn get_smart_scene(&self, id: &ResourceId) -> Result<SmartSceneResource, HueError> {
+        let path = format!("/clip/v2/resource/smart_scene/{}", id.as_str());
+        fetch_single(self, &path, &format!("smart scene {id}")).await
+    }
+
+    pub async fn list_behavior_instances(
+        &self,
+    ) -> Result<Vec<BehaviorInstanceResource>, HueError> {
+        fetch_list(
+            self,
+            "/clip/v2/resource/behavior_instance",
+            "behavior instance list",
+        )
+        .await
+    }
+
+    pub async fn get_behavior_instance(
+        &self,
+        id: &ResourceId,
+    ) -> Result<BehaviorInstanceResource, HueError> {
+        let path = format!("/clip/v2/resource/behavior_instance/{}", id.as_str());
+        fetch_single(self, &path, &format!("behavior instance {id}")).await
+    }
+
+    pub async fn list_behavior_scripts(
+        &self,
+    ) -> Result<Vec<BehaviorScriptResource>, HueError> {
+        fetch_list(
+            self,
+            "/clip/v2/resource/behavior_script",
+            "behavior script list",
+        )
+        .await
+    }
+
+    pub async fn get_behavior_script(
+        &self,
+        id: &ResourceId,
+    ) -> Result<BehaviorScriptResource, HueError> {
+        let path = format!("/clip/v2/resource/behavior_script/{}", id.as_str());
+        fetch_single(self, &path, &format!("behavior script {id}")).await
     }
 
     pub async fn list_groups(&self) -> Result<Vec<GroupView>, HueError> {

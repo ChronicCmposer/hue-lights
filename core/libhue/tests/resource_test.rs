@@ -3,8 +3,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use libhue::{
-    BridgeEndpoint, BridgeTrustConfig, ErrorCategory, GroupKind, HueClient, HueClientOptions,
-    HttpTimeouts, ResourceId, ResourceType, RetryPolicy,
+    BridgeEndpoint, BridgeTrustConfig, DiagnosticResourceType, ErrorCategory, GroupKind,
+    HueClient, HueClientOptions, HttpTimeouts, ResourceId, ResourceType, RetryPolicy,
+    SmartSceneStartTimeKind, SmartSceneState, Weekday,
 };
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -991,6 +992,375 @@ fn list_scenes_returns_typed_scene_resources() {
         assert_eq!(requests[0].method, "GET");
         assert_eq!(requests[0].target, "/clip/v2/resource/scene");
         assert_eq!(requests[0].header("hue-application-key"), Some(APP_KEY));
+        server.stop().await;
+    });
+}
+
+
+#[test]
+fn scheduling_resource_lists_and_gets_return_typed_resources() {
+    runtime().block_on(async {
+        let smart_scene = json!({
+            "id": "smart-1",
+            "type": "smart_scene",
+            "id_v1": "/smart_scene/1",
+            "metadata": {"name": "Morning ramp"},
+            "group": {"rid": "room-1", "rtype": "room"},
+            "week_timeslots": [{
+                "recurrence": ["monday"],
+                "timeslots": [{
+                    "start_time": {"kind": "sunset"},
+                    "target": {"rid": "scene-1", "rtype": "scene"}
+                }]
+            }],
+            "transition_duration": 300000,
+            "state": "active"
+        });
+        let behavior_script = json!({
+            "id": "script-1",
+            "type": "behavior_script",
+            "metadata": {"name": "Wake up", "category": "light"},
+            "description": "Wake up gently",
+            "version": "1.0.0",
+            "configuration_schema": {"type": "object", "required": ["where"]}
+        });
+        let behavior_instance = json!({
+            "id": "instance-1",
+            "type": "behavior_instance",
+            "script_id": "script-1",
+            "enabled": true,
+            "configuration": {"where": []},
+            "metadata": {"name": "Wake"},
+            "status": "running"
+        });
+        let server = MockBridge::start(vec![
+            (
+                "/clip/v2/resource/smart_scene",
+                ok_envelope(vec![smart_scene.clone()]),
+            ),
+            (
+                "/clip/v2/resource/smart_scene/smart-1",
+                ok_envelope(vec![smart_scene.clone()]),
+            ),
+            (
+                "/clip/v2/resource/behavior_script",
+                ok_envelope(vec![behavior_script.clone()]),
+            ),
+            (
+                "/clip/v2/resource/behavior_script/script-1",
+                ok_envelope(vec![behavior_script.clone()]),
+            ),
+            (
+                "/clip/v2/resource/behavior_instance",
+                ok_envelope(vec![behavior_instance.clone()]),
+            ),
+            (
+                "/clip/v2/resource/behavior_instance/instance-1",
+                ok_envelope(vec![behavior_instance.clone()]),
+            ),
+        ])
+        .await;
+        let client = client_for(&server);
+        let smart_scenes = client.list_smart_scenes().await.expect("smart scenes");
+        assert_eq!(smart_scenes.len(), 1);
+        assert_eq!(smart_scenes[0].id().as_str(), "smart-1");
+        assert_eq!(smart_scenes[0].resource_type(), ResourceType::SmartScene);
+        assert_eq!(smart_scenes[0].metadata().name(), "Morning ramp");
+        assert_eq!(
+            smart_scenes[0].week_timeslots()[0].recurrence(),
+            &[Weekday::Monday]
+        );
+        assert_eq!(
+            smart_scenes[0].week_timeslots()[0].timeslots()[0]
+                .start_time()
+                .kind(),
+            SmartSceneStartTimeKind::Sunset
+        );
+        assert_eq!(smart_scenes[0].state(), SmartSceneState::Active);
+        assert_eq!(smart_scenes[0].transition_duration(), Some(300000));
+        let smart_scene = client
+            .get_smart_scene(&ResourceId::parse("smart-1").expect("id"))
+            .await
+            .expect("smart scene");
+        assert_eq!(smart_scene, smart_scenes[0]);
+
+        let scripts = client.list_behavior_scripts().await.expect("scripts");
+        assert_eq!(scripts.len(), 1);
+        assert_eq!(scripts[0].id().as_str(), "script-1");
+        assert_eq!(scripts[0].resource_type(), ResourceType::BehaviorScript);
+        assert_eq!(
+            scripts[0].metadata().and_then(|metadata| metadata.name()),
+            Some("Wake up")
+        );
+        assert!(scripts[0].configuration_schema().is_some());
+        let script = client
+            .get_behavior_script(&ResourceId::parse("script-1").expect("id"))
+            .await
+            .expect("script");
+        assert_eq!(script, scripts[0]);
+
+        let instances = client
+            .list_behavior_instances()
+            .await
+            .expect("instances");
+        assert_eq!(instances.len(), 1);
+        assert_eq!(instances[0].id().as_str(), "instance-1");
+        assert_eq!(instances[0].resource_type(), ResourceType::BehaviorInstance);
+        assert_eq!(
+            instances[0].script_id().map(|id| id.as_str()),
+            Some("script-1")
+        );
+        assert_eq!(instances[0].enabled(), Some(true));
+        assert_eq!(instances[0].status(), Some("running"));
+        let instance = client
+            .get_behavior_instance(&ResourceId::parse("instance-1").expect("id"))
+            .await
+            .expect("instance");
+        assert_eq!(instance, instances[0]);
+
+        let targets: Vec<String> = server
+            .requests()
+            .into_iter()
+            .map(|request| request.target)
+            .collect();
+        assert_eq!(
+            targets,
+            vec![
+                "/clip/v2/resource/smart_scene",
+                "/clip/v2/resource/smart_scene/smart-1",
+                "/clip/v2/resource/behavior_script",
+                "/clip/v2/resource/behavior_script/script-1",
+                "/clip/v2/resource/behavior_instance",
+                "/clip/v2/resource/behavior_instance/instance-1",
+            ]
+        );
+        server.stop().await;
+    });
+}
+
+#[test]
+fn scheduling_resource_reads_report_protocol_errors_and_redact_secrets() {
+    runtime().block_on(async {
+        let wrong_type = json!({
+            "id": "smart-1",
+            "type": "scene",
+            "metadata": {"name": "Wrong type"},
+            "group": {"rid": "room-1", "rtype": "room"},
+            "week_timeslots": [],
+            "state": "active"
+        });
+        let server = MockBridge::start(vec![
+            (
+                "/clip/v2/resource/smart_scene",
+                ok_envelope(vec![wrong_type.clone()]),
+            ),
+            (
+                "/clip/v2/resource/smart_scene/smart-bad",
+                ok_envelope(vec![wrong_type]),
+            ),
+            (
+                "/clip/v2/resource/behavior_instance",
+                error_envelope(400, APP_KEY),
+            ),
+            (
+                "/clip/v2/resource/behavior_script/missing",
+                error_envelope(404, "missing script"),
+            ),
+        ])
+        .await;
+        let client = client_for(&server);
+
+        let error = client
+            .list_smart_scenes()
+            .await
+            .expect_err("wrong smart scene list type");
+        assert_eq!(error.category(), ErrorCategory::Protocol);
+        assert!(error
+            .context()
+            .contains("unexpected resource type scene"));
+
+        let error = client
+            .get_smart_scene(&ResourceId::parse("smart-bad").expect("id"))
+            .await
+            .expect_err("wrong smart scene get type");
+        assert_eq!(error.category(), ErrorCategory::Protocol);
+        assert!(error
+            .context()
+            .contains("unexpected resource type scene"));
+
+        let error = client
+            .list_behavior_instances()
+            .await
+            .expect_err("behavior instance error envelope");
+        assert_eq!(error.category(), ErrorCategory::Http);
+        assert_eq!(error.status_code(), Some(400));
+        assert_eq!(error.diagnostics(), &["[REDACTED]".to_owned()]);
+        assert!(error
+            .context()
+            .contains("bridge reported error 400 for behavior instance list"));
+        assert!(!format!("{error} {error:?}").contains(APP_KEY));
+
+        let error = client
+            .get_behavior_script(&ResourceId::parse("missing").expect("id"))
+            .await
+            .expect_err("missing behavior script");
+        assert_eq!(error.category(), ErrorCategory::NotFound);
+        assert!(error.context().contains("behavior script missing was not found"));
+        server.stop().await;
+    });
+}
+
+#[test]
+fn diagnostic_resource_allowlist_and_raw_reads_are_bounded() {
+    runtime().block_on(async {
+        for (value, expected) in [
+            ("device", DiagnosticResourceType::Device),
+            ("zigbee_connectivity", DiagnosticResourceType::ZigbeeConnectivity),
+            ("device_power", DiagnosticResourceType::DevicePower),
+            ("device_software_update", DiagnosticResourceType::DeviceSoftwareUpdate),
+        ] {
+            assert_eq!(
+                DiagnosticResourceType::parse(value).expect("allowed diagnostic type"),
+                expected
+            );
+            assert_eq!(expected.as_str(), value);
+            assert!(DiagnosticResourceType::ALL.contains(&expected));
+        }
+        let error = DiagnosticResourceType::parse("light").expect_err("disallowed type");
+        assert_eq!(error.category(), ErrorCategory::Validation);
+        for allowed in [
+            "device",
+            "zigbee_connectivity",
+            "device_power",
+            "device_software_update",
+        ] {
+            assert!(error.context().contains(allowed));
+        }
+
+        let device = json!({
+            "id": "device-1",
+            "type": "device",
+            "product_data": {"product_name": "Hue bulb"},
+            "metadata": {"name": "Lamp"},
+            "services": [{"rid": "light-1", "rtype": "light"}]
+        });
+        let power = json!({
+            "id": "power-1",
+            "type": "device_power",
+            "power_state": {"battery_level": 80, "battery_state": "normal"},
+            "owner": {"rid": "device-1", "rtype": "device"}
+        });
+        let server = MockBridge::start(vec![
+            (
+                "/clip/v2/resource/device",
+                ok_envelope(vec![device.clone()]),
+            ),
+            (
+                "/clip/v2/resource/device_power/power-1",
+                ok_envelope(vec![power.clone()]),
+            ),
+            (
+                "/clip/v2/resource/zigbee_connectivity",
+                ok_envelope(vec![json!({"id": "zigbee-1", "type": "light"})]),
+            ),
+            (
+                "/clip/v2/resource/device_software_update/bad-id",
+                ok_envelope(vec![json!({"id": "other-id", "type": "device_software_update"})]),
+            ),
+            (
+                "/clip/v2/resource/device_power",
+                error_envelope(400, APP_KEY),
+            ),
+        ])
+        .await;
+        let client = client_for(&server);
+
+        let devices = client
+            .list_diagnostic_resources(DiagnosticResourceType::Device)
+            .await
+            .expect("device list");
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].id().as_str(), "device-1");
+        assert_eq!(devices[0].resource_type(), "device");
+        assert_eq!(
+            devices[0]
+                .field("product_data")
+                .and_then(|value| value.get("product_name"))
+                .and_then(|value| value.as_str()),
+            Some("Hue bulb")
+        );
+        assert_eq!(devices[0].to_json()["type"], "device");
+
+        let power = client
+            .get_diagnostic_resource(
+                DiagnosticResourceType::DevicePower,
+                &ResourceId::parse("power-1").expect("id"),
+            )
+            .await
+            .expect("device power");
+        assert_eq!(power.id().as_str(), "power-1");
+        assert_eq!(power.resource_type(), "device_power");
+        assert_eq!(
+            power
+                .field("power_state")
+                .and_then(|value| value.get("battery_level"))
+                .and_then(|value| value.as_u64()),
+            Some(80)
+        );
+
+        let error = client
+            .list_diagnostic_resources(DiagnosticResourceType::ZigbeeConnectivity)
+            .await
+            .expect_err("wrong diagnostic type");
+        assert_eq!(error.category(), ErrorCategory::Protocol);
+        assert!(error.context().contains("unexpected resource type light"));
+
+        let error = client
+            .get_diagnostic_resource(
+                DiagnosticResourceType::DeviceSoftwareUpdate,
+                &ResourceId::parse("bad-id").expect("id"),
+            )
+            .await
+            .expect_err("mismatched diagnostic id");
+        assert_eq!(error.category(), ErrorCategory::Protocol);
+        assert!(error
+            .context()
+            .contains("did not match the requested resource"));
+
+        let error = client
+            .list_diagnostic_resources(DiagnosticResourceType::DevicePower)
+            .await
+            .expect_err("diagnostic error envelope");
+        assert_eq!(error.category(), ErrorCategory::Http);
+        assert_eq!(error.status_code(), Some(400));
+        assert_eq!(error.diagnostics(), &["[REDACTED]".to_owned()]);
+        assert!(!format!("{error} {error:?}").contains(APP_KEY));
+
+        let error = client
+            .get_diagnostic_resource(
+                DiagnosticResourceType::Device,
+                &ResourceId::parse("missing").expect("id"),
+            )
+            .await
+            .expect_err("missing diagnostic resource");
+        assert_eq!(error.category(), ErrorCategory::NotFound);
+
+        let targets: Vec<String> = server
+            .requests()
+            .into_iter()
+            .map(|request| request.target)
+            .collect();
+        assert_eq!(
+            targets,
+            vec![
+                "/clip/v2/resource/device",
+                "/clip/v2/resource/device_power/power-1",
+                "/clip/v2/resource/zigbee_connectivity",
+                "/clip/v2/resource/device_software_update/bad-id",
+                "/clip/v2/resource/device_power",
+                "/clip/v2/resource/device/missing",
+            ]
+        );
         server.stop().await;
     });
 }

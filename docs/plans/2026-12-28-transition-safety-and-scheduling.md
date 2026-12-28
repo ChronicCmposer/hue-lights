@@ -199,30 +199,30 @@ Settled by design grilling on 2026-12-28 (Q1-Q18), then confirmed by the user.
 
 ### Phase P4: libhue scheduling and diagnostic resource APIs with validation
 
-- [ ] P4.1 Add typed `SmartSceneResource`, `BehaviorInstanceResource`, and
+- [x] P4.1 Add typed `SmartSceneResource`, `BehaviorInstanceResource`, and
   `BehaviorScriptResource` models plus request types in `core/libhue/src/models.rs` (or a new source
   registered in `core/libhue/BUILD.bazel`), and extend `EventResource`/resource type support as
   needed. Keep raw generic JSON reads for the four allowlisted diagnostic resource types.
-- [ ] P4.2 Add client methods: smart_scene list/get/create/update/delete; behavior_instance
+- [x] P4.2 Add client methods: smart_scene list/get/create/update/delete; behavior_instance
   list/get/create/update/delete; behavior_script list/get; scene create/delete; generic diagnostic
   list/get. Add `post` and `delete` client operations with the same bounded body, retry, redaction,
   and non-2xx body diagnostics as P1. Confirm returned identifiers match target type/id.
-- [ ] P4.3 Add structural validation: smart_scene requires valid group kind, `metadata.name`,
+- [x] P4.3 Add structural validation: smart_scene requires valid group kind, `metadata.name`,
   well-formed `week_timeslots` (supported start time kinds `time`, `sunrise`, `sunset`; valid
   recurrence days; scene rtype targets), capped `transition_duration`, and valid `state`; scene
   create validates name/group/actions/speed; behavior instance requires `script_id`, boolean
   `enabled`, and object `configuration`.
-- [ ] P4.4 Add a bounded JSON-schema subset validator for `behavior_script.configuration_schema`
+- [x] P4.4 Add a bounded JSON-schema subset validator for `behavior_script.configuration_schema`
   covering object type, required keys, properties, enum, arrays/items, booleans/numbers/strings,
   and additionalProperties when present. Validate behavior_instance configuration strictly when
   the fetched script schema is usable; pass through to bridge validation when the script is missing
   or the schema uses unsupported constructs.
-- [ ] P4.5 Add tests in `core/libhue/tests/models_test.rs`, `resource_test.rs`,
+- [x] P4.5 Add tests in `core/libhue/tests/models_test.rs`, `resource_test.rs`,
   `mutation_test.rs`, and `state_test.rs` for CRUD request methods, envelope rejections,
   smart-scene validation cases, scene validation, and strict/fallback configuration validation.
-- [ ] P4.6 Verify: `bazel build //core/libhue/libhue --jobs=1` and
+- [x] P4.6 Verify: `bazel build //core/libhue:libhue --jobs=1` and
   `bazel test //core/libhue:models_test //core/libhue:resource_test //core/libhue:mutation_test //core/libhue:state_test //core/libhue:event_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P4.7 Review and log defects; commit locally.
+- [x] P4.7 Review and log defects; commit locally.
 
 ### Phase P5: Tools read surface and harness read implementations
 
@@ -305,3 +305,5 @@ Settled by design grilling on 2026-12-28 (Q1-Q18), then confirmed by the user.
 - 2026-12-28: Phase P2 complete (P2.1-P2.7). Verification: `bazel build //core/tools/tools --jobs=1` passed; `bazel test //core/tools:read_tools_test //core/tools:mutation_tools_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 4/4; compatibility check `bazel build //core/... //tools/... --jobs=1` passed 50 targets. Review found no defects; no open Critical or High defect. Phase P3 may proceed.
 
 - 2026-12-28: Phase P3 complete (P3.1-P3.7). Verification: `bazel build //core/harness:harness_lib --jobs=1` passed; `bazel test //core/harness:backend_test //core/harness:store_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 4/4. Review found no code defects; obsolete advisory-success tests were updated to the rejected-write contract. No open Critical or High defect; Phase P4 may proceed.
+
+- 2026-12-28: Phase P4 complete (P4.1-P4.7). Verification: `bazel build //core/libhue:libhue --jobs=1` passed; `bazel test //core/libhue:models_test //core/libhue:resource_test //core/libhue:mutation_test //core/libhue:state_test //core/libhue:event_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 7/7; `bazel test //core/libhue/... --jobs=1 --nocache_test_results --test_output=errors` passed 10/10; compatibility `bazel build //core/... //tools/... --jobs=1` passed 50 targets. Review found no code defects; defect P4-01 fixed the Phase P4.6 build target typo. No open Critical or High defect; Phase P5 may proceed.
