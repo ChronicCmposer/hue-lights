@@ -70,22 +70,24 @@ No overlay or patch files are needed for these crates.
 `third_party/linters` pins the precompiled Starlark and C lint archives, and
 `third_party/workspace-tools` pins the build-provenance and publish binaries.
 `third_party/libharness` pins the stripped `libharness` `linux/aarch64` musl
-release archive `libharness-linux-aarch64-musl-v0.3.32.tar.gz`
-(`d3dbc5591e9072780050609079dc4d99a0863dd6fbf54819794a0a1e46432aaf`) from
-`ChronicCmposer/harness` release `v0.3.32`
-(`https://github.com/ChronicCmposer/harness/releases/tag/v0.3.32`, tag commit
-`406137bbe2a8944de47aa29e9aacb688d24f0a10`, asset
-`https://github.com/ChronicCmposer/harness/releases/download/v0.3.32/libharness-linux-aarch64-musl-v0.3.32.tar.gz`),
+release archive `libharness-linux-aarch64-musl-v0.3.36.tar.gz`
+(`81b2393b2f38287e6403a7887db03be048207dc5bd47ff49c7ddcdc45148c184`) from
+`ChronicCmposer/harness` release `v0.3.36`
+(`https://github.com/ChronicCmposer/harness/releases/tag/v0.3.36`, tag commit
+`7cb1f28a4b77e1127f895e9d808c3d52f51d6021`, asset
+`https://github.com/ChronicCmposer/harness/releases/download/v0.3.36/libharness-linux-aarch64-musl-v0.3.36.tar.gz`),
 verifies the extracted `lib/libharness.a`
-(`3350c0bb640db45c9b4a06a6a57c811406715c9ed62775d2d1c8ab5188c8bbe3`) and
+(`db1e576d287dad21ae2223e8b4c482a7815aa0c6f0a74c65428cf25f195089b8`) and
 `include/libharness.h`
-(`c9a64ec829382fb8da9b2ac50a622fcd50876b1bb899ec27b7f0a18ff6b8de36`), and
+(`fcdc6b5eba6cac6facc852a15c3dbe3dfc37797518fd1b393377230a16fd2cad`), and
 exposes a `cc_import`/`cc_library` `libharness` target. Its extension uses
 Bazel-native archive extraction and file-URL downloads only, so no host archive
 or hashing tool runs. The pinned archive is stripped (no `.debug_*` sections)
 and retains the linkable `libharness_*` symbols, including
 `libharness_session_run` from the shared-session C ABI and
-`libharness_config_resolve_path`.
+`libharness_config_resolve_path`; `include/libharness.h` declares the trailing
+`external_message_next` and `external_message_ack` idle external-message hook
+callbacks on `libharness_session_options`.
 `//tools/smoke:libharness_smoke_test` links the archive, checks the pinned
 build version and commit, and verifies `libharness_session_run` and
 `libharness_config_resolve_path`.

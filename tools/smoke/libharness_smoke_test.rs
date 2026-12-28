@@ -28,11 +28,11 @@ fn build_info_returns_pinned_version_and_commit() {
             .to_owned();
         libharness_string_free(info);
         assert!(
-            text.contains("\"version\":\"0.3.32\""),
+            text.contains("\"version\":\"0.3.36\""),
             "build info missing pinned version: {text}"
         );
         assert!(
-            text.contains("\"commit\":\"406137bbe2a8944de47aa29e9aacb688d24f0a10\""),
+            text.contains("\"commit\":\"7cb1f28a4b77e1127f895e9d808c3d52f51d6021\""),
             "build info missing pinned commit: {text}"
         );
     }
