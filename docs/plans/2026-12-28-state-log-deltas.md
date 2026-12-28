@@ -1,6 +1,6 @@
 ---
-status: in_progress
-phase: 2
+status: complete
+phase: 3
 updated: 2026-12-28
 ---
 
@@ -90,9 +90,9 @@ Settled by design grilling on 2026-12-28 (Q1-Q14), then confirmed by the user.
 
 ### Phase S3: Final verification and defect audit
 
-- [ ] S3.1 Run the full hue-lights gate: bootstrap `bazel build --workspace_status_command=/bin/true //third_party/workspace-tools:workspace_status --jobs=1` once if needed, then `bazel build //... --jobs=1`, `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors`, and `bazel run //tools:verify --jobs=1`. Record any environment-blocked result with evidence rather than masking it.
-- [ ] S3.2 Audit the complete diff: comment-free sources, ownership/modes (`999:992`, directories `0770`, files `0660`), no unrelated edits, no public replay/delta export, README current, run-local and repository plan copies synchronized, `git diff --check` clean, and no open Critical or High defect.
-- [ ] S3.3 Update plan status in the run-local `implementation-plan.md` and `docs/plans/2026-12-28-state-log-deltas.md`; log `S3-NN` (`No defects found.` if none); commit locally; report completion.
+- [x] S3.1 Run the full hue-lights gate: bootstrap `bazel build --workspace_status_command=/bin/true //third_party/workspace-tools:workspace_status --jobs=1` once if needed, then `bazel build //... --jobs=1`, `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors`, and `bazel run //tools:verify --jobs=1`. Record any environment-blocked result with evidence rather than masking it.
+- [x] S3.2 Audit the complete diff: comment-free sources, ownership/modes (`999:992`, directories `0770`, files `0660`), no unrelated edits, no public replay/delta export, README current, run-local and repository plan copies synchronized, `git diff --check` clean, and no open Critical or High defect.
+- [x] S3.3 Update plan status in the run-local `implementation-plan.md` and `docs/plans/2026-12-28-state-log-deltas.md`; log `S3-NN` (`No defects found.` if none); commit locally; report completion.
 
 ## Notes
 
@@ -101,3 +101,4 @@ Settled by design grilling on 2026-12-28 (Q1-Q14), then confirmed by the user.
 - The state log remains append-only with per-record flush and secret redaction; only the record payload shape and emitted-record selection change.
 - 2026-12-28: Phase S1 complete (S1.1-S1.8). Verification: `bazel build //core/harness:harness_lib //core/harness:store_test --jobs=1` passed; `bazel test //core/harness:store_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 4/4. Review found no defects; no open Critical or High defect.
 - 2026-12-28: Phase S2 complete (S2.1-S2.6). Host/e2e state-log assertions now validate the envelope, per-session sequence, and seed/event/fetch deltas, and cover `session_started` before the seed in one-shot and REPL modes plus startup failure on marker write (`/dev/full`). Phase S1's store tests already covered multi-session replay reset and interleaved no-op skipping, so S2.3 required no test change. Verification: `bazel build //core/harness/... --jobs=1` passed; `bazel test //core/harness:store_test //core/harness:host_test //core/harness:host_binary_test //core/harness:e2e_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 6/6. Review found no defects; no open Critical or High defect.
+- 2026-12-28: Phase S3 complete (S3.1-S3.3). Full gate: `bazel build //... --jobs=1` passed (252 targets, 931 actions); `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors` passed 124/124; `bazel run //tools:verify --jobs=1` passed 124/124. Audit checked comment-free sources, ownership/modes `999:992`, directories `0770`, files `0660`, no unrelated edits, no public replay or delta export, current README, synchronized plan copies, and clean `git diff --check`. Review found no defects; no open Critical or High defect. Plan complete.
