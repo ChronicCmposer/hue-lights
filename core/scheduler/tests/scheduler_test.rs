@@ -2708,6 +2708,88 @@ fn engine_drift_tolerance_accepts_bounded_differences_and_rejects_larger() {
 }
 
 #[test]
+fn engine_default_drift_tolerance_accepts_hue_quantized_values() {
+    let path = store_path("engine_drift_default_tolerance");
+    let store = SchedulerStore::new(&path);
+    let now = 55_000;
+    let baseline_value = json!({
+        "on": {"on": true},
+        "dimming": {"brightness": 40.0},
+        "color_temperature": {"mirek": 300},
+        "color": {"xy": {"x": 0.3, "y": 0.4}}
+    });
+    let baseline_observed = observed_map(&[("light-1", baseline_value.clone())]);
+    let baseline = Baseline::new(baseline_observed.clone()).expect("baseline");
+    let within = json!({
+        "on": {"on": true},
+        "dimming": {"brightness": 40.49},
+        "color_temperature": {"mirek": 301},
+        "color": {"xy": {"x": 0.304, "y": 0.396}}
+    });
+    let host = Arc::new(EngineFakeHost::new(now, observed_map(&[("light-1", within)])));
+    let job = seed_engine_job(
+        &store,
+        now,
+        "req-default-tolerance-ok",
+        Trigger::Delay { delay_ms: 1_000 },
+        &["light-1"],
+        &baseline,
+        JobOptions::new(),
+    );
+    let engine = engine_for(&store, &host);
+    host.set_now_ms(now + 1_000);
+    let report = engine
+        .run_due_job()
+        .expect("run within default tolerance")
+        .expect("within default tolerance report");
+    assert_eq!(report.status(), TerminalStatus::Fired);
+    assert!(report.terminal().targets()[0].drift().is_empty());
+    assert_eq!(host.write_call_count(), 1);
+    assert_eq!(
+        store
+            .load()
+            .expect("load store")
+            .job(job.job_id())
+            .expect("job")
+            .status(),
+        JobStatus::Terminal(TerminalStatus::Fired)
+    );
+
+    let beyond_brightness = json!({
+        "on": {"on": true},
+        "dimming": {"brightness": 40.51},
+        "color_temperature": {"mirek": 300},
+        "color": {"xy": {"x": 0.3, "y": 0.4}}
+    });
+    host.set_observed("light-1", beyond_brightness);
+    let second = seed_engine_job(
+        &store,
+        now + 1_000,
+        "req-default-tolerance-brightness",
+        Trigger::Delay { delay_ms: 1_000 },
+        &["light-1"],
+        &baseline,
+        JobOptions::new(),
+    );
+    host.set_now_ms(now + 2_000);
+    let report = engine
+        .run_due_job()
+        .expect("run beyond brightness tolerance")
+        .expect("brightness drift report");
+    assert_eq!(report.status(), TerminalStatus::AbortedStateDrift);
+    assert_eq!(report.terminal().targets()[0].drift()[0].field(), "dimming.brightness");
+    assert_eq!(
+        store
+            .load()
+            .expect("load store")
+            .job(second.job_id())
+            .expect("second job")
+            .status(),
+        JobStatus::Terminal(TerminalStatus::AbortedStateDrift)
+    );
+}
+
+#[test]
 fn engine_skips_off_lights_unless_include_off() {
     let path = store_path("engine_off_skip");
     let store = SchedulerStore::new(&path);
@@ -3178,10 +3260,11 @@ fn expected_baseline(light_id: &str, brightness: f64) -> Baseline {
 }
 
 #[test]
-fn engine_after_transition_of_waits_for_all_anchored_lights_to_stop_transitioning() {
+fn engine_after_transition_of_waits_for_expected_end_and_all_anchored_lights() {
     let path = store_path("engine_anchor_transition");
     let store = SchedulerStore::new(&path);
     let now = 120_000;
+    let expected_end_at_ms = now + 2 * ANCHOR_POLL_INTERVAL_MS;
     let observed = observed_map(&[
         ("light-1", transitioning_observed_value(80.0)),
         ("light-2", transitioning_observed_value(60.0)),
@@ -3202,12 +3285,22 @@ fn engine_after_transition_of_waits_for_all_anchored_lights_to_stop_transitionin
         &creation_baseline,
         JobOptions::new()
             .with_anchor_expected_state(expected_baseline("light-1", 80.0))
-            .with_anchor_expected_end_at_ms(now + 6_000),
+            .with_anchor_expected_end_at_ms(expected_end_at_ms),
     );
     let engine = engine_for(&store, &host);
     let readiness = engine.readiness().expect("anchor readiness");
-    assert!(readiness.is_due());
-    assert!(engine.run_due_job().expect("first poll").is_none());
+    assert_eq!(
+        readiness.wait_ms(),
+        Some(expected_end_at_ms - now)
+    );
+    assert!(!readiness.is_due());
+    assert!(engine.run_due_job().expect("before end").is_none());
+    assert_eq!(host.write_call_count(), 0);
+    assert!(host.observed_requests().is_empty());
+
+    host.set_observed("light-1", engine_observed_value(80.0));
+    host.set_now_ms(expected_end_at_ms);
+    assert!(engine.run_due_job().expect("at end").is_none());
     assert_eq!(host.write_call_count(), 0);
     let observed_requests = host.observed_requests();
     assert_eq!(observed_requests.len(), 1);
@@ -3220,17 +3313,11 @@ fn engine_after_transition_of_waits_for_all_anchored_lights_to_stop_transitionin
     assert_eq!(readiness.wait_ms(), Some(ANCHOR_POLL_INTERVAL_MS));
     assert!(!readiness.is_due());
 
-    host.set_observed("light-1", engine_observed_value(80.0));
-    host.set_now_ms(now + ANCHOR_POLL_INTERVAL_MS);
-    assert!(engine.run_due_job().expect("second poll").is_none());
-    assert_eq!(host.write_call_count(), 0);
-    assert_eq!(host.observed_requests().len(), 2);
-
     host.set_observed("light-2", engine_observed_value(60.0));
-    host.set_now_ms(now + 2 * ANCHOR_POLL_INTERVAL_MS);
+    host.set_now_ms(expected_end_at_ms + ANCHOR_POLL_INTERVAL_MS);
     let report = engine
         .run_due_job()
-        .expect("third poll")
+        .expect("after end")
         .expect("anchor report");
     assert_eq!(report.job_id(), job.job_id());
     assert_eq!(report.status(), TerminalStatus::Fired);
@@ -3276,6 +3363,10 @@ fn engine_after_transition_of_drift_aborts_against_expected_baseline_without_sec
             .with_anchor_expected_end_at_ms(now + 1_000),
     );
     let engine = engine_for(&store, &host);
+    assert!(engine.run_due_job().expect("before anchor end").is_none());
+    assert_eq!(host.write_call_count(), 0);
+    assert!(host.observed_requests().is_empty());
+    host.set_now_ms(now + 1_000);
     let report = engine
         .run_due_job()
         .expect("drift poll")

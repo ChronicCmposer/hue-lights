@@ -11,7 +11,8 @@ use crate::host::{
     SchedulerClock, SchedulerSleeper, TargetResolver, WriteVerification,
 };
 use crate::model::{
-    Baseline, DriftChange, DriftTolerance, JobStatus, MAX_DIAGNOSTIC_BYTES, MAX_DIAGNOSTICS,
+    Baseline, DEFAULT_DRIFT_BRIGHTNESS, DEFAULT_DRIFT_MIREK, DEFAULT_DRIFT_XY, DriftChange,
+    DriftTolerance, JobStatus, MAX_DIAGNOSTIC_BYTES, MAX_DIAGNOSTICS,
     MAX_NOTIFICATION_METADATA_BYTES, MAX_NOTIFICATION_TEXT_BYTES, MAX_SUMMARY_BYTES,
     SCHEDULER_STORE_FILE, OnDrift, ScheduledJob, SchedulerData, SchedulerError, TargetResult,
     TargetResultStatus, TargetSpec, TerminalResult, TerminalStatus, Trigger, WriteSpec,
@@ -381,7 +382,7 @@ impl SchedulerEngine {
     ) -> AnchorEvaluation {
         match job.trigger() {
             Trigger::AfterTransitionOf { lights } => {
-                self.evaluate_transition_anchor(job, lights)
+                self.evaluate_transition_anchor(job, lights, now_ms)
             }
             Trigger::AfterJob { job_id } => {
                 evaluate_job_anchor(data, job, job_id, now_ms)
@@ -394,7 +395,14 @@ impl SchedulerEngine {
         &self,
         job: &ScheduledJob,
         lights: &[String],
+        now_ms: u64,
     ) -> AnchorEvaluation {
+        if job
+            .anchor_expected_end_at_ms()
+            .is_some_and(|end_at_ms| now_ms < end_at_ms)
+        {
+            return AnchorEvaluation::NotReady;
+        }
         let request = ObservedStateRequest::new(lights.to_vec());
         let Ok(observed) = self
             .host
@@ -723,7 +731,15 @@ fn anchor_wait_ms(
                     needs_poll = true;
                 }
             }
-            Trigger::AfterTransitionOf { .. } => needs_poll = true,
+            Trigger::AfterTransitionOf { .. } => {
+                if let Some(end_at_ms) = job.anchor_expected_end_at_ms() {
+                    if now_ms < end_at_ms {
+                        waits.push(end_at_ms - now_ms);
+                        continue;
+                    }
+                }
+                needs_poll = true;
+            }
             _ => {}
         }
     }
@@ -1434,17 +1450,21 @@ fn values_match_with_tolerance(
 }
 
 fn numeric_tolerance(path: &str, tolerance: Option<&DriftTolerance>) -> f64 {
-    let Some(tolerance) = tolerance else {
-        return 0.0;
-    };
     if path == "dimming.brightness" {
-        return tolerance.brightness().unwrap_or(0.0);
+        return tolerance
+            .and_then(DriftTolerance::brightness)
+            .unwrap_or(DEFAULT_DRIFT_BRIGHTNESS);
     }
     if path == "color_temperature.mirek" {
-        return tolerance.mirek().map(f64::from).unwrap_or(0.0);
+        return tolerance
+            .and_then(DriftTolerance::mirek)
+            .map(f64::from)
+            .unwrap_or_else(|| f64::from(DEFAULT_DRIFT_MIREK));
     }
     if path == "color.xy.x" || path == "color.xy.y" {
-        return tolerance.xy().unwrap_or(0.0);
+        return tolerance
+            .and_then(DriftTolerance::xy)
+            .unwrap_or(DEFAULT_DRIFT_XY);
     }
     0.0
 }

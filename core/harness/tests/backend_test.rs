@@ -12,8 +12,8 @@ use hue_harness_core::{
     ToolMetricsRecord,
 };
 use hue_scheduler::{
-    ANCHOR_POLL_INTERVAL_MS, CancelScheduledRequest, ControlError, CreateScheduledRequest,
-    ListScheduledRequest, ScheduledJobView, SchedulerClock, SchedulerSleeper, SchedulerStore,
+    CancelScheduledRequest, ControlError, CreateScheduledRequest, ListScheduledRequest,
+    ScheduledJobView, SchedulerClock, SchedulerSleeper, SchedulerStore,
     TargetKind as SchedulerTargetKind, TargetResultStatus, TargetSpec, TargetWriteSpec,
     TerminalStatus, TriggerSelection, WriteSpec, notification_id_for_job,
 };
@@ -1770,6 +1770,35 @@ fn disconnected_listener_confirms_with_live_get_and_reports_fresh_observed() {
             .count_requests("GET", "/clip/v2/resource/light/light-1"),
         1
     );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn disconnected_listener_verifies_hue_quantized_brightness() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+    ]);
+    let harness = server.harness_with(
+        Duration::from_secs(1),
+        RetryPolicy::new(1, Duration::from_secs(30), Duration::from_secs(30)).expect("reconnect"),
+    );
+    wait_connected(&harness);
+    let backend = harness.backend();
+    server.state.close_streams();
+    wait_disconnected(&harness);
+    server
+        .state
+        .add_resource(light_json("light-1", "Desk", true, 54.8));
+    let state = LightState::new()
+        .with_on(true)
+        .with_dimming(DimmingState::new(55.0).expect("dimming"));
+    let write = backend
+        .set_light(&resource_id("light-1"), &state)
+        .expect("set light");
+    assert!(write.verified());
+    assert_eq!(write.observed()["dimming"]["brightness"], 54.8);
     harness.shutdown().expect("shutdown");
     server.stop();
 }
@@ -6406,7 +6435,7 @@ fn scheduler_after_transition_of_anchor_fires_after_observed_transition_ends() {
             .as_deref()
             == Some("none")
     });
-    clock.advance_ms(ANCHOR_POLL_INTERVAL_MS);
+    clock.advance_ms(5_000);
     wait_job_status(&store, &job_id, TerminalStatus::Fired);
     responder.join().expect("anchor responder");
     let data = store.load().expect("load fired anchor store");

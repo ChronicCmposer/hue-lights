@@ -907,3 +907,31 @@ Checked: Phase P12 diff (`core/scheduler/src/model.rs`, `core/scheduler/src/engi
 - Resolution or next step: Freed the idle hue-lights Bazel server memory and reran the canonical harness gate successfully; no source change was needed.
 
 Checked: Complete plan diff across `/root/dev/hue-lights` (`401c5bd..HEAD` plus the P13 fixes: `AGENTS.md`, `BUILD.bazel`, `core/harness/...`, `core/libhue/...`, `core/scheduler/...`, `core/tools/...`, `docs/...`, `third_party/...`, `tools/smoke/...`) and `/root/dev/harness` (`496f110..HEAD`: `core/framework/...`, READMEs, defect log) against the code-review layers and loaded philosophy: acceptance tests 1-12 covered by scheduler fake-host, harness backend, service, host, binary, and e2e tests; standalone `core/scheduler` depends only on `libhue`, serde, serde_json, and libc with source/BUILD boundary tests, injected host seams, no scheduler logic in tools, no harness/tools dependency; bounded parallel `HueService` pool overlap, ordering, queue backpressure, panic isolation, shutdown/join, and closed-service tests; 31 model tools and tool names asserted across host/binary/e2e; synthetic notification drain, redaction, retry, restart, and terminal listing coverage; ownership/modes `999:992` with `0770` directories and `0660` files; comment-free Starlark/Rust/Go/C/header sources; no host tools in Bazel actions; README/AGENTS accuracy updated for scheduler package, parallel pool, store path/locks, notification contract, and pending hint; synchronized run-local and repository plan copies (`status: complete`, `phase: 13`) and defect logs; clean `git diff --check`; libharness `v0.3.36` pin and archive provenance matching; no open Critical or High defect. Hue-lights verification: `bazel build //... --jobs=1` passed; `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors` passed 126/126; `bazel run //tools:verify --jobs=1` passed. Harness verification: `bazel build //... --jobs=1` passed; `bazel test //third_party/... //core/... //tools/... //deploy/... //plugins/... --jobs=1 --nocache_test_results --test_output=errors` passed 248/248; `bazel run //tools:verify --jobs=1` passed.
+
+## Post-plan — Scheduler anchored drift and Hue quantization — 2026-12-28
+
+### POST-01
+- Severity: Medium
+- Category: Scheduler drift / Hue state precision
+- Status: fixed
+- Evidence: An `after_transition_of` job recorded the commanded transition target as `anchor_expected_state` (for example brightness 51.8) while the bridge reported the quantized observed value (51.78); the fire-time drift diff used exact numeric equality when no `drift_tolerance` was supplied and aborted the job with zero writes.
+- Description: Default drift tolerance was incompatible with Hue's brightness, xy, and mirek quantization, so ordinary in-flight or settled values could look like drift.
+- Resolution or next step: Added Hue quantization defaults for drift comparison: brightness 0.5, mirek 1, and xy 0.005. Omitted `drift_tolerance` fields and an absent tolerance object use those defaults, while explicit values still override them. Updated scheduler/tools documentation and schema description, and added `engine_default_drift_tolerance_accepts_hue_quantized_values` in `core/scheduler/tests/scheduler_test.rs`.
+
+### POST-02
+- Severity: Medium
+- Category: Scheduled anchor timing
+- Status: fixed
+- Evidence: A transition-anchored job created about 250 ms after leg 1 was written completed 261 ms after creation with `attempts: 0`, while the anchor transition was still running; the transition-end gate checked only the cached observed `dynamics.status` and ignored the recorded `anchor_expected_end_at_ms`.
+- Description: Transition-anchored jobs could be evaluated before the anchor transition ended, causing false drift checks and early terminal outcomes.
+- Resolution or next step: `evaluate_transition_anchor` now waits until the job's recorded expected end time before reading observed state, and readiness waits for that end time before polling. The scheduler test now verifies an anchor waits through its expected end and all anchored lights stop transitioning, and the harness transition-anchor test advances its manual clock past the transition duration. Updated scheduler README.
+
+### POST-03
+- Severity: Low
+- Category: Write verification / Hue state precision
+- Status: fixed
+- Evidence: A leg-1 write commanded brightness 51.8 returned `applied_unverified` with `reason: "no_state_echo"` while the bridge reported quantized 51.78, even though the write landed.
+- Description: Write confirmation compared requested and observed Hue numeric state with exact equality, producing false `applied_unverified` results for quantized brightness, xy, and mirek values.
+- Resolution or next step: Added quantization-aware requested-state matching for `dimming.brightness` (0.5), `color_temperature.mirek` (1), and `color.xy.x`/`color.xy.y` (0.005) in `core/harness/src/backend.rs`; added `disconnected_listener_verifies_hue_quantized_brightness` in `core/harness/tests/backend_test.rs`.
+
+Checked: Verified `//core/scheduler:scheduler_test`, `//core/harness:backend_test`, `//core/harness:host_test`, `//core/harness:host_binary_test`, `//core/harness:e2e_test`, `//core/tools:mutation_tools_test`, `//core/tools:read_tools_test`, and both comment lints; `bazel run //tools:verify --jobs=1` then passed the full build and 126/126 tests.

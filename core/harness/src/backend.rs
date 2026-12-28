@@ -30,6 +30,9 @@ use serde_json::{Map, Value, json};
 pub(crate) const DEFAULT_WRITE_CONFIRMATION_TIMEOUT: Duration = Duration::from_millis(5000);
 const MAX_VERIFICATION_ATTEMPTS: usize = 1024;
 const CONFIRMATION_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const HUE_BRIGHTNESS_TOLERANCE: f64 = 0.5;
+const HUE_MIREK_TOLERANCE: f64 = 1.0;
+const HUE_XY_TOLERANCE: f64 = 0.005;
 const NON_STATE_FIELDS: [&str; 5] = ["id", "type", "id_v1", "owner", "metadata"];
 const CONFIRMATION_TRANSIENT_FIELDS: [&str; 3] = ["alert", "dynamics", "signaling"];
 
@@ -221,11 +224,48 @@ fn values_match(actual: &Value, expected: &Value) -> bool {
     }
 }
 
+fn requested_values_match(path: &str, actual: &Value, expected: &Value) -> bool {
+    match (actual, expected) {
+        (Value::Object(actual), Value::Object(expected)) => expected.iter().all(|(name, value)| {
+            actual.get(name).is_some_and(|inner| {
+                let child_path = if path.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{path}.{name}")
+                };
+                requested_values_match(&child_path, inner, value)
+            })
+        }),
+        (Value::Array(actual), Value::Array(expected)) => {
+            actual.len() == expected.len()
+                && actual
+                    .iter()
+                    .zip(expected.iter())
+                    .all(|(left, right)| requested_values_match(path, left, right))
+        }
+        (Value::Number(actual), Value::Number(expected)) => {
+            match (actual.as_f64(), expected.as_f64()) {
+                (Some(left), Some(right)) => {
+                    let allowed = match path {
+                        "dimming.brightness" => HUE_BRIGHTNESS_TOLERANCE,
+                        "color_temperature.mirek" => HUE_MIREK_TOLERANCE,
+                        "color.xy.x" | "color.xy.y" => HUE_XY_TOLERANCE,
+                        _ => 0.0,
+                    };
+                    (left - right).abs() <= allowed + 1e-6
+                }
+                _ => actual == expected,
+            }
+        }
+        _ => actual == expected,
+    }
+}
+
 fn matches_requested(observed: &Map<String, Value>, requested: &Map<String, Value>) -> bool {
     requested.iter().all(|(name, expected)| {
         observed
             .get(name)
-            .is_some_and(|actual| values_match(actual, expected))
+            .is_some_and(|actual| requested_values_match(name, actual, expected))
     })
 }
 

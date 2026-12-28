@@ -74,7 +74,9 @@ kind) and a `LightState`. States reuse libhue validation, including the
 Requests also carry a unique `request_id` (duplicate creates return the
 existing job with `created: false` across restarts), `on_drift` defaulting to
 `abort` with opt-in `proceed`, `include_off` defaulting to `false`, and an
-optional bounded `drift_tolerance` for brightness, mirek, and xy fields. Pending
+optional bounded `drift_tolerance` for brightness, mirek, and xy fields;
+omitted fields and an absent object use Hue quantization defaults (brightness
+0.5, mirek 1, xy 0.005). Pending
 capacity is capped at 32 jobs. Job IDs are stable `job-000000000001`-style
 identifiers persisted with the job.
 
@@ -124,10 +126,11 @@ anchored and predecessor-driven jobs), skips off lights unless `include_off`
 is true, aborts with zero writes on drift unless `on_drift` is `proceed` or
 within tolerance, records per-target pre/post state, changed fields,
 diagnostics, verification, timing, attempts, and finalizes the terminal
-outcome. Retries use the injected clock and sleeper. Anchored jobs become
-ready only after tracked transitions finish or a fired predecessor's written
-transition ends; `ANCHOR_POLL_INTERVAL_MS` is 200 ms. Terminal status is
-finalized in a single store transaction.
+outcome. Retries use the injected clock and sleeper. Transition-anchored jobs
+become ready only after the recorded expected end time and after tracked
+transitions finish; predecessor-driven jobs become ready after a fired
+predecessor's written transition ends; `ANCHOR_POLL_INTERVAL_MS` is 200 ms.
+Terminal status is finalized in a single store transaction.
 
 `recover` runs at startup before the worker loop: pending time jobs whose fire
 time passed, pending anchored jobs whose expected completion passed, and

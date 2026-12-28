@@ -256,7 +256,9 @@ Exactly one trigger field is required:
 `on_drift` defaults to `"abort"` and accepts `"proceed"`; `include_off`
 defaults to `false` so off lights are skipped unless requested; optional
 `drift_tolerance` accepts numeric `brightness`, `mirek`, and `xy` tolerances
-within their bounded ranges. Successful creation returns the job detail plus
+within their bounded ranges, with omitted fields and an absent object using
+Hue quantization defaults: brightness `0.5`, mirek `1`, and xy `0.005`.
+Successful creation returns the job detail plus
 `created`, `bridge_time_ms`, `bridge_time`, and `bridge_time_zone`. Job detail
 adds `write_spec`, `pre_state`, and any stored `drift_tolerance`,
 `anchor_expected_state`, `anchor_expected_end_at`, and `terminal_result` to the

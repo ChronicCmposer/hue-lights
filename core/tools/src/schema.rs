@@ -5,7 +5,8 @@ use libhue::state::{
     SIGNALING_COLORS_MIN, SIGNALING_DURATION_MAX_MS, SPEED_MAX, SPEED_MIN, Signal, XY_MAX, XY_MIN,
 };
 use hue_scheduler::{
-    MAX_DRIFT_BRIGHTNESS, MAX_DRIFT_MIREK, MAX_DRIFT_XY, MAX_JOB_DELAY_MS, OnDrift,
+    DEFAULT_DRIFT_BRIGHTNESS, DEFAULT_DRIFT_MIREK, DEFAULT_DRIFT_XY, MAX_DRIFT_BRIGHTNESS,
+    MAX_DRIFT_MIREK, MAX_DRIFT_XY, MAX_JOB_DELAY_MS, OnDrift,
 };
 use serde_json::{Map, Value, json};
 
@@ -1198,7 +1199,10 @@ fn scheduled_request_id_schema() -> Value {
 fn drift_tolerance_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Allowed per-field drift before fire; set at least one of brightness, mirek, or xy.",
+        "description": format!(
+            "Allowed per-field drift before fire; set at least one of brightness, mirek, or xy. Omitted fields and an absent object use Hue quantization defaults: brightness {}, mirek {}, xy {}.",
+            DEFAULT_DRIFT_BRIGHTNESS, DEFAULT_DRIFT_MIREK, DEFAULT_DRIFT_XY
+        ),
         "properties": {
             "brightness": {
                 "type": "number",
