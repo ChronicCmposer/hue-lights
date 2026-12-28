@@ -131,6 +131,18 @@ time passed, pending anchored jobs whose expected completion passed, and
 interrupted `dispatching` jobs are marked `missed` with zero duplicate writes,
 and cascading dependents are cancelled. Reapplying recovery is idempotent.
 
+Every terminal outcome admits one durable notification in the same store
+transaction as the terminal status, with stable ID `notification-<job_id>`
+and bounded metadata covering the job and request IDs, status, trigger and
+anchor, created, scheduled, and completed UTC instants, captured bridge time
+zone, per-target result summaries, skipped and drift details, diagnostics,
+and a persisted `result_ref` for the scheduler store file, job ID, and
+notification ID. Admission is idempotent, so recovery and restarts do not
+duplicate notifications. `deliver_notification` records `delivered_at_ms`
+once, and notification retention prunes delivered history separately from the
+bounded pending set. The harness drains pending notifications oldest-first
+through the `libharness` idle synthetic-message hook.
+
 ## Host contracts
 
 `BridgeTimeSource` supplies UTC milliseconds and the bridge time-zone

@@ -541,7 +541,8 @@ impl SchedulerControl {
         let baseline = Baseline::new(baseline_lights).map_err(map_scheduler_error)?;
         let mut options = JobOptions::new()
             .with_on_drift(on_drift)
-            .with_include_off(include_off);
+            .with_include_off(include_off)
+            .with_bridge_time_zone(bridge.time_zone());
         if let Some(tolerance) = drift_tolerance {
             options = options.with_drift_tolerance(tolerance);
         }

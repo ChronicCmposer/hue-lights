@@ -13,14 +13,18 @@ use hue_harness_host::{
     STATE_LOG_ENV, build_snapshot, parse_args, resolve_metrics_log_path,
     resolve_scheduler_store_path, resolve_state_log_path, run_host,
 };
-use hue_scheduler::SchedulerStore;
+use hue_scheduler::{
+    AddJobOutcome, Baseline, JobOptions, JobStatus, NewJob, SchedulerStore,
+    TargetKind as SchedulerTargetKind, TargetResult, TargetResultStatus, TargetSpec,
+    TargetWriteSpec, TerminalResult, TerminalStatus, Trigger, WriteSpec, notification_id_for_job,
+};
 use libhue::{
-    BridgeEndpoint, GroupedLightResource, HueError, LightResource, RoomResource, ZoneResource,
-    build_group_views,
+    BridgeEndpoint, GroupedLightResource, HueError, LightResource, LightState, RoomResource,
+    ZoneResource, build_group_views,
 };
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener as TokioTcpListener, TcpStream as TokioTcpStream};
 use tokio_rustls::TlsAcceptor;
@@ -306,6 +310,85 @@ fn host_args(config: &Path, server: &TestBridge, prompt: Option<&str>) -> Vec<St
         args.push(prompt.to_owned());
     }
     args
+}
+
+fn scheduler_store_path_for(data_root: &Path) -> PathBuf {
+    data_root.join("hue-lights").join(SCHEDULER_FILE)
+}
+
+fn seed_scheduler_notification(
+    data_root: &Path,
+    created_at_ms: u64,
+    completed_at_ms: u64,
+    request_id: &str,
+    text: &str,
+    extra_metadata: Value,
+) -> (String, String) {
+    let scheduler_path = scheduler_store_path_for(data_root);
+    std::fs::create_dir_all(scheduler_path.parent().expect("scheduler parent"))
+        .expect("scheduler dir");
+    let store = SchedulerStore::new(scheduler_path);
+    let baseline = Baseline::new(BTreeMap::from([(
+        "light-a".to_owned(),
+        json!({"on": {"on": false}}),
+    )]))
+    .expect("baseline");
+    let target = TargetSpec::from_id("light-a", Some(SchedulerTargetKind::Light))
+        .expect("target spec");
+    let write_spec = WriteSpec::new(vec![
+        TargetWriteSpec::new(target, LightState::new().with_on(true)).expect("target write spec"),
+    ])
+    .expect("write spec");
+    let new_job = NewJob::new(
+        request_id,
+        Trigger::Delay { delay_ms: 1_000 },
+        write_spec,
+        baseline,
+    )
+    .with_options(JobOptions::new().with_bridge_time_zone("UTC"));
+    let job = match store.add_job(created_at_ms, new_job).expect("add scheduled job") {
+        AddJobOutcome::Created(job) | AddJobOutcome::Existing(job) => job,
+    };
+    let job_id = job.job_id().to_owned();
+    let notification_id = notification_id_for_job(&job_id);
+    let terminal = TerminalResult::new(TerminalStatus::Fired, completed_at_ms)
+        .with_summary("completed in host test")
+        .with_diagnostics(vec!["host test completed".to_owned()])
+        .with_targets(vec![
+            TargetResult::new("light-a", TargetResultStatus::AppliedVerified)
+                .with_verified(true, Vec::new())
+                .with_diagnostics(vec!["ok".to_owned()]),
+        ])
+        .with_attempts(1);
+    let mut metadata = Map::new();
+    metadata.insert("notification_id".to_owned(), json!(notification_id));
+    metadata.insert("job_id".to_owned(), json!(job_id));
+    metadata.insert("request_id".to_owned(), json!(request_id));
+    metadata.insert("status".to_owned(), json!("fired"));
+    metadata.insert("completed_at_ms".to_owned(), json!(completed_at_ms));
+    metadata.insert("bridge_time_zone".to_owned(), json!("UTC"));
+    metadata.insert("summary".to_owned(), json!("completed in host test"));
+    if let Some(extra) = extra_metadata.as_object() {
+        for (key, value) in extra {
+            metadata.insert(key.clone(), value.clone());
+        }
+    }
+    let job_id_for_update = job_id.clone();
+    let metadata_for_update = metadata.clone();
+    store
+        .update(|data| {
+            data.mark_terminal(&job_id_for_update, terminal.clone())?;
+            data.admit_notification(
+                &job_id_for_update,
+                TerminalStatus::Fired,
+                completed_at_ms,
+                text.to_owned(),
+                metadata_for_update.clone(),
+            )?;
+            Ok(())
+        })
+        .expect("seed scheduler notification");
+    (job_id, notification_id)
 }
 
 fn assert_no_secret(label: &str, text: &str, secret: &str) {
@@ -2728,4 +2811,293 @@ fn tool_results_are_redacted_before_model_history_and_display() {
     assert!(log_contents.contains("seed_succeeded"), "{log_contents}");
     assert!(log_contents.contains("[REDACTED]"), "{log_contents}");
     assert_no_secret("state log", &log_contents, APP_KEY);
+}
+
+#[test]
+fn scheduler_notifications_drain_at_idle_acknowledge_and_redact() {
+    let temp = TempDir::new("scheduler-notify-drain");
+    let bridge = TestBridge::start(snapshot_resources());
+    let log_path = temp.path().join("state.jsonl");
+    let data_root = temp.path().join("xdg-data");
+    let (job_one, notification_one) = seed_scheduler_notification(
+        &data_root,
+        1_000,
+        2_000,
+        "req-host-notify-1",
+        &format!(
+            "First scheduled notification body token {MODEL_TOKEN} key {APP_KEY}"
+        ),
+        json!({
+            "detail": format!("token {MODEL_TOKEN} key {APP_KEY}"),
+            "nested": {"key": APP_KEY},
+        }),
+    );
+    let (job_two, notification_two) = seed_scheduler_notification(
+        &data_root,
+        3_000,
+        4_000,
+        "req-host-notify-2",
+        "Second scheduled notification body.",
+        json!({"detail": "plain metadata"}),
+    );
+    let model = MockOpenAi::start(|index, _| match index {
+        0 => ResponseSpec::sse(text_events("First handled.", "stop")),
+        _ => ResponseSpec::sse(text_events("Second handled.", "stop")),
+    });
+    let config = write_config(&temp, "config.json", &default_spec(model.base_url()));
+    let env = host_env(&log_path);
+    let args = host_args(&config, &bridge, None);
+    let (code, stdout, stderr) = run_capture(&args, "/quit\n", &env, no_discovery);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("First handled."), "{stdout}");
+    assert!(stdout.contains("Second handled."), "{stdout}");
+    assert_eq!(stdout.matches("First handled.").count(), 1, "{stdout}");
+    assert_eq!(stdout.matches("Second handled.").count(), 1, "{stdout}");
+    assert!(stdout.contains("turns=2"), "{stdout}");
+    assert!(!stdout.contains("\x1b["), "{stdout}");
+    assert!(stderr.is_empty(), "{stderr}");
+    assert_no_secret("stdout", &stdout, MODEL_TOKEN);
+    assert_no_secret("stdout", &stdout, APP_KEY);
+    assert_eq!(model.request_count(), 2);
+    let requests = model.requests();
+    for (index, request) in requests.iter().enumerate() {
+        let content = request
+            .messages()
+            .iter()
+            .filter_map(|message| message["content"].as_str())
+            .filter(|content| content.contains("[synthetic_event"))
+            .last()
+            .expect("synthetic event message")
+            .to_owned();
+        if index == 0 {
+            assert!(content.contains(&notification_one), "{content}");
+            assert!(content.contains(&job_one), "{content}");
+            assert!(content.contains("First scheduled notification body"), "{content}");
+            assert!(!content.contains(&notification_two), "{content}");
+        } else {
+            assert!(content.contains(&notification_two), "{content}");
+            assert!(content.contains(&job_two), "{content}");
+            assert!(content.contains("Second scheduled notification body"), "{content}");
+            assert!(!content.contains(&notification_one), "{content}");
+        }
+        let body = String::from_utf8_lossy(&request.body);
+        assert!(!body.contains(MODEL_TOKEN), "{body}");
+        assert!(!body.contains(APP_KEY), "{body}");
+        assert!(body.contains("[REDACTED]"), "{body}");
+    }
+    let data = SchedulerStore::new(scheduler_store_path_for(&data_root))
+        .load()
+        .expect("load scheduler store");
+    assert_eq!(data.notifications().len(), 2);
+    for notification_id in [&notification_one, &notification_two] {
+        let notification = data
+            .notifications()
+            .iter()
+            .find(|notification| notification.notification_id() == notification_id)
+            .expect("notification retained");
+        assert!(notification.is_delivered(), "{notification_id}");
+        assert!(
+            notification.delivered_at_ms().expect("delivered timestamp")
+                >= notification.created_at_ms()
+        );
+    }
+    for job_id in [&job_one, &job_two] {
+        assert_eq!(
+            data.job(job_id).expect("job retained").status(),
+            JobStatus::Terminal(TerminalStatus::Fired)
+        );
+    }
+
+    let restart_model = MockOpenAi::start(|_, _| {
+        ResponseSpec::sse(text_events("Acknowledged notifications must not replay.", "stop"))
+    });
+    let restart_config =
+        write_config(&temp, "restart.json", &default_spec(restart_model.base_url()));
+    let restart_args = host_args(&restart_config, &bridge, None);
+    let (restart_code, restart_stdout, restart_stderr) =
+        run_capture(&restart_args, "/exit\n", &env, no_discovery);
+    assert_eq!(restart_code, 0, "{restart_stderr}");
+    assert_eq!(restart_model.request_count(), 0);
+    assert!(
+        !restart_stdout.contains("Acknowledged notifications must not replay."),
+        "{restart_stdout}"
+    );
+    assert!(restart_stderr.is_empty(), "{restart_stderr}");
+
+    let state_log = std::fs::read_to_string(&log_path).expect("state log");
+    assert_no_secret("stdout", &stdout, MODEL_TOKEN);
+    assert_no_secret("stdout", &stdout, APP_KEY);
+    assert_no_secret("stderr", &stderr, MODEL_TOKEN);
+    assert_no_secret("stderr", &stderr, APP_KEY);
+    assert_no_secret("state log", &state_log, MODEL_TOKEN);
+    assert_no_secret("state log", &state_log, APP_KEY);
+}
+
+#[test]
+fn failed_scheduler_notification_turn_stays_pending_for_retry() {
+    let temp = TempDir::new("scheduler-notify-retry");
+    let bridge = TestBridge::start(snapshot_resources());
+    let log_path = temp.path().join("state.jsonl");
+    let data_root = temp.path().join("xdg-data");
+    let (job_id, notification_id) = seed_scheduler_notification(
+        &data_root,
+        1_000,
+        2_000,
+        "req-host-notify-retry",
+        &format!("Retryable notification token {MODEL_TOKEN} key {APP_KEY}"),
+        json!({"detail": format!("token {MODEL_TOKEN}")}),
+    );
+    let failed_model = MockOpenAi::start(|_, _| {
+        ResponseSpec::status(
+            "500 Internal Server Error",
+            json!({"error": "upstream unavailable"}),
+        )
+    });
+    let failed_config = write_config(
+        &temp,
+        "failed.json",
+        &default_spec(failed_model.base_url()),
+    );
+    let env = host_env(&log_path);
+    let args = host_args(&failed_config, &bridge, None);
+    let (code, stdout, stderr) = run_capture(&args, "/quit\n", &env, no_discovery);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.contains("HTTP 500"), "{stderr}");
+    assert_no_secret("stderr", &stderr, MODEL_TOKEN);
+    assert_no_secret("stderr", &stderr, APP_KEY);
+    assert_eq!(failed_model.request_count(), 1);
+    assert!(!stdout.contains("Recovered notice."), "{stdout}");
+    let data = SchedulerStore::new(scheduler_store_path_for(&data_root))
+        .load()
+        .expect("load scheduler store after failure");
+    let notification = data
+        .notifications()
+        .iter()
+        .find(|notification| notification.notification_id() == notification_id)
+        .expect("pending notification");
+    assert!(!notification.is_delivered());
+    assert_eq!(
+        data.job(&job_id).expect("job").status(),
+        JobStatus::Terminal(TerminalStatus::Fired)
+    );
+
+    let retry_model = MockOpenAi::start(|_, _| {
+        ResponseSpec::sse(text_events("Recovered notice.", "stop"))
+    });
+    let retry_config = write_config(
+        &temp,
+        "retry.json",
+        &default_spec(retry_model.base_url()),
+    );
+    let retry_args = host_args(&retry_config, &bridge, None);
+    let (code, stdout, stderr) = run_capture(&retry_args, "/quit\n", &env, no_discovery);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("Recovered notice."), "{stdout}");
+    assert_eq!(stdout.matches("Recovered notice.").count(), 1, "{stdout}");
+    assert!(stderr.is_empty(), "{stderr}");
+    assert_no_secret("stdout", &stdout, MODEL_TOKEN);
+    assert_no_secret("stdout", &stdout, APP_KEY);
+    assert_eq!(retry_model.request_count(), 1);
+    let retry_body = String::from_utf8_lossy(&retry_model.requests()[0].body).into_owned();
+    assert!(!retry_body.contains(MODEL_TOKEN), "{retry_body}");
+    assert!(!retry_body.contains(APP_KEY), "{retry_body}");
+    assert!(retry_body.contains("[REDACTED]"), "{retry_body}");
+    let data = SchedulerStore::new(scheduler_store_path_for(&data_root))
+        .load()
+        .expect("load scheduler store after retry");
+    let notification = data
+        .notifications()
+        .iter()
+        .find(|notification| notification.notification_id() == notification_id)
+        .expect("delivered notification");
+    assert!(notification.is_delivered());
+}
+
+#[test]
+fn scheduler_notification_turn_can_call_tools() {
+    let temp = TempDir::new("scheduler-notify-tools");
+    let bridge = TestBridge::start(snapshot_resources());
+    let log_path = temp.path().join("state.jsonl");
+    let data_root = temp.path().join("xdg-data");
+    let (_job_id, notification_id) = seed_scheduler_notification(
+        &data_root,
+        1_000,
+        2_000,
+        "req-host-notify-tools",
+        "Notification that needs a tool call.",
+        json!({}),
+    );
+    let model = MockOpenAi::start(|index, _| match index {
+        0 => ResponseSpec::sse(tool_call_events(&[(
+            "call-build-info",
+            "build_info",
+            "{}",
+        )])),
+        _ => ResponseSpec::sse(text_events("Called build info.", "stop")),
+    });
+    let config = write_config(&temp, "config.json", &default_spec(model.base_url()));
+    let env = host_env(&log_path);
+    let args = host_args(&config, &bridge, None);
+    let (code, stdout, stderr) = run_capture(&args, "/quit\n", &env, no_discovery);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("Called build info."), "{stdout}");
+    assert!(stderr.is_empty(), "{stderr}");
+    assert_eq!(model.request_count(), 2);
+    let second_messages = model.requests()[1].messages();
+    let tool_content = second_messages
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .filter_map(|message| message["content"].as_str())
+        .next()
+        .expect("tool result content");
+    assert!(tool_content.contains(test_build_info::VERSION), "{tool_content}");
+    let data = SchedulerStore::new(scheduler_store_path_for(&data_root))
+        .load()
+        .expect("load scheduler store");
+    let notification = data
+        .notifications()
+        .iter()
+        .find(|notification| notification.notification_id() == notification_id)
+        .expect("notification");
+    assert!(notification.is_delivered());
+}
+
+#[test]
+fn startup_failure_does_not_acknowledge_scheduler_notification() {
+    let temp = TempDir::new("scheduler-notify-startup");
+    let model = MockOpenAi::start(|_, _| ResponseSpec::sse(text_events("unused", "stop")));
+    let bridge = TestBridge::start(snapshot_resources());
+    let config = write_config(&temp, "config.json", &default_spec(model.base_url()));
+    let log_path = temp.path().join("state.jsonl");
+    let data_root = temp.path().join("xdg-data");
+    let (_job_id, notification_id) = seed_scheduler_notification(
+        &data_root,
+        1_000,
+        2_000,
+        "req-host-notify-startup",
+        "Pending notification before failed startup.",
+        json!({}),
+    );
+    let fingerprint = cert_fingerprint(SERVER_CERT_DER);
+    let data_text = data_root.to_string_lossy().into_owned();
+    let env = env_lookup(&[
+        ("HUE_BRIDGE_CERT_SHA256", &fingerprint),
+        (STATE_LOG_ENV, log_path.to_str().expect("path")),
+        ("XDG_DATA_HOME", &data_text),
+    ]);
+    let args = host_args(&config, &bridge, None);
+    let (code, stdout, stderr) = run_capture(&args, "/quit\n", &env, no_discovery);
+    assert_eq!(code, 1);
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("HUE_APPLICATION_KEY"), "{stderr}");
+    assert_eq!(model.request_count(), 0);
+    let data = SchedulerStore::new(scheduler_store_path_for(&data_root))
+        .load()
+        .expect("load scheduler store");
+    let notification = data
+        .notifications()
+        .iter()
+        .find(|notification| notification.notification_id() == notification_id)
+        .expect("pending notification");
+    assert!(!notification.is_delivered());
 }

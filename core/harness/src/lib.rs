@@ -3,6 +3,7 @@ mod backend;
 mod effects;
 mod harness;
 mod listener;
+mod notification_inbox;
 mod reducer;
 mod scheduler_host;
 mod scheduler_worker;
@@ -17,6 +18,7 @@ pub use actions::StoreAction;
 pub use effects::{Effect, StoreEffects};
 pub use harness::{Harness, HarnessOptions};
 pub use listener::CancellationToken;
+pub use notification_inbox::SchedulerInbox;
 pub use reducer::{Transition, reduce};
 pub use state::{
     FetchStatus, ListenerStatus, MAX_FETCH_STATES, ResourceKey, ResourceSnapshot, SeedStatus,

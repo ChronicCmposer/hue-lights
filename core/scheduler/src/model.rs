@@ -21,6 +21,8 @@ pub const MAX_IDENTIFIER_LEN: usize = 128;
 pub const MAX_NOTIFICATION_ID_LEN: usize = 160;
 pub const MAX_TARGET_NAME_LEN: usize = 128;
 pub const MAX_NOTIFICATION_TEXT_BYTES: usize = 16 * 1024;
+pub const MAX_NOTIFICATION_METADATA_BYTES: usize = 16 * 1024;
+pub const MAX_BRIDGE_TIME_ZONE_LEN: usize = 64;
 pub const MAX_SUMMARY_BYTES: usize = 1024;
 pub const MAX_DIAGNOSTICS: usize = 64;
 pub const MAX_DIAGNOSTIC_BYTES: usize = 1024;
@@ -99,6 +101,18 @@ pub fn validate_identifier(field: &str, value: &str) -> Result<(), SchedulerErro
         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
     {
         return Err(validation(format!("{field} contains invalid characters")));
+    }
+    Ok(())
+}
+
+pub fn validate_bridge_time_zone(field: &str, value: &str) -> Result<(), SchedulerError> {
+    if value.is_empty() || value.len() > MAX_BRIDGE_TIME_ZONE_LEN {
+        return Err(validation(format!(
+            "{field} must be 1 to {MAX_BRIDGE_TIME_ZONE_LEN} bytes"
+        )));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(validation(format!("{field} contains control characters")));
     }
     Ok(())
 }
@@ -1024,6 +1038,7 @@ pub struct JobOptions {
     drift_tolerance: Option<DriftTolerance>,
     anchor_expected_state: Option<Baseline>,
     anchor_expected_end_at_ms: Option<u64>,
+    bridge_time_zone: Option<String>,
 }
 
 impl Default for JobOptions {
@@ -1034,6 +1049,7 @@ impl Default for JobOptions {
             drift_tolerance: None,
             anchor_expected_state: None,
             anchor_expected_end_at_ms: None,
+            bridge_time_zone: None,
         }
     }
 }
@@ -1068,12 +1084,20 @@ impl JobOptions {
         self
     }
 
+    pub fn with_bridge_time_zone(mut self, bridge_time_zone: impl Into<String>) -> Self {
+        self.bridge_time_zone = Some(bridge_time_zone.into());
+        self
+    }
+
     pub fn validate(&self) -> Result<(), SchedulerError> {
         if let Some(tolerance) = &self.drift_tolerance {
             tolerance.validate()?;
         }
         if let Some(baseline) = &self.anchor_expected_state {
             baseline.validate()?;
+        }
+        if let Some(bridge_time_zone) = &self.bridge_time_zone {
+            validate_bridge_time_zone("bridge_time_zone", bridge_time_zone)?;
         }
         Ok(())
     }
@@ -1167,6 +1191,8 @@ pub struct ScheduledJob {
     anchor_expected_state: Option<Baseline>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     anchor_expected_end_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bridge_time_zone: Option<String>,
     status: JobStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     terminal: Option<TerminalResult>,
@@ -1187,6 +1213,9 @@ impl ScheduledJob {
             self.anchor_expected_state.as_ref(),
             self.anchor_expected_end_at_ms,
         )?;
+        if let Some(bridge_time_zone) = &self.bridge_time_zone {
+            validate_bridge_time_zone("bridge_time_zone", bridge_time_zone)?;
+        }
         match (&self.status, &self.terminal) {
             (JobStatus::Terminal(status), Some(result)) => {
                 if result.status() != *status {
@@ -1250,6 +1279,10 @@ impl ScheduledJob {
         self.anchor_expected_end_at_ms
     }
 
+    pub fn bridge_time_zone(&self) -> Option<&str> {
+        self.bridge_time_zone.as_deref()
+    }
+
     pub fn status(&self) -> JobStatus {
         self.status
     }
@@ -1308,6 +1341,14 @@ impl SchedulerNotification {
             if key.is_empty() {
                 return Err(validation("notification metadata key must not be empty"));
             }
+        }
+        let metadata_bytes = serde_json::to_vec(&self.metadata)
+            .map_err(|error| validation(format!("notification metadata could not be encoded: {error}")))?
+            .len();
+        if metadata_bytes > MAX_NOTIFICATION_METADATA_BYTES {
+            return Err(validation(format!(
+                "notification metadata must be at most {MAX_NOTIFICATION_METADATA_BYTES} bytes"
+            )));
         }
         Ok(())
     }
@@ -1717,6 +1758,7 @@ impl SchedulerData {
             drift_tolerance: new_job.options.drift_tolerance,
             anchor_expected_state: new_job.options.anchor_expected_state,
             anchor_expected_end_at_ms: new_job.options.anchor_expected_end_at_ms,
+            bridge_time_zone: new_job.options.bridge_time_zone,
             status: JobStatus::Pending,
             terminal: None,
         };

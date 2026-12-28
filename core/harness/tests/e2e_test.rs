@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown as SocketShutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -7,7 +8,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use libhue::BridgeEndpoint;
+use hue_scheduler::{
+    AddJobOutcome, Baseline, JobOptions, NewJob, SchedulerStore,
+    TargetKind as SchedulerTargetKind, TargetResult, TargetResultStatus, TargetSpec,
+    TargetWriteSpec, TerminalResult, TerminalStatus, Trigger, WriteSpec, notification_id_for_job,
+};
+use libhue::{BridgeEndpoint, LightState};
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::{Value, json};
@@ -194,6 +200,81 @@ fn write_config(dir: &TempDir, base_url: &str) -> PathBuf {
     });
     std::fs::write(&path, document.to_string()).expect("write config");
     path
+}
+
+fn seed_e2e_scheduler_notification(
+    data_dir: &Path,
+    created_at_ms: u64,
+    completed_at_ms: u64,
+    request_id: &str,
+    text: &str,
+    extra_metadata: Value,
+) -> (String, String) {
+    let scheduler_path = data_dir.join("hue-lights").join("scheduler.json");
+    std::fs::create_dir_all(scheduler_path.parent().expect("scheduler parent"))
+        .expect("scheduler dir");
+    let store = SchedulerStore::new(scheduler_path);
+    let baseline = Baseline::new(BTreeMap::from([(
+        "light-a".to_owned(),
+        json!({"on": {"on": false}}),
+    )]))
+    .expect("baseline");
+    let target = TargetSpec::from_id("light-a", Some(SchedulerTargetKind::Light))
+        .expect("target spec");
+    let write_spec = WriteSpec::new(vec![
+        TargetWriteSpec::new(target, LightState::new().with_on(true)).expect("target write spec"),
+    ])
+    .expect("write spec");
+    let new_job = NewJob::new(
+        request_id,
+        Trigger::Delay { delay_ms: 1_000 },
+        write_spec,
+        baseline,
+    )
+    .with_options(JobOptions::new().with_bridge_time_zone("UTC"));
+    let job = match store.add_job(created_at_ms, new_job).expect("add scheduled job") {
+        AddJobOutcome::Created(job) | AddJobOutcome::Existing(job) => job,
+    };
+    let job_id = job.job_id().to_owned();
+    let notification_id = notification_id_for_job(&job_id);
+    let terminal = TerminalResult::new(TerminalStatus::Fired, completed_at_ms)
+        .with_summary("completed in e2e test")
+        .with_diagnostics(vec!["e2e test completed".to_owned()])
+        .with_targets(vec![
+            TargetResult::new("light-a", TargetResultStatus::AppliedVerified)
+                .with_verified(true, Vec::new())
+                .with_diagnostics(vec!["ok".to_owned()]),
+        ])
+        .with_attempts(1);
+    let mut metadata = serde_json::Map::new();
+    metadata.insert("notification_id".to_owned(), json!(notification_id));
+    metadata.insert("job_id".to_owned(), json!(job_id));
+    metadata.insert("request_id".to_owned(), json!(request_id));
+    metadata.insert("status".to_owned(), json!("fired"));
+    metadata.insert("completed_at_ms".to_owned(), json!(completed_at_ms));
+    metadata.insert("bridge_time_zone".to_owned(), json!("UTC"));
+    metadata.insert("summary".to_owned(), json!("completed in e2e test"));
+    if let Some(extra) = extra_metadata.as_object() {
+        for (key, value) in extra {
+            metadata.insert(key.clone(), value.clone());
+        }
+    }
+    let job_id_for_update = job_id.clone();
+    let metadata_for_update = metadata.clone();
+    store
+        .update(|data| {
+            data.mark_terminal(&job_id_for_update, terminal.clone())?;
+            data.admit_notification(
+                &job_id_for_update,
+                TerminalStatus::Fired,
+                completed_at_ms,
+                text.to_owned(),
+                metadata_for_update.clone(),
+            )?;
+            Ok(())
+        })
+        .expect("seed e2e scheduler notification");
+    (job_id, notification_id)
 }
 
 fn bridge_env<'a>(
@@ -2175,6 +2256,99 @@ fn scheduled_tools_create_list_cancel_persist_and_never_fire() {
         !store_text.contains(MODEL_TOKEN) && !store_text.contains(APP_KEY),
         "{store_text}"
     );
+    let log_contents = std::fs::read_to_string(&log_path).expect("state log");
+    assert_no_secrets(&output, &log_contents);
+}
+
+#[test]
+fn scheduler_notification_delivers_through_binary_and_lists_terminal_detail() {
+    let temp = TempDir::new("scheduler-notify-binary");
+    let fingerprint = cert_fingerprint(SERVER_CERT_DER);
+    let bridge = TestBridge::start(e2e_resources());
+    let log_path = temp.path().join("state.jsonl");
+    let log_text = log_path.to_string_lossy().into_owned();
+    let data_dir = temp.path().join("xdg-data");
+    let data_text = data_dir.to_string_lossy().into_owned();
+    let envs = bridge_env(&fingerprint, &log_text, &data_text);
+    let (job_id, notification_id) = seed_e2e_scheduler_notification(
+        &data_dir,
+        1_000,
+        2_000,
+        "req-e2e-notify-1",
+        &format!("Scheduled notification token {MODEL_TOKEN} key {APP_KEY}"),
+        json!({"detail": format!("token {MODEL_TOKEN} key {APP_KEY}")}),
+    );
+    let model = MockModel::start(|index, _| match index {
+        0 => ResponseSpec::sse(tool_call_events(&[(
+            "call-list-detail",
+            "hue_list_scheduled",
+            r#"{"detail":true}"#,
+        )])),
+        _ => ResponseSpec::sse(text_events("Notification handled.")),
+    });
+    let config = write_config(&temp, model.base_url());
+    let args = vec![
+        "--config".to_owned(),
+        config.display().to_string(),
+        "--bridge".to_owned(),
+        bridge.endpoint.to_string(),
+    ];
+    let output = run_binary(&args, Some("/quit\n"), &envs);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&output)
+    );
+    let stdout = stdout_text(&output);
+    let stderr = stderr_text(&output);
+    assert!(stdout.contains("Notification handled."), "{stdout}");
+    assert!(stderr.is_empty(), "{stderr}");
+    assert_no_secret("stdout", &stdout, MODEL_TOKEN);
+    assert_no_secret("stdout", &stdout, APP_KEY);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    let synthetic = requests[0]
+        .messages()
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .find(|content| {
+            content.contains(
+                "[synthetic_event origin=\"external\" source=\"hue-scheduler\" kind=\"scheduled_job_terminal\"",
+            )
+        })
+        .expect("synthetic event content")
+        .to_owned();
+    assert!(synthetic.contains(&notification_id), "{synthetic}");
+    assert!(synthetic.contains(&job_id), "{synthetic}");
+    assert!(synthetic.contains("[REDACTED]"), "{synthetic}");
+    assert_no_secret("synthetic event", &synthetic, MODEL_TOKEN);
+    assert_no_secret("synthetic event", &synthetic, APP_KEY);
+    for request in &requests {
+        let body = String::from_utf8_lossy(&request.body);
+        assert_no_secret("model request", &body, MODEL_TOKEN);
+        assert_no_secret("model request", &body, APP_KEY);
+    }
+    let detailed_results = tool_envelopes(&requests[1]);
+    assert_eq!(detailed_results.len(), 1);
+    assert_eq!(detailed_results[0]["ok"], true);
+    let result = &detailed_results[0]["result"];
+    assert_eq!(result["detail"], true);
+    let jobs = result["jobs"].as_array().expect("jobs");
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0]["job_id"], job_id);
+    assert_eq!(jobs[0]["status"], "fired");
+    assert!(jobs[0]["write_spec"].is_object());
+    assert!(jobs[0]["terminal_result"].is_object());
+    let data = SchedulerStore::new(data_dir.join("hue-lights").join("scheduler.json"))
+        .load()
+        .expect("load scheduler store");
+    let notification = data
+        .notifications()
+        .iter()
+        .find(|notification| notification.notification_id() == notification_id)
+        .expect("notification");
+    assert!(notification.is_delivered());
     let log_contents = std::fs::read_to_string(&log_path).expect("state log");
     assert_no_secrets(&output, &log_contents);
 }

@@ -406,6 +406,39 @@ The host passes the scheduler store path and `SchedulerStore` from
 `core/harness/src/host/state_path.rs` and `host/mod.rs`; open, lock, recovery,
 and resolution failures all surface as redacted startup failures.
 
+### Scheduler notifications
+
+The durable notification inbox lives in the scheduler store at
+`$XDG_DATA_HOME/hue-lights/scheduler.json` (fallback
+`$HOME/.local/share/hue-lights/scheduler.json`) and shares its exclusive owner
+lock with the scheduler. Each terminal job admits one notification with the
+stable ID `notification-<job_id>`, durable metadata, and a persisted result
+reference; re-admitting or restarting does not duplicate it. A delivered
+notification keeps its `delivered_at_ms` record for history and is never sent
+again.
+
+The host registers the `libharness` external-message callbacks only after
+`Harness::start` succeeds. In interactive REPL mode, `libharness` polls the
+oldest pending notification at idle boundaries (before a prompt and during the
+shared input waits), never during an active model turn and never in one-shot
+mode. Each notification becomes one synthetic event turn, not a normal user
+instruction, labelled `[synthetic_event origin="external"
+source="hue-scheduler" kind="scheduled_job_terminal" id="..."
+metadata={...}]` with the notification text and host metadata. The frame
+carries the job ID, request ID, status, trigger and anchor details, created,
+scheduled, and completed UTC instants, bridge time zone, per-target result
+summaries, skipped and drift details, diagnostics, and a `result_ref` pointing
+to the scheduler store file, job ID, and notification ID. `hue_list_scheduled`
+and its detail view continue to show terminal jobs while notifications drain.
+
+The host acknowledges a notification only after the synthetic turn succeeds.
+A failed or cancelled turn leaves `delivered_at_ms` unset so the same
+notification stays pending for retry on a later idle turn or restart. Frame
+text and metadata are redacted for the configured model `apiToken` and Hue
+application key before entering model history or display. Notification poll,
+frame, and acknowledgement errors are reported as redacted
+`hue-harness: ...` stderr lines and do not acknowledge the pending item.
+
 ## Host command-line interface
 
 Usage:

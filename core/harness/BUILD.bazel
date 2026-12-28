@@ -22,6 +22,7 @@ rust_library(
         "src/harness.rs",
         "src/lib.rs",
         "src/listener.rs",
+        "src/notification_inbox.rs",
         "src/reducer.rs",
         "src/scheduler_host.rs",
         "src/scheduler_worker.rs",
@@ -109,6 +110,7 @@ rust_test(
     },
     deps = [
         "//core/libhue:libhue",
+        "//core/scheduler:scheduler",
         "//third_party/ring:ring",
         "//third_party/rustls:rustls",
         "//third_party/serde_json:serde_json",
@@ -137,6 +139,7 @@ rust_library(
         "src/host/args.rs",
         "src/host/ffi.rs",
         "src/host/mod.rs",
+        "src/host/notifications.rs",
         "src/host/output.rs",
         "src/host/snapshot.rs",
         "src/host/state_path.rs",

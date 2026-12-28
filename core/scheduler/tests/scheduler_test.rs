@@ -10,17 +10,18 @@ use hue_scheduler::{
     ANCHOR_POLL_INTERVAL_MS, AddJobOutcome, Baseline, BridgeTime, BridgeTimeSource,
     CancelScheduledRequest, ControlError, CreateScheduledRequest, DriftTolerance, EngineHost,
     HostError, JobOptions, JobStatus, ListScheduledRequest, MAX_DRIFT_MIREK, MAX_JOB_DELAY_MS,
-    MAX_NOTIFICATIONS, MAX_OBSERVED_MAX_AGE_MS, MAX_PENDING_JOBS, MAX_PENDING_NOTIFICATIONS,
-    MAX_SCHEDULER_FILE_BYTES, MAX_TERMINAL_JOBS, MAX_WRITE_ATTEMPTS, NewJob, ObservedState,
-    ObservedStateReader, ObservedStateRequest, OnDrift, RETRY_WINDOW_MS, ResolvedTarget,
-    ResolvedTargets, ScheduledJob, ScheduledJobView, ScheduledWriteExecutor,
-    ScheduledWriteOutcome, ScheduledWriteRequest, SchedulerClock, SchedulerControl,
-    SchedulerData, SchedulerEngine, SchedulerError, SchedulerSleeper, SchedulerStore,
-    TargetKind, TargetResolver, TargetResult, TargetResultStatus, TargetSpec, TargetWriteSpec,
-    TerminalResult, TerminalStatus, TrackedTransition, TransitionTracker, Trigger,
-    TriggerSelection, WriteSpec, WriteVerification, format_utc_ms, notification_id_for_job,
-    parse_utc_timestamp, scheduler_owner_lock_path, scheduler_store_lock_path,
-    validate_duration_ms, validate_identifier, validate_pending_capacity,
+    MAX_NOTIFICATIONS, MAX_NOTIFICATION_METADATA_BYTES, MAX_OBSERVED_MAX_AGE_MS,
+    MAX_PENDING_JOBS, MAX_PENDING_NOTIFICATIONS, MAX_SCHEDULER_FILE_BYTES, MAX_TERMINAL_JOBS,
+    MAX_WRITE_ATTEMPTS, NewJob, ObservedState, ObservedStateReader, ObservedStateRequest, OnDrift,
+    RETRY_WINDOW_MS, ResolvedTarget, ResolvedTargets, SCHEDULER_STORE_FILE, ScheduledJob,
+    ScheduledJobView, ScheduledWriteExecutor, ScheduledWriteOutcome, ScheduledWriteRequest,
+    SchedulerClock, SchedulerControl, SchedulerData, SchedulerEngine, SchedulerError,
+    SchedulerNotification, SchedulerSleeper, SchedulerStore, TargetKind, TargetResolver,
+    TargetResult, TargetResultStatus, TargetSpec, TargetWriteSpec, TerminalResult,
+    TerminalStatus, TrackedTransition, TransitionTracker, Trigger, TriggerSelection, WriteSpec,
+    WriteVerification, format_utc_ms, notification_id_for_job, parse_utc_timestamp,
+    scheduler_owner_lock_path, scheduler_store_lock_path, validate_duration_ms,
+    validate_identifier, validate_pending_capacity,
 };
 use libhue::state::{DimmingState, DynamicsState};
 use libhue::{LightState, MAX_TRANSITION_DURATION_MS};
@@ -2216,7 +2217,7 @@ fn engine_fires_due_time_job_once_and_persists_results() {
         Trigger::Delay { delay_ms: 5_000 },
         &["light-1"],
         &baseline,
-        JobOptions::new(),
+        JobOptions::new().with_bridge_time_zone("Europe/Amsterdam"),
     );
     let engine = engine_for(&store, &host);
 
@@ -2308,13 +2309,103 @@ fn engine_fires_due_time_job_once_and_persists_results() {
         notification.metadata()["skipped_light_ids"],
         json!([])
     );
+    let metadata = notification.metadata();
+    assert_eq!(
+        metadata["notification_id"],
+        json!(notification.notification_id())
+    );
+    assert_eq!(metadata["request_id"], json!("req-fire"));
+    assert_eq!(metadata["created_at_ms"], json!(now));
+    assert_eq!(metadata["created_at"], json!(format_utc_ms(now)));
+    assert_eq!(metadata["scheduled_at_ms"], json!(now + 5_000));
+    assert_eq!(
+        metadata["scheduled_at"],
+        json!(format_utc_ms(now + 5_000))
+    );
+    assert_eq!(metadata["completed_at_ms"], json!(terminal.completed_at_ms()));
+    assert_eq!(
+        metadata["completed_at"],
+        json!(format_utc_ms(terminal.completed_at_ms()))
+    );
+    assert_eq!(metadata["bridge_time_zone"], json!("Europe/Amsterdam"));
+    assert_eq!(
+        metadata["trigger"],
+        json!({"type": "delay", "delay_ms": 5_000})
+    );
+    assert_eq!(metadata["anchor"], Value::Null);
+    assert_eq!(metadata["attempts"], json!(1));
+    assert_eq!(metadata["target_count"], json!(1));
+    assert_eq!(metadata["targets_truncated"], json!(false));
+    let targets = metadata["targets"].as_array().expect("metadata targets");
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0]["light_id"], json!("light-1"));
+    assert_eq!(targets[0]["status"], json!("applied_verified"));
+    assert_eq!(targets[0]["skipped"], json!(false));
+    assert_eq!(targets[0]["verified"], json!(true));
+    assert_eq!(targets[0]["changed_fields"], json!(["dimming"]));
+    assert_eq!(targets[0]["diagnostics"], json!(["ok"]));
+    assert_eq!(targets[0]["drift_fields"], json!([]));
+    assert_eq!(targets[0]["written_at_ms"], json!(now + 5_000));
+    assert_eq!(targets[0]["confirmed_at_ms"], json!(now + 10_000));
+    assert_eq!(targets[0]["transition_duration_ms"], json!(5_000));
+    assert_eq!(targets[0]["transition_ends_at_ms"], json!(now + 10_000));
+    assert_eq!(metadata["skipped_light_ids"], json!([]));
+    assert_eq!(metadata["skipped_details"], json!([]));
+    assert_eq!(metadata["drifted_light_ids"], json!([]));
+    assert_eq!(metadata["drift_change_count"], json!(0));
+    assert_eq!(metadata["drift_details"], json!([]));
+    assert_eq!(metadata["diagnostics"], json!(terminal.diagnostics()));
+    assert_eq!(metadata["diagnostics_truncated"], json!(false));
+    assert_eq!(
+        metadata["result_ref"],
+        json!({
+            "store_file": SCHEDULER_STORE_FILE,
+            "job_id": job.job_id(),
+            "notification_id": notification.notification_id(),
+        })
+    );
+    assert!(
+        serde_json::to_string(metadata).expect("metadata JSON").len()
+            <= MAX_NOTIFICATION_METADATA_BYTES
+    );
 
     let reloaded = SchedulerStore::new(&path).load().expect("reload store");
     assert_eq!(
         reloaded.job(job.job_id()).expect("reloaded job").status(),
         JobStatus::Terminal(TerminalStatus::Fired)
     );
+    assert_eq!(
+        reloaded
+            .job(job.job_id())
+            .expect("reloaded job")
+            .bridge_time_zone(),
+        Some("Europe/Amsterdam")
+    );
     assert_eq!(reloaded.notifications().len(), 1);
+}
+
+#[test]
+fn notification_metadata_rejects_oversized_metadata() {
+    let notification: SchedulerNotification = serde_json::from_value(json!({
+        "notification_id": "notification-job-000000000001",
+        "job_id": "job-000000000001",
+        "status": "fired",
+        "created_at_ms": 1_000,
+        "text": "Hue scheduled job job-000000000001 fired",
+        "metadata": {
+            "blob": "x".repeat(MAX_NOTIFICATION_METADATA_BYTES),
+        }
+    }))
+    .expect("notification JSON");
+    let error = notification
+        .validate()
+        .expect_err("oversized metadata must be rejected");
+    assert!(
+        error
+            .to_string()
+            .contains("notification metadata must be at most"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -2410,6 +2501,23 @@ fn engine_drift_aborts_by_default_and_skips_writes() {
         data.notifications()[0].metadata()["drifted_light_ids"],
         json!(["light-1"])
     );
+    let metadata = data.notifications()[0].metadata();
+    assert_eq!(metadata["drift_change_count"], json!(1));
+    assert_eq!(metadata["drift_details_truncated"], json!(false));
+    let drift_details = metadata["drift_details"]
+        .as_array()
+        .expect("drift details");
+    assert_eq!(drift_details.len(), 1);
+    assert_eq!(drift_details[0]["light_id"], json!("light-1"));
+    assert_eq!(drift_details[0]["field"], json!("dimming.brightness"));
+    assert_eq!(drift_details[0]["baseline"], json!(40.0));
+    assert_eq!(drift_details[0]["observed"], json!(90.0));
+    assert_eq!(
+        metadata["targets"][0]["drift_fields"],
+        json!(["dimming.brightness"])
+    );
+    assert_eq!(metadata["bridge_time_zone"], json!("unknown"));
+    assert_eq!(metadata["anchor"], Value::Null);
 }
 
 #[test]
@@ -2692,6 +2800,14 @@ fn engine_all_skipped_job_fires_without_write() {
         data.notifications()[0].metadata()["skipped_light_ids"],
         json!(["light-2"])
     );
+    let metadata = data.notifications()[0].metadata();
+    assert_eq!(metadata["skipped_details_truncated"], json!(false));
+    let skipped_details = metadata["skipped_details"]
+        .as_array()
+        .expect("skipped details");
+    assert_eq!(skipped_details.len(), 1);
+    assert_eq!(skipped_details[0]["light_id"], json!("light-2"));
+    assert_eq!(skipped_details[0]["status"], json!("skipped_off"));
 }
 
 #[test]

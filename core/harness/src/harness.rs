@@ -16,6 +16,7 @@ use crate::backend::{
     TransitionLedger, map_state_log_error,
 };
 use crate::listener::SseListenerHandle;
+use crate::notification_inbox::SchedulerInbox;
 use crate::service::HueService;
 use crate::state::SeedStatus;
 use crate::scheduler_host::SchedulerHost;
@@ -138,6 +139,7 @@ pub struct Harness {
     executor: ToolExecutor,
     scheduler_worker: Option<SchedulerWorker>,
     scheduler_owner_lock: Option<SchedulerOwnerLock>,
+    scheduler_inbox: Option<SchedulerInbox>,
 }
 
 impl Harness {
@@ -271,6 +273,9 @@ impl Harness {
             }
             _ => None,
         };
+        let scheduler_inbox = options.scheduler_store.clone().map(|store| {
+            SchedulerInbox::new(store, options.scheduler_clock.clone())
+        });
         let executor = ToolExecutor::new(
             backend.clone(),
             call_metrics,
@@ -286,7 +291,12 @@ impl Harness {
             executor,
             scheduler_worker,
             scheduler_owner_lock,
+            scheduler_inbox,
         })
+    }
+
+    pub fn scheduler_inbox(&self) -> Option<SchedulerInbox> {
+        self.scheduler_inbox.clone()
     }
 
     pub fn store(&self) -> &Store {

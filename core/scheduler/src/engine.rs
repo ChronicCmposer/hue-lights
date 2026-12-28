@@ -12,17 +12,28 @@ use crate::host::{
 };
 use crate::model::{
     Baseline, DriftChange, DriftTolerance, JobStatus, MAX_DIAGNOSTIC_BYTES, MAX_DIAGNOSTICS,
-    MAX_NOTIFICATION_TEXT_BYTES, MAX_SUMMARY_BYTES, OnDrift, ScheduledJob, SchedulerData,
-    SchedulerError, TargetResult, TargetResultStatus, TargetSpec, TerminalResult, TerminalStatus,
-    Trigger, WriteSpec, fired_transition_end_at_ms,
+    MAX_NOTIFICATION_METADATA_BYTES, MAX_NOTIFICATION_TEXT_BYTES, MAX_SUMMARY_BYTES,
+    SCHEDULER_STORE_FILE, OnDrift, ScheduledJob, SchedulerData, SchedulerError, TargetResult,
+    TargetResultStatus, TargetSpec, TerminalResult, TerminalStatus, Trigger, WriteSpec,
+    fired_transition_end_at_ms, notification_id_for_job,
 };
 use crate::store::SchedulerStore;
+use crate::time::format_utc_ms;
 use libhue::LightState;
 
 pub const MAX_WRITE_ATTEMPTS: usize = 3;
 pub const RETRY_WINDOW_MS: u64 = 30_000;
 pub const RETRY_DELAYS_MS: [u64; MAX_WRITE_ATTEMPTS - 1] = [5_000, 15_000];
 pub const ANCHOR_POLL_INTERVAL_MS: u64 = 200;
+const NOTIFICATION_MAX_TARGETS: usize = 16;
+const NOTIFICATION_MAX_DIAGNOSTICS: usize = 8;
+const NOTIFICATION_DIAGNOSTIC_BYTES: usize = 320;
+const NOTIFICATION_TARGET_DIAGNOSTICS: usize = 2;
+const NOTIFICATION_TARGET_DIAGNOSTIC_BYTES: usize = 192;
+const NOTIFICATION_MAX_SKIPPED_DETAILS: usize = 16;
+const NOTIFICATION_MAX_DRIFT_DETAILS: usize = 16;
+const NOTIFICATION_MAX_DRIFT_VALUE_BYTES: usize = 160;
+const NOTIFICATION_FALLBACK_SUMMARY_BYTES: usize = 256;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineError {
@@ -806,7 +817,10 @@ pub(crate) fn finalize_terminal_single(
     job_id: &str,
     terminal: &TerminalResult,
 ) -> Result<(), SchedulerError> {
-    let (text, metadata) = notification_payload(job_id, terminal);
+    let job = data.job(job_id).cloned().ok_or_else(|| {
+        SchedulerError::Validation(format!("job {job_id} was not found"))
+    })?;
+    let (text, metadata) = notification_payload(&job, terminal);
     data.mark_terminal(job_id, terminal.clone())?;
     data.admit_notification(
         job_id,
@@ -842,7 +856,9 @@ fn cancel_pending_dependents(
     Ok(cancelled)
 }
 
-fn notification_payload(job_id: &str, terminal: &TerminalResult) -> (String, Map<String, Value>) {
+fn notification_payload(job: &ScheduledJob, terminal: &TerminalResult) -> (String, Map<String, Value>) {
+    let job_id = job.job_id();
+    let notification_id = notification_id_for_job(job_id);
     let status = terminal.status();
     let label = match status {
         TerminalStatus::Fired => "fired",
@@ -871,20 +887,283 @@ fn notification_payload(job_id: &str, terminal: &TerminalResult) -> (String, Map
         .filter(|target| !target.drift().is_empty())
         .map(TargetResult::light_id)
         .collect();
+    let targets_truncated = terminal.targets().len() > NOTIFICATION_MAX_TARGETS;
+    let targets: Vec<Value> = terminal
+        .targets()
+        .iter()
+        .take(NOTIFICATION_MAX_TARGETS)
+        .map(notification_target_summary)
+        .collect();
+    let skipped_details_truncated = terminal
+        .targets()
+        .iter()
+        .filter(|target| target.skipped())
+        .count()
+        > NOTIFICATION_MAX_SKIPPED_DETAILS;
+    let skipped_details: Vec<Value> = terminal
+        .targets()
+        .iter()
+        .filter(|target| target.skipped())
+        .take(NOTIFICATION_MAX_SKIPPED_DETAILS)
+        .map(notification_target_detail)
+        .collect();
+    let mut drift_details = Vec::new();
+    let mut drift_change_count = 0usize;
+    let mut drift_details_truncated = false;
+    for target in terminal.targets() {
+        for change in target.drift() {
+            drift_change_count += 1;
+            if drift_details.len() >= NOTIFICATION_MAX_DRIFT_DETAILS {
+                drift_details_truncated = true;
+                continue;
+            }
+            drift_details.push(json!({
+                "light_id": target.light_id(),
+                "field": change.field(),
+                "baseline": compact_value(change.baseline(), NOTIFICATION_MAX_DRIFT_VALUE_BYTES),
+                "observed": compact_value(change.observed(), NOTIFICATION_MAX_DRIFT_VALUE_BYTES),
+            }));
+        }
+    }
+    let diagnostics_truncated = terminal.diagnostics().len() > NOTIFICATION_MAX_DIAGNOSTICS
+        || terminal
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.len() > NOTIFICATION_DIAGNOSTIC_BYTES);
+    let diagnostics: Vec<String> = terminal
+        .diagnostics()
+        .iter()
+        .take(NOTIFICATION_MAX_DIAGNOSTICS)
+        .map(|diagnostic| truncate_text(diagnostic, NOTIFICATION_DIAGNOSTIC_BYTES))
+        .collect();
+    let scheduled_at_ms = job.scheduled_at_ms();
+    let result_ref = json!({
+        "store_file": SCHEDULER_STORE_FILE,
+        "job_id": job_id,
+        "notification_id": notification_id,
+    });
     let mut metadata = Map::new();
+    metadata.insert("notification_id".to_owned(), json!(notification_id));
     metadata.insert("job_id".to_owned(), json!(job_id));
+    metadata.insert("request_id".to_owned(), json!(job.request_id()));
     metadata.insert("status".to_owned(), json!(status.as_str()));
+    metadata.insert("created_at_ms".to_owned(), json!(job.created_at_ms()));
+    metadata.insert(
+        "created_at".to_owned(),
+        json!(format_utc_ms(job.created_at_ms())),
+    );
+    metadata.insert("scheduled_at_ms".to_owned(), json!(scheduled_at_ms));
+    metadata.insert(
+        "scheduled_at".to_owned(),
+        json!(scheduled_at_ms.map(format_utc_ms)),
+    );
     metadata.insert(
         "completed_at_ms".to_owned(),
         json!(terminal.completed_at_ms()),
     );
+    metadata.insert(
+        "completed_at".to_owned(),
+        json!(format_utc_ms(terminal.completed_at_ms())),
+    );
+    metadata.insert(
+        "bridge_time_zone".to_owned(),
+        json!(job.bridge_time_zone().unwrap_or("unknown")),
+    );
+    metadata.insert("trigger".to_owned(), json!(job.trigger()));
+    metadata.insert("anchor".to_owned(), notification_anchor_metadata(job));
+    metadata.insert("summary".to_owned(), json!(summary));
     metadata.insert("attempts".to_owned(), json!(terminal.attempts()));
     metadata.insert("target_count".to_owned(), json!(terminal.targets().len()));
-    metadata.insert("summary".to_owned(), json!(summary));
-    metadata.insert("diagnostics".to_owned(), json!(terminal.diagnostics()));
+    metadata.insert("targets".to_owned(), Value::Array(targets));
+    metadata.insert("targets_truncated".to_owned(), json!(targets_truncated));
     metadata.insert("skipped_light_ids".to_owned(), json!(skipped));
+    metadata.insert("skipped_light_ids_truncated".to_owned(), json!(false));
     metadata.insert("drifted_light_ids".to_owned(), json!(drifted));
+    metadata.insert("drifted_light_ids_truncated".to_owned(), json!(false));
+    metadata.insert("skipped_details".to_owned(), Value::Array(skipped_details));
+    metadata.insert(
+        "skipped_details_truncated".to_owned(),
+        json!(skipped_details_truncated),
+    );
+    metadata.insert("drift_change_count".to_owned(), json!(drift_change_count));
+    metadata.insert("drift_details".to_owned(), Value::Array(drift_details));
+    metadata.insert(
+        "drift_details_truncated".to_owned(),
+        json!(drift_details_truncated),
+    );
+    metadata.insert("diagnostics".to_owned(), json!(diagnostics));
+    metadata.insert(
+        "diagnostics_truncated".to_owned(),
+        json!(diagnostics_truncated),
+    );
+    metadata.insert("result_ref".to_owned(), result_ref);
+    fit_notification_metadata(&mut metadata);
     (text, metadata)
+}
+
+fn notification_target_summary(target: &TargetResult) -> Value {
+    json!({
+        "light_id": target.light_id(),
+        "status": target.status().as_str(),
+        "skipped": target.skipped(),
+        "verified": target.verified(),
+        "changed_fields": target.changed_fields(),
+        "diagnostics": target
+            .diagnostics()
+            .iter()
+            .take(NOTIFICATION_TARGET_DIAGNOSTICS)
+            .map(|diagnostic| truncate_text(diagnostic, NOTIFICATION_TARGET_DIAGNOSTIC_BYTES))
+            .collect::<Vec<String>>(),
+        "drift_fields": target
+            .drift()
+            .iter()
+            .map(DriftChange::field)
+            .collect::<Vec<&str>>(),
+        "written_at_ms": target.written_at_ms(),
+        "confirmed_at_ms": target.confirmed_at_ms(),
+        "transition_duration_ms": target.transition_duration_ms(),
+        "transition_ends_at_ms": target.transition_ends_at_ms(),
+    })
+}
+
+fn notification_target_detail(target: &TargetResult) -> Value {
+    json!({
+        "light_id": target.light_id(),
+        "status": target.status().as_str(),
+        "diagnostics": target
+            .diagnostics()
+            .iter()
+            .take(NOTIFICATION_TARGET_DIAGNOSTICS)
+            .map(|diagnostic| truncate_text(diagnostic, NOTIFICATION_TARGET_DIAGNOSTIC_BYTES))
+            .collect::<Vec<String>>(),
+    })
+}
+
+fn notification_anchor_metadata(job: &ScheduledJob) -> Value {
+    if !job.trigger().is_anchor() {
+        return Value::Null;
+    }
+    let predecessor_job_id = match job.trigger() {
+        Trigger::AfterJob { job_id } => Some(job_id.clone()),
+        _ => None,
+    };
+    let expected_light_ids = job
+        .anchor_expected_state()
+        .map(|baseline| baseline.lights().keys().cloned().collect::<Vec<String>>());
+    json!({
+        "predecessor_job_id": predecessor_job_id,
+        "expected_end_at_ms": job.anchor_expected_end_at_ms(),
+        "expected_end_at": job.anchor_expected_end_at_ms().map(format_utc_ms),
+        "expected_light_ids": expected_light_ids,
+    })
+}
+
+fn fit_notification_metadata(metadata: &mut Map<String, Value>) {
+    if metadata_fits(metadata) {
+        return;
+    }
+    for (key, flag) in [
+        ("targets", "targets_truncated"),
+        ("drift_details", "drift_details_truncated"),
+        ("skipped_details", "skipped_details_truncated"),
+        ("diagnostics", "diagnostics_truncated"),
+        ("skipped_light_ids", "skipped_light_ids_truncated"),
+        ("drifted_light_ids", "drifted_light_ids_truncated"),
+    ] {
+        trim_metadata_array(metadata, key, flag);
+        if metadata_fits(metadata) {
+            return;
+        }
+    }
+    if let Some(Value::String(summary)) = metadata.get("summary").cloned() {
+        metadata.insert(
+            "summary".to_owned(),
+            json!(truncate_text(&summary, NOTIFICATION_FALLBACK_SUMMARY_BYTES)),
+        );
+    }
+    if metadata_fits(metadata) {
+        return;
+    }
+    let mut minimal = Map::new();
+    for key in [
+        "notification_id",
+        "job_id",
+        "request_id",
+        "status",
+        "created_at_ms",
+        "created_at",
+        "scheduled_at_ms",
+        "scheduled_at",
+        "completed_at_ms",
+        "completed_at",
+        "bridge_time_zone",
+        "summary",
+        "target_count",
+        "result_ref",
+        "trigger",
+        "anchor",
+    ] {
+        if let Some(value) = metadata.get(key) {
+            minimal.insert(key.to_owned(), compact_value(value, 256));
+        }
+    }
+    minimal.insert("truncated".to_owned(), json!(true));
+    *metadata = minimal;
+    if metadata_fits(metadata) {
+        return;
+    }
+    let mut bare = Map::new();
+    for key in [
+        "notification_id",
+        "job_id",
+        "request_id",
+        "status",
+        "completed_at_ms",
+        "completed_at",
+        "result_ref",
+    ] {
+        if let Some(value) = metadata.get(key) {
+            bare.insert(key.to_owned(), compact_value(value, 96));
+        }
+    }
+    bare.insert("truncated".to_owned(), json!(true));
+    *metadata = bare;
+}
+
+fn trim_metadata_array(metadata: &mut Map<String, Value>, key: &str, flag: &str) {
+    loop {
+        if metadata_fits(metadata) {
+            return;
+        }
+        let items = match metadata.get(key) {
+            Some(Value::Array(items)) => items.clone(),
+            _ => return,
+        };
+        if items.is_empty() {
+            return;
+        }
+        let mut trimmed = items;
+        trimmed.pop();
+        metadata.insert(key.to_owned(), Value::Array(trimmed));
+        metadata.insert(flag.to_owned(), json!(true));
+    }
+}
+
+fn metadata_fits(metadata: &Map<String, Value>) -> bool {
+    serde_json::to_string(metadata)
+        .map(|text| text.len() <= MAX_NOTIFICATION_METADATA_BYTES)
+        .unwrap_or(false)
+}
+
+fn compact_value(value: &Value, max_bytes: usize) -> Value {
+    let serialized = match serde_json::to_string(value) {
+        Ok(serialized) => serialized,
+        Err(_) => return Value::Null,
+    };
+    if serialized.len() <= max_bytes {
+        return value.clone();
+    }
+    Value::String(truncate_text(&serialized, max_bytes))
 }
 
 fn resolved_light_states(

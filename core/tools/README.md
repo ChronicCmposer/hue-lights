@@ -285,7 +285,10 @@ A predecessor failure, rejection, drift abort, or cancellation fails closed by
 cancelling its pending `after_job` dependents; there is no `run_anyway`
 override. Scheduled control failures use the tool error envelope with
 categories `validation`, `not_found`, `not_pending`, `host`, or `store`, and
-`hue_set_at` echoes its `request_id` on failure.
+`hue_set_at` echoes its `request_id` on failure. Terminal jobs also admit one
+durable notification with stable metadata and a persisted result reference;
+the harness delivers it as a synthetic event at a REPL idle boundary and
+acknowledges it only after a successful turn.
 
 ### Scheduling and diagnostic tools
 

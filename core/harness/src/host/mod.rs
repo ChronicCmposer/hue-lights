@@ -1,5 +1,6 @@
 mod args;
 mod ffi;
+mod notifications;
 mod output;
 mod snapshot;
 mod state_path;
@@ -9,11 +10,13 @@ use std::future::Future;
 use std::io::BufRead;
 use std::os::raw::{c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use hue_harness_core::{
-    FileStateLogger, FileToolMetricsLogger, Harness, HarnessOptions, StateUpdateLogger,
-    ToolExecutor, ToolMetricsLogger, ToolMetricsWarning, resolve_startup_with_discovery,
+    FileStateLogger, FileToolMetricsLogger, Harness, HarnessOptions, SchedulerInbox,
+    StateUpdateLogger, ToolExecutor, ToolMetricsLogger, ToolMetricsWarning,
+    resolve_startup_with_discovery,
 };
 use hue_scheduler::SchedulerStore;
 use libhue::{
@@ -56,11 +59,19 @@ impl SessionIoState {
     }
 }
 
+struct NotificationState {
+    inbox: SchedulerInbox,
+    secrets: Vec<String>,
+    stderr: SharedWriter,
+    frame: Mutex<Option<CString>>,
+}
+
 struct CallbackContext {
     executor: ToolExecutor,
     trust: BridgeTrustConfig,
     executor_output: Mutex<Option<CString>>,
     io: Option<SessionIoState>,
+    notifications: Option<NotificationState>,
 }
 
 impl CallbackContext {
@@ -236,6 +247,93 @@ unsafe extern "C" fn clear_screen_callback(user_data: *mut c_void) -> c_int {
         if context.io.is_some() { 0 } else { 1 }
     }));
     outcome.unwrap_or(1)
+}
+
+unsafe extern "C" fn external_message_next_callback(user_data: *mut c_void) -> *const c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if user_data.is_null() {
+            return ptr::null();
+        }
+        let context = unsafe { &*(user_data as *const CallbackContext) };
+        let Some(state) = context.notifications.as_ref() else {
+            return ptr::null();
+        };
+        let notification = match state.inbox.oldest_pending() {
+            Ok(Some(notification)) => notification,
+            Ok(None) => return ptr::null(),
+            Err(error) => {
+                write_notification_error(
+                    state,
+                    &format!("scheduler notification poll failed: {error}"),
+                );
+                return ptr::null();
+            }
+        };
+        let secrets: Vec<&str> = state.secrets.iter().map(String::as_str).collect();
+        let frame = match notifications::build_frame(&notification, &secrets) {
+            Ok(frame) => frame,
+            Err(error) => {
+                write_notification_error(state, &error);
+                return ptr::null();
+            }
+        };
+        let cstring = match CString::new(frame) {
+            Ok(cstring) => cstring,
+            Err(_) => {
+                write_notification_error(state, "synthetic notification frame contains a NUL byte");
+                return ptr::null();
+            }
+        };
+        let pointer = cstring.as_ptr();
+        let mut guard = state
+            .frame
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(cstring);
+        pointer
+    }));
+    match outcome {
+        Ok(pointer) => pointer,
+        Err(_) => ptr::null(),
+    }
+}
+
+unsafe extern "C" fn external_message_ack_callback(
+    user_data: *mut c_void,
+    message_id: *const c_char,
+) -> c_int {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if user_data.is_null() || message_id.is_null() {
+            return 1;
+        }
+        let context = unsafe { &*(user_data as *const CallbackContext) };
+        let Some(state) = context.notifications.as_ref() else {
+            return 1;
+        };
+        let id = match unsafe { CStr::from_ptr(message_id) }.to_str() {
+            Ok(id) => id,
+            Err(_) => return 1,
+        };
+        match state.inbox.acknowledge(id) {
+            Ok(()) => 0,
+            Err(error) => {
+                write_notification_error(
+                    state,
+                    &format!("acknowledge scheduler notification {id} failed: {error}"),
+                );
+                1
+            }
+        }
+    }));
+    match outcome {
+        Ok(code) => code,
+        Err(_) => 1,
+    }
+}
+
+fn write_notification_error(state: &NotificationState, message: &str) {
+    let secrets: Vec<&str> = state.secrets.iter().map(String::as_str).collect();
+    write_error(&state.stderr, &secrets, message);
 }
 
 fn redact_message(secrets: &[&str], text: &str) -> String {
@@ -524,11 +622,19 @@ fn run_session(
     } else {
         None
     };
+    let notification_state = harness.scheduler_inbox().map(|inbox| NotificationState {
+        inbox,
+        secrets: vec![config.api_token.clone(), app_key.to_owned()],
+        stderr: stderr.clone(),
+        frame: Mutex::new(None),
+    });
+    let external_messages_enabled = notification_state.is_some();
     let context = Box::new(CallbackContext {
         executor: harness.tool_executor(),
         trust: trust.clone(),
         executor_output: Mutex::new(None),
         io: io_state,
+        notifications: notification_state,
     });
     let context_pointer = Box::into_raw(context);
     let result = ffi::run_session(&ffi::SessionOptions {
@@ -545,6 +651,10 @@ fn run_session(
         io,
         build_info_json: &build_info_json,
         config_path,
+        external_message_next: external_messages_enabled
+            .then_some(external_message_next_callback),
+        external_message_ack: external_messages_enabled
+            .then_some(external_message_ack_callback),
     });
     unsafe { drop(Box::from_raw(context_pointer)) };
     match result {

@@ -1,6 +1,6 @@
 ---
 status: in-progress
-phase: 11
+phase: 12
 updated: 2026-12-28
 ---
 
@@ -412,27 +412,27 @@ direction added by the user on 2026-12-28.
 
 ### Phase P12: Scheduler notification delivery through the libharness hook
 
-- [ ] P12.1 Mirror the new libharness session-option callback fields in
+- [x] P12.1 Mirror the new libharness session-option callback fields in
   `core/harness/src/host/ffi.rs` and `core/harness/src/host/mod.rs`. Have the host feed the
   scheduler durable inbox's oldest pending notification as a synthetic frame, acknowledge only
   after a successful turn, keep failed notifications pending for retry, and redact secrets in
   both frame content and metadata.
-- [ ] P12.2 Format scheduler terminal notifications with stable IDs and metadata (job ID,
+- [x] P12.2 Format scheduler terminal notifications with stable IDs and metadata (job ID,
   status, trigger/anchor, scheduled and completed UTC times, bridge time zone, per-target
   result summary, skipped/drift details, diagnostics) and persisted result references. Ensure
   one notification per terminal job, no duplicates after restart, and no normal-user wording.
-- [ ] P12.3 Add host/e2e coverage with injected IO and the real harness binary using temporary
+- [x] P12.3 Add host/e2e coverage with injected IO and the real harness binary using temporary
   data directories and loopback model fixtures: preloaded pending notification drains at idle,
   becomes a synthetic turn, acknowledges and disappears; a second pending item drains on the
   next idle turn; failed turn leaves it pending; `hue_list_scheduled` still shows terminal
   jobs; no notification interrupts an active turn.
-- [ ] P12.4 Update `core/harness/README.md` and any relevant hue-lights docs for the notification
+- [x] P12.4 Update `core/harness/README.md` and any relevant hue-lights docs for the notification
   contract, durable inbox path, synthetic message labeling, idle-only/REPL-only behavior, and
   ack/retry semantics.
-- [ ] P12.5 Verify:
+- [x] P12.5 Verify:
   `bazel build //core/harness/... --jobs=1` and
   `bazel test //core/harness:host_test //core/harness:host_binary_test //core/harness:e2e_test //core/scheduler:scheduler_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P12.6 Review and log defects (`P12-NN` or `No defects found.`); commit locally.
+- [x] P12.6 Review and log defects (`P12-NN` or `No defects found.`); commit locally.
 
 ### Phase P13: Final verification and defect audit
 
@@ -474,3 +474,5 @@ direction added by the user on 2026-12-28.
 - 2026-12-28: Phase P10 complete and gate passed. `/root/dev/harness` now has the generic idle external-message hook: trailing optional `external_message_next` / `external_message_ack` callbacks on `libharness_session_options` (both-or-neither validation), bounded required-field JSON synthetic frames with stable non-echoing validation errors, idle polling before prompts and at the ~100 ms TTY editor and non-TTY/injected input waits without active-turn, one-shot, or shutdown polling, one synthetic message per new model turn oldest-first, acknowledgement only after a successful turn with the original stable ID, pending retry with polling paused after failed/cancelled turns, additive `ChatMessage::SyntheticEvent` history/prompt rendering with explicit `[synthetic_event ...]` origin/source/kind/id/metadata labeling, secret redaction across all frame fields, and README hook documentation; tests cover callback validation/panics, malformed frames, injected/editor idle delivery, one-per-turn ordering, metadata/label rendering, ack success/failure, retry after failure, shutdown, one-shot non-drain, and secret redaction. Fixed P10-01 (unknown-field error echoed frame key); no open Critical or High defect. Verification: `bazel build //core/framework/... --jobs=1` passed (41 targets); `bazel test //core/framework:c_api_test //core/framework:session_test //core/framework:input_test //core/framework:editor_test //core/framework:build_info_test --jobs=1 --nocache_test_results --test_output=errors` passed 5/5; additional `bazel test //core/framework/... --jobs=1 --nocache_test_results --test_output=errors` passed 28/28. Committed locally in `/root/dev/harness`; no push, tag, publish, or deploy; Phase P11 may proceed.
 
 - 2026-12-28: Phase P11 complete and gate passed. Harness `main` (`7cb1f28a4b77e1127f895e9d808c3d52f51d6021`, idle external-message hook) was pushed to `origin` and `github`; `bazel run //:bump_version -- patch` created and pushed annotated tag `v0.3.36` (after existing `v0.3.33`-`v0.3.35`); `bazel build --config=release --jobs=1 //:harness_opencode_arm64_deployment //:libharness_linux_aarch64_musl` and `bazel run --config=release --jobs=1 //:publish` passed, producing `/root/Downloads/libharness-linux-aarch64-musl-v0.3.36.tar.gz` (17,060,626 bytes, SHA-256 `81b2393b2f38287e6403a7887db03be048207dc5bd47ff49c7ddcdc45148c184`; `lib/libharness.a` SHA-256 `db1e576d287dad21ae2223e8b4c482a7815aa0c6f0a74c65428cf25f195089b8`; `include/libharness.h` SHA-256 `fcdc6b5eba6cac6facc852a15c3dbe3dfc37797518fd1b393377230a16fd2cad`). GitHub release `v0.3.36` was created with the matching asset (asset URL `https://github.com/ChronicCmposer/harness/releases/download/v0.3.36/libharness-linux-aarch64-musl-v0.3.36.tar.gz`, digest and size match; published 2026-12-28T07:19:06Z) and prior tags/assets were untouched; harness README provenance was updated. Verified the archive is stripped (zero `.debug_*` sections across 1,894 members), carries `BUILD-INFO.txt` `GIT_TAG=v0.3.36`/`GIT_COMMIT=7cb1f28a4b77e1127f895e9d808c3d52f51d6021`, and `include/libharness.h` declares the `external_message_next`/`external_message_ack` hook fields. Hue-lights `third_party/libharness/pin.json`, `third_party/README.md`, `AGENTS.md`, and `tools/smoke/libharness_smoke_test.rs` were updated to `0.3.36`/commit `7cb1f28a4b77e1127f895e9d808c3d52f51d6021`; logged `P11-01` (stale expected-next-tag note), `P11-02` (release-config `workspace_status` bootstrap), and `P11-03` (hook adds struct fields, not a new link symbol), all Info/fixed; no open Critical or High defect. Verification: `bazel build --workspace_status_command=/bin/true //third_party/workspace-tools:workspace_status --jobs=1` passed; `bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test //tools/smoke:libharness_smoke_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 93/93; `bazel build //core/harness:hue_harness --jobs=1` passed. Harness and hue-lights phase commits are local-only; no hue-lights push, tag, release, or deploy; Phase P12 may proceed.
+
+- 2026-12-28: Phase P12 complete and gate passed. `core/harness` now mirrors the pinned libharness trailing `external_message_next`/`external_message_ack` session-option callbacks and feeds the durable scheduler store notification inbox to idle synthetic turns: the host reads the oldest undelivered notification, builds a bounded `[synthetic_event origin="external" source="hue-scheduler" kind="scheduled_job_terminal" ...]` frame containing the stable notification ID, status, trigger/anchor details, created/scheduled/completed UTC instants, bridge time zone, per-target result summaries, skipped/drift details, diagnostics, and a `result_ref` for the scheduler store file/job/notification, redacts both frame text and metadata for the model `apiToken` and Hue application key, and acknowledges `delivered_at_ms` only after a successful turn; failed/cancelled turns stay pending for retry, acknowledged notifications are not replayed after restart, startup failure cannot acknowledge, and one-shot/active turns never poll. Scheduler terminal notifications now persist stable per-job IDs and bounded metadata with idempotent admission in one terminal transaction, and job records capture the bridge time zone for notification metadata. Host and e2e tests cover ordered idle drain, synthetic-turn rendering and redaction, failed-turn pending retry, terminal detail visibility through `hue_list_scheduled`, restart non-replay, startup failure non-ack, and synthetic-turn tool calls; READMEs document the notification contract, durable inbox path, synthetic labeling, REPL-idle-only behavior, and ack/retry semantics. Logged P12-01 (Info/fixed: host loopback bridge tests lacked an HTTP `Date` header so bridge-time scheduler tool calls are covered in e2e instead). Verification: `bazel build //core/harness/... --jobs=1` passed; `bazel test //core/harness:host_test //core/harness:host_binary_test //core/harness:e2e_test //core/scheduler:scheduler_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 7/7; `bazel test //tools/smoke:libharness_smoke_test --jobs=1 --nocache_test_results --test_output=errors` passed. No open Critical or High defect; Phase P13 may proceed.
