@@ -4,6 +4,7 @@ mod effects;
 mod harness;
 mod listener;
 mod reducer;
+mod scheduler_host;
 mod service;
 mod state;
 mod state_log;

@@ -1,9 +1,18 @@
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
+use hue_scheduler::{
+    Baseline, BridgeTime, BridgeTimeSource, CancelScheduledRequest, CancelScheduledResult,
+    ControlError, CreateScheduledRequest, CreateScheduledResult, DriftTolerance, HostError,
+    ListScheduledRequest, ListScheduledResult, OnDrift, ResolvedTarget, ResolvedTargets,
+    SchedulerControl, SchedulerStore, TargetResolver, TargetSpec, Trigger,
+    format_utc_ms,
+};
 use hue_tools::{
     BRIDGE_INFO_TOOL, BrightnessAdjustment, CREATE_BEHAVIOR_INSTANCE_TOOL, CREATE_SCENE_TOOL,
     CREATE_SMART_SCENE_TOOL, DELETE_BEHAVIOR_INSTANCE_TOOL, DELETE_SCENE_TOOL,
-    DELETE_SMART_SCENE_TOOL, GET_GROUP_TOOL, GET_LIGHT_TOOL, HUE_ADJUST_TOOL, HUE_SET_TOOL,
+    DELETE_SMART_SCENE_TOOL, GET_GROUP_TOOL, GET_LIGHT_TOOL, HUE_ADJUST_TOOL,
+    HUE_CANCEL_SCHEDULED_TOOL, HUE_LIST_SCHEDULED_TOOL, HUE_SET_AT_TOOL, HUE_SET_TOOL,
     HueBackend, HueReadResult, HueResult, HueWriteResult, LIST_GROUPS_TOOL, LIST_LIGHTS_TOOL,
     LIST_SCENES_TOOL, MAX_SET_TARGETS, MAX_VERIFY_MAX_MS, RECALL_SCENE_TOOL, ResourceWriteResult,
     SET_GROUP_TOOL, SET_LIGHT_TOOL, SceneLightResult, SceneRecallResult, TargetSelector,
@@ -64,6 +73,16 @@ enum RecordedCall {
     DeleteBehaviorInstance { id: String },
     CreateScene { request: Value },
     DeleteScene { id: String },
+    CreateScheduled {
+        request_id: String,
+        trigger: Option<Trigger>,
+        on_drift: OnDrift,
+        include_off: bool,
+        drift_tolerance: Option<DriftTolerance>,
+        target_count: usize,
+    },
+    ListScheduled { detail: bool },
+    CancelScheduled { job_id: String },
 }
 
 struct FakeBackend {
@@ -90,6 +109,7 @@ struct FakeBackend {
     set_light_attempts: Vec<VerificationAttempt>,
     set_light_confirmed_at: Option<String>,
     calls: Mutex<Vec<RecordedCall>>,
+    scheduler: Option<SchedulerControl>,
 }
 
 impl FakeBackend {
@@ -118,6 +138,7 @@ impl FakeBackend {
             set_light_attempts: Vec::new(),
             set_light_confirmed_at: None,
             calls: Mutex::new(Vec::new()),
+            scheduler: None,
         }
     }
 
@@ -570,6 +591,50 @@ impl HueBackend for FakeBackend {
         *self.last_verification.lock().expect("verification lock") = Some(verification);
         self.delete_scene(id)
     }
+
+    fn create_scheduled(
+        &self,
+        request: &CreateScheduledRequest,
+    ) -> Result<CreateScheduledResult, ControlError> {
+        self.record(RecordedCall::CreateScheduled {
+            request_id: request.request_id().to_owned(),
+            trigger: request.trigger().clone().into_trigger().ok(),
+            on_drift: request.on_drift(),
+            include_off: request.include_off(),
+            drift_tolerance: request.drift_tolerance().cloned(),
+            target_count: request.write_spec().targets().len(),
+        });
+        let control = self.scheduler.as_ref().ok_or_else(|| {
+            ControlError::Host(HostError::new("scheduler is not configured"))
+        })?;
+        control.create(request.clone())
+    }
+
+    fn list_scheduled(
+        &self,
+        request: &ListScheduledRequest,
+    ) -> Result<ListScheduledResult, ControlError> {
+        self.record(RecordedCall::ListScheduled {
+            detail: request.detail(),
+        });
+        let control = self.scheduler.as_ref().ok_or_else(|| {
+            ControlError::Host(HostError::new("scheduler is not configured"))
+        })?;
+        control.list(*request)
+    }
+
+    fn cancel_scheduled(
+        &self,
+        request: &CancelScheduledRequest,
+    ) -> Result<CancelScheduledResult, ControlError> {
+        self.record(RecordedCall::CancelScheduled {
+            job_id: request.job_id().to_owned(),
+        });
+        let control = self.scheduler.as_ref().ok_or_else(|| {
+            ControlError::Host(HostError::new("scheduler is not configured"))
+        })?;
+        control.cancel(request.clone())
+    }
 }
 
 fn definition(name: &str) -> ToolDefinition {
@@ -711,6 +776,9 @@ fn tool_definitions_expose_twenty_seven_tools_in_resource_order() {
             DELETE_SCENE_TOOL,
             HUE_SET_TOOL,
             HUE_ADJUST_TOOL,
+            HUE_SET_AT_TOOL,
+            HUE_LIST_SCHEDULED_TOOL,
+            HUE_CANCEL_SCHEDULED_TOOL,
         ]
     );
     for definition in &definitions {
@@ -4113,5 +4181,560 @@ fn scheduling_write_rejection_returns_rejected_result_and_diagnostics() {
                 "diagnostics": ["bad config"]
             }
         })
+    );
+}
+
+struct ToolScheduleHost {
+    now_ms: u64,
+}
+
+impl BridgeTimeSource for ToolScheduleHost {
+    fn bridge_time(&self) -> Result<BridgeTime, HostError> {
+        Ok(BridgeTime::new(self.now_ms, "Europe/Amsterdam"))
+    }
+}
+
+impl TargetResolver for ToolScheduleHost {
+    fn resolve_targets(&self, targets: &[TargetSpec]) -> Result<ResolvedTargets, HostError> {
+        let resolved = targets
+            .iter()
+            .map(|target| {
+                let light_ids = match target.id() {
+                    Some(id) => vec![id.to_owned()],
+                    None => vec!["light-1".to_owned()],
+                };
+                ResolvedTarget::new(target.clone(), light_ids)
+            })
+            .collect();
+        Ok(ResolvedTargets::new(resolved))
+    }
+
+    fn capture_baseline(&self, light_ids: &[String]) -> Result<Baseline, HostError> {
+        let lights = light_ids
+            .iter()
+            .map(|id| {
+                (
+                    id.clone(),
+                    json!({"on": {"on": true}, "dimming": {"brightness": 50.0}}),
+                )
+            })
+            .collect();
+        Baseline::new(lights).map_err(|error| HostError::new(error.to_string()))
+    }
+}
+
+static NEXT_SCHEDULE_STORE: AtomicU64 = AtomicU64::new(0);
+
+fn schedule_control(now_ms: u64) -> SchedulerControl {
+    let path = std::env::temp_dir().join(format!(
+        "hue-tools-schedule-{}-{}.json",
+        std::process::id(),
+        NEXT_SCHEDULE_STORE.fetch_add(1, Ordering::SeqCst)
+    ));
+    let store = SchedulerStore::new(path);
+    let host = Arc::new(ToolScheduleHost { now_ms });
+    let bridge_time: Arc<dyn BridgeTimeSource> = host.clone();
+    let target_resolver: Arc<dyn TargetResolver> = host;
+    SchedulerControl::new(store, bridge_time, target_resolver)
+}
+
+fn scheduler_backend(now_ms: u64) -> FakeBackend {
+    let mut backend = FakeBackend::new();
+    backend.scheduler = Some(schedule_control(now_ms));
+    backend
+}
+
+fn visual_target(id: &str) -> Value {
+    json!({"target": {"id": id}, "state": {"on": {"on": true}}})
+}
+
+#[test]
+fn scheduled_write_tool_definitions_are_exposed() {
+    let set_at = definition(HUE_SET_AT_TOOL);
+    assert_eq!(
+        set_at.description(),
+        "Schedule a Hue state write for a future time, after a tracked transition, or after a predecessor job. Reuses hue_set target, state, and duration validation; set exactly one of run_at, delay_ms, after_transition_of, or after_job. Captures pre-state and returns job_id, trigger, and scheduled and expected times."
+    );
+    let parameters = set_at.parameters();
+    let required: Vec<&str> = parameters["required"]
+        .as_array()
+        .expect("required array")
+        .iter()
+        .map(|item| item.as_str().expect("required string"))
+        .collect();
+    assert_eq!(required, vec!["targets", "request_id"]);
+    let properties = parameters["properties"].as_object().expect("properties");
+    let mut keys: Vec<&str> = properties.keys().map(String::as_str).collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec![
+            "after_job",
+            "after_transition_of",
+            "delay_ms",
+            "drift_tolerance",
+            "duration",
+            "include_off",
+            "on_drift",
+            "request_id",
+            "run_at",
+            "targets",
+        ]
+    );
+    assert_eq!(
+        parameters["oneOf"].as_array().expect("oneOf array").len(),
+        4
+    );
+    assert_eq!(properties["targets"]["maxItems"], json!(MAX_SET_TARGETS));
+    assert_eq!(
+        properties["duration"]["maximum"],
+        json!(MAX_TRANSITION_DURATION_MS)
+    );
+    assert_eq!(properties["delay_ms"]["maximum"], json!(86_400_000));
+    assert_eq!(properties["on_drift"]["enum"], json!(["abort", "proceed"]));
+    assert!(
+        properties["include_off"]["description"]
+            .as_str()
+            .expect("description")
+            .contains("defaults to false")
+    );
+
+    let list = definition(HUE_LIST_SCHEDULED_TOOL);
+    assert_eq!(
+        sorted_keys(list.parameters().get("properties").expect("list properties")),
+        vec!["detail"]
+    );
+    assert_eq!(list.parameters().get("required"), None);
+
+    let cancel = definition(HUE_CANCEL_SCHEDULED_TOOL);
+    assert_eq!(
+        cancel.parameters()["required"],
+        json!(["job_id"])
+    );
+    assert_eq!(
+        sorted_keys(
+            cancel
+                .parameters()
+                .get("properties")
+                .expect("cancel properties")
+        ),
+        vec!["job_id"]
+    );
+}
+
+#[test]
+fn hue_set_at_creates_scheduled_job_and_forwards_request_id() {
+    let backend = scheduler_backend(1_000_000);
+    let arguments = json!({
+        "targets": [visual_target("light-1")],
+        "duration": 4500,
+        "delay_ms": 2000,
+        "on_drift": "proceed",
+        "include_off": true,
+        "drift_tolerance": {"brightness": 5.0, "mirek": 10},
+        "request_id": "req-create-1"
+    });
+    let value = assert_success(&execute_tool(&backend, HUE_SET_AT_TOOL, &arguments));
+    let result = &value["result"];
+    assert_eq!(result["created"], true);
+    assert_eq!(result["job_id"], "job-000000000001");
+    assert_eq!(result["request_id"], "req-create-1");
+    assert_eq!(result["status"], "pending");
+    assert_eq!(result["trigger"], json!({"type": "delay", "delay_ms": 2000}));
+    assert_eq!(result["scheduled_at_ms"], 1_002_000);
+    assert_eq!(result["expected_completion_at_ms"], 1_006_500);
+    assert_eq!(
+        result["expected_completion_at"],
+        format_utc_ms(1_006_500)
+    );
+    assert_eq!(result["on_drift"], "proceed");
+    assert_eq!(result["include_off"], true);
+    assert_eq!(result["target_count"], 1);
+    assert_eq!(
+        result["pre_state"]["light-1"]["on"]["on"],
+        true
+    );
+    assert_eq!(result["bridge_time_ms"], 1_000_000);
+    assert_eq!(result["bridge_time_zone"], "Europe/Amsterdam");
+    let calls = backend.calls();
+    assert_eq!(calls.len(), 1);
+    match &calls[0] {
+        RecordedCall::CreateScheduled {
+            request_id,
+            trigger,
+            on_drift,
+            include_off,
+            drift_tolerance,
+            target_count,
+        } => {
+            assert_eq!(request_id, "req-create-1");
+            assert_eq!(trigger, &Some(Trigger::Delay { delay_ms: 2000 }));
+            assert_eq!(*on_drift, OnDrift::Proceed);
+            assert!(*include_off);
+            assert_eq!(*target_count, 1);
+            let tolerance = drift_tolerance.as_ref().expect("drift tolerance");
+            assert_eq!(tolerance.brightness(), Some(5.0));
+            assert_eq!(tolerance.mirek(), Some(10));
+            assert_eq!(tolerance.xy(), None);
+        }
+        other => panic!("unexpected call: {other:?}"),
+    }
+    let repeat = assert_success(&execute_tool(&backend, HUE_SET_AT_TOOL, &arguments));
+    assert_eq!(repeat["result"]["created"], false);
+    assert_eq!(repeat["result"]["job_id"], "job-000000000001");
+}
+
+#[test]
+fn hue_set_at_accepts_run_at_trigger() {
+    let backend = scheduler_backend(1_000_000);
+    let run_at = format_utc_ms(1_001_000);
+    let outcome = execute_tool(
+        &backend,
+        HUE_SET_AT_TOOL,
+        &json!({
+            "targets": [visual_target("light-1")],
+            "run_at": run_at,
+            "request_id": "req-run-at"
+        }),
+    );
+    let value = assert_success(&outcome);
+    assert_eq!(
+        value["result"]["trigger"],
+        json!({"type": "run_at", "run_at_ms": 1_001_000})
+    );
+    assert_eq!(value["result"]["scheduled_at_ms"], 1_001_000);
+    assert_eq!(value["result"]["expected_completion_at_ms"], 1_001_000);
+    assert_eq!(value["result"]["on_drift"], "abort");
+    assert_eq!(value["result"]["include_off"], false);
+}
+
+#[test]
+fn hue_set_at_validates_trigger_targets_drift_and_request_id() {
+    let backend = scheduler_backend(1_000_000);
+    let missing_trigger = execute_tool(
+        &backend,
+        HUE_SET_AT_TOOL,
+        &json!({"targets": [visual_target("light-1")], "request_id": "req-missing"}),
+    );
+    assert_error(
+        &missing_trigger,
+        "validation",
+        "must set exactly one of run_at, delay_ms, after_transition_of, or after_job",
+    );
+
+    let two_triggers = execute_tool(
+        &backend,
+        HUE_SET_AT_TOOL,
+        &json!({
+            "targets": [visual_target("light-1")],
+            "delay_ms": 1000,
+            "after_job": "job-000000000001",
+            "request_id": "req-two"
+        }),
+    );
+    assert_error(
+        &two_triggers,
+        "validation",
+        "must set exactly one of run_at, delay_ms, after_transition_of, or after_job",
+    );
+
+    let missing_request_id = execute_tool(
+        &backend,
+        HUE_SET_AT_TOOL,
+        &json!({"targets": [visual_target("light-1")], "delay_ms": 1000}),
+    );
+    assert_error(
+        &missing_request_id,
+        "validation",
+        "missing required argument: request_id",
+    );
+
+    let bad_run_at = execute_tool(
+        &backend,
+        HUE_SET_AT_TOOL,
+        &json!({
+            "targets": [visual_target("light-1")],
+            "run_at": "not-a-timestamp",
+            "request_id": "req-bad-time"
+        }),
+    );
+    let value = outcome_json(&bad_run_at);
+    assert_eq!(value["error"]["category"], "validation");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("timestamp")
+    );
+
+    let bad_delay = execute_tool(
+        &backend,
+        HUE_SET_AT_TOOL,
+        &json!({
+            "targets": [visual_target("light-1")],
+            "delay_ms": "soon",
+            "request_id": "req-bad-delay"
+        }),
+    );
+    assert_error(
+        &bad_delay,
+        "validation",
+        "argument delay_ms must be a non-negative integer",
+    );
+
+    let empty_targets = execute_tool(
+        &backend,
+        HUE_SET_AT_TOOL,
+        &json!({
+            "targets": [],
+            "delay_ms": 1000,
+            "request_id": "req-empty"
+        }),
+    );
+    assert_error(
+        &empty_targets,
+        "validation",
+        "targets must contain at least one target",
+    );
+
+    let many: Vec<Value> = (0..=MAX_SET_TARGETS)
+        .map(|index| visual_target(&format!("light-{index}")))
+        .collect();
+    let too_many = execute_tool(
+        &backend,
+        HUE_SET_AT_TOOL,
+        &json!({
+            "targets": many,
+            "delay_ms": 1000,
+            "request_id": "req-many"
+        }),
+    );
+    assert_error(
+        &too_many,
+        "validation",
+        "targets must contain at most 32 targets",
+    );
+
+    let duplicate = execute_tool(
+        &backend,
+        HUE_SET_AT_TOOL,
+        &json!({
+            "targets": [visual_target("light-1"), visual_target("light-1")],
+            "delay_ms": 1000,
+            "request_id": "req-dup"
+        }),
+    );
+    assert_error(
+        &duplicate,
+        "validation",
+        "duplicate target: targets.1.target",
+    );
+
+    let bad_drift = execute_tool(
+        &backend,
+        HUE_SET_AT_TOOL,
+        &json!({
+            "targets": [visual_target("light-1")],
+            "delay_ms": 1000,
+            "on_drift": "ignore",
+            "request_id": "req-drift"
+        }),
+    );
+    assert_error(
+        &bad_drift,
+        "validation",
+        "argument on_drift must be one of: abort, proceed",
+    );
+
+    let empty_tolerance = execute_tool(
+        &backend,
+        HUE_SET_AT_TOOL,
+        &json!({
+            "targets": [visual_target("light-1")],
+            "delay_ms": 1000,
+            "drift_tolerance": {},
+            "request_id": "req-tolerance"
+        }),
+    );
+    let value = outcome_json(&empty_tolerance);
+    assert_eq!(value["error"]["category"], "validation");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("at least one tolerance value")
+    );
+
+    let unknown_argument = execute_tool(
+        &backend,
+        HUE_SET_AT_TOOL,
+        &json!({
+            "targets": [visual_target("light-1")],
+            "delay_ms": 1000,
+            "request_id": "req-unknown",
+            "until": "later"
+        }),
+    );
+    assert_error(
+        &unknown_argument,
+        "validation",
+        "unknown argument: until",
+    );
+
+    let unsupported_anchor = execute_tool(
+        &backend,
+        HUE_SET_AT_TOOL,
+        &json!({
+            "targets": [visual_target("light-1")],
+            "after_job": "job-000000000001",
+            "request_id": "req-anchor"
+        }),
+    );
+    let value = outcome_json(&unsupported_anchor);
+    assert_eq!(value["error"]["category"], "validation");
+    assert_eq!(value["error"]["request_id"], "req-anchor");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("not supported yet")
+    );
+}
+
+#[test]
+fn hue_list_scheduled_returns_compact_and_detail_views() {
+    let backend = scheduler_backend(1_000_000);
+    let _ = assert_success(&execute_tool(
+        &backend,
+        HUE_SET_AT_TOOL,
+        &json!({
+            "targets": [visual_target("light-1")],
+            "delay_ms": 1000,
+            "request_id": "req-list-1"
+        }),
+    ));
+    let _ = assert_success(&execute_tool(
+        &backend,
+        HUE_SET_AT_TOOL,
+        &json!({
+            "targets": [visual_target("light-2")],
+            "delay_ms": 2000,
+            "request_id": "req-list-2"
+        }),
+    ));
+    let compact = assert_success(&execute_tool(&backend, HUE_LIST_SCHEDULED_TOOL, &json!({})));
+    let result = &compact["result"];
+    assert_eq!(result["detail"], false);
+    assert_eq!(result["bridge_time_ms"], 1_000_000);
+    assert_eq!(result["bridge_time_zone"], "Europe/Amsterdam");
+    let jobs = result["jobs"].as_array().expect("jobs array");
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0]["job_id"], "job-000000000001");
+    assert_eq!(jobs[1]["job_id"], "job-000000000002");
+    assert!(jobs[0].get("write_spec").is_none());
+    assert!(jobs[0].get("pre_state").is_none());
+
+    let detailed = assert_success(&execute_tool(
+        &backend,
+        HUE_LIST_SCHEDULED_TOOL,
+        &json!({"detail": true}),
+    ));
+    let detailed_result = &detailed["result"];
+    assert_eq!(detailed_result["detail"], true);
+    let detailed_job = &detailed_result["jobs"][0];
+    assert_eq!(detailed_job["request_id"], "req-list-1");
+    assert_eq!(
+        detailed_job["pre_state"]["light-1"]["on"]["on"],
+        true
+    );
+    assert_eq!(
+        detailed_job["write_spec"]["targets"][0]["target"]["id"],
+        "light-1"
+    );
+    assert_eq!(
+        detailed_job["expected_completion_at_ms"],
+        1_001_000
+    );
+    let calls = backend.calls();
+    assert!(matches!(
+        calls.last(),
+        Some(RecordedCall::ListScheduled { detail: true })
+    ));
+}
+
+#[test]
+fn hue_cancel_scheduled_cancels_job_and_reports_missing_and_terminal_jobs() {
+    let backend = scheduler_backend(1_000_000);
+    let _ = assert_success(&execute_tool(
+        &backend,
+        HUE_SET_AT_TOOL,
+        &json!({
+            "targets": [visual_target("light-1")],
+            "delay_ms": 1000,
+            "request_id": "req-cancel-1"
+        }),
+    ));
+    let _ = assert_success(&execute_tool(
+        &backend,
+        HUE_SET_AT_TOOL,
+        &json!({
+            "targets": [visual_target("light-2")],
+            "delay_ms": 2000,
+            "request_id": "req-cancel-2"
+        }),
+    ));
+    let cancel = assert_success(&execute_tool(
+        &backend,
+        HUE_CANCEL_SCHEDULED_TOOL,
+        &json!({"job_id": "job-000000000002"}),
+    ));
+    let result = &cancel["result"];
+    assert_eq!(result["job_id"], "job-000000000002");
+    assert_eq!(
+        result["cancelled_job_ids"],
+        json!(["job-000000000002"])
+    );
+    assert_eq!(result["cascade_cancelled_ids"], json!([]));
+    assert_eq!(result["cancelled_jobs"][0]["job_id"], "job-000000000002");
+    assert_eq!(result["cancelled_jobs"][0]["status"], "cancelled");
+    assert_eq!(result["bridge_time_ms"], 1_000_000);
+    assert_eq!(result["bridge_time_zone"], "Europe/Amsterdam");
+
+    let listed = assert_success(&execute_tool(&backend, HUE_LIST_SCHEDULED_TOOL, &json!({})));
+    assert_eq!(listed["result"]["jobs"][1]["status"], "cancelled");
+
+    let again = execute_tool(
+        &backend,
+        HUE_CANCEL_SCHEDULED_TOOL,
+        &json!({"job_id": "job-000000000002"}),
+    );
+    let value = outcome_json(&again);
+    assert_eq!(value["error"]["category"], "not_pending");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("cannot be cancelled")
+    );
+
+    let missing = execute_tool(
+        &backend,
+        HUE_CANCEL_SCHEDULED_TOOL,
+        &json!({"job_id": "job-missing"}),
+    );
+    let value = outcome_json(&missing);
+    assert_eq!(value["error"]["category"], "not_found");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("job-missing")
+    );
+
+    let missing_id = execute_tool(&backend, HUE_CANCEL_SCHEDULED_TOOL, &json!({}));
+    assert_error(
+        &missing_id,
+        "validation",
+        "missing required argument: job_id",
     );
 }

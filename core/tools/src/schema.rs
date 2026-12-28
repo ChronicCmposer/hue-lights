@@ -4,6 +4,9 @@ use libhue::state::{
     GRADIENT_POINTS_MIN, GradientMode, MIREK_MAX, MIREK_MIN, RecallAction, SIGNALING_COLORS_MAX,
     SIGNALING_COLORS_MIN, SIGNALING_DURATION_MAX_MS, SPEED_MAX, SPEED_MIN, Signal, XY_MAX, XY_MIN,
 };
+use hue_scheduler::{
+    MAX_DRIFT_BRIGHTNESS, MAX_DRIFT_MIREK, MAX_DRIFT_XY, MAX_JOB_DELAY_MS, OnDrift,
+};
 use serde_json::{Map, Value, json};
 
 use crate::backend::TargetKind;
@@ -35,6 +38,9 @@ pub const UPDATE_BEHAVIOR_INSTANCE_TOOL: &str = "hue_update_behavior_instance";
 pub const DELETE_BEHAVIOR_INSTANCE_TOOL: &str = "hue_delete_behavior_instance";
 pub const CREATE_SCENE_TOOL: &str = "hue_create_scene";
 pub const DELETE_SCENE_TOOL: &str = "hue_delete_scene";
+pub const HUE_SET_AT_TOOL: &str = "hue_set_at";
+pub const HUE_LIST_SCHEDULED_TOOL: &str = "hue_list_scheduled";
+pub const HUE_CANCEL_SCHEDULED_TOOL: &str = "hue_cancel_scheduled";
 pub const MAX_SET_TARGETS: usize = 32;
 
 pub(crate) const TARGET_KIND_VARIANTS: &[(&str, TargetKind)] = &[
@@ -87,6 +93,9 @@ pub(crate) const RECALL_ACTION_VARIANTS: &[(&str, RecallAction)] = &[
     ("dynamic_palette", RecallAction::DynamicPalette),
     ("static", RecallAction::Static),
 ];
+
+pub(crate) const ON_DRIFT_VARIANTS: &[(&str, OnDrift)] =
+    &[("abort", OnDrift::Abort), ("proceed", OnDrift::Proceed)];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolDefinition {
@@ -1166,6 +1175,147 @@ fn scene_create_arguments_schema() -> Value {
     })
 }
 
+fn job_id_property(description: &str) -> Value {
+    json!({
+        "type": "string",
+        "description": description,
+        "minLength": 1,
+        "maxLength": 128,
+        "pattern": "^[A-Za-z0-9_-]+$",
+    })
+}
+
+fn scheduled_request_id_schema() -> Value {
+    json!({
+        "type": "string",
+        "description": "Idempotency key for this scheduled write; repeated calls with the same request_id return the existing job.",
+        "minLength": 1,
+        "maxLength": 128,
+        "pattern": "^[A-Za-z0-9_-]+$",
+    })
+}
+
+fn drift_tolerance_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Allowed per-field drift before fire; set at least one of brightness, mirek, or xy.",
+        "properties": {
+            "brightness": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": MAX_DRIFT_BRIGHTNESS,
+            },
+            "mirek": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": MAX_DRIFT_MIREK,
+            },
+            "xy": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": MAX_DRIFT_XY,
+            },
+        },
+        "minProperties": 1,
+        "additionalProperties": false,
+    })
+}
+
+fn hue_set_at_arguments_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "targets": {
+                "type": "array",
+                "description": "Lights, rooms, or zones to update, with one state patch each.",
+                "minItems": 1,
+                "maxItems": MAX_SET_TARGETS,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "target": target_selector_schema(),
+                        "state": target_state_schema(),
+                    },
+                    "required": ["target", "state"],
+                    "additionalProperties": false,
+                },
+            },
+            "duration": {
+                "type": "integer",
+                "description": "Transition duration in milliseconds; defaults to 0. Do not combine with state.dynamics.",
+                "minimum": 0,
+                "maximum": MAX_TRANSITION_DURATION_MS,
+            },
+            "run_at": {
+                "type": "string",
+                "description": "Absolute trigger time as ISO-8601 UTC or explicit offset; must not be in the past or more than 24 hours ahead.",
+                "minLength": 20,
+                "maxLength": 40,
+            },
+            "delay_ms": {
+                "type": "integer",
+                "description": "Relative trigger delay in milliseconds; at most 24 hours.",
+                "minimum": 0,
+                "maximum": MAX_JOB_DELAY_MS,
+            },
+            "after_transition_of": {
+                "type": "array",
+                "description": "Wait for tracked transitions on these light IDs to finish before writing.",
+                "minItems": 1,
+                "maxItems": MAX_SET_TARGETS,
+                "uniqueItems": true,
+                "items": id_property("A Hue light resource ID."),
+            },
+            "after_job": job_id_property(
+                "Wait for this predecessor scheduled job to finish its write.",
+            ),
+            "on_drift": {
+                "type": "string",
+                "description": "Action when observed state drifted before fire; defaults to abort.",
+                "enum": variant_names(ON_DRIFT_VARIANTS),
+            },
+            "include_off": {
+                "type": "boolean",
+                "description": "Write off lights too; defaults to false, which skips off lights.",
+            },
+            "drift_tolerance": drift_tolerance_schema(),
+            "request_id": scheduled_request_id_schema(),
+        },
+        "required": ["targets", "request_id"],
+        "oneOf": [
+            {"required": ["run_at"]},
+            {"required": ["delay_ms"]},
+            {"required": ["after_transition_of"]},
+            {"required": ["after_job"]},
+        ],
+        "additionalProperties": false,
+    })
+}
+
+fn hue_list_scheduled_arguments_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "detail": {
+                "type": "boolean",
+                "description": "Return full scheduled job views instead of compact rows.",
+            },
+        },
+        "additionalProperties": false,
+    })
+}
+
+fn hue_cancel_scheduled_arguments_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "job_id": job_id_property("The scheduled Hue job ID."),
+        },
+        "required": ["job_id"],
+        "additionalProperties": false,
+    })
+}
+
 pub fn tool_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition::new(
@@ -1327,6 +1477,21 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             HUE_ADJUST_TOOL,
             "Adjust brightness on one or more Hue lights, rooms, or zones relative to each light's confirmed brightness by factor or brightness_delta. Results round to the nearest integer and clamp to 0-100. Off lights are skipped unless include_off is true; duration defaults to 0 ms.",
             hue_adjust_arguments_schema(),
+        ),
+        ToolDefinition::new(
+            HUE_SET_AT_TOOL,
+            "Schedule a Hue state write for a future time, after a tracked transition, or after a predecessor job. Reuses hue_set target, state, and duration validation; set exactly one of run_at, delay_ms, after_transition_of, or after_job. Captures pre-state and returns job_id, trigger, and scheduled and expected times.",
+            hue_set_at_arguments_schema(),
+        ),
+        ToolDefinition::new(
+            HUE_LIST_SCHEDULED_TOOL,
+            "List scheduled Hue jobs as compact rows (job_id, request_id, status, trigger, created_at, scheduled_at, expected_completion_at, target_count); set detail true for full job views including write_spec, pre_state, drift_tolerance, and terminal_result.",
+            hue_list_scheduled_arguments_schema(),
+        ),
+        ToolDefinition::new(
+            HUE_CANCEL_SCHEDULED_TOOL,
+            "Cancel a pending scheduled Hue job by job ID; pending after_job dependents are cancelled recursively.",
+            hue_cancel_scheduled_arguments_schema(),
         ),
     ]
 }

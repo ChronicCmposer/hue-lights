@@ -1,6 +1,10 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+use hue_scheduler::{
+    CancelScheduledRequest, CancelScheduledResult, ControlError, CreateScheduledRequest,
+    CreateScheduledResult, HostError, ListScheduledRequest, ListScheduledResult,
+};
 use hue_tools::{
     BRIDGE_INFO_TOOL, GET_BEHAVIOR_INSTANCE_TOOL, GET_BEHAVIOR_SCRIPT_TOOL, GET_GROUP_TOOL,
     GET_LIGHT_TOOL, GET_RESOURCE_TOOL, GET_SMART_SCENE_TOOL, LIST_BEHAVIOR_INSTANCES_TOOL,
@@ -448,6 +452,33 @@ impl HueBackend for FakeBackend {
         Err(HueError::validation(
             "mutation tools are not implemented in this phase",
         ))
+    }
+
+    fn create_scheduled(
+        &self,
+        _request: &CreateScheduledRequest,
+    ) -> Result<CreateScheduledResult, ControlError> {
+        Err(ControlError::Host(HostError::new(
+            "scheduler tools are not implemented in this phase",
+        )))
+    }
+
+    fn list_scheduled(
+        &self,
+        _request: &ListScheduledRequest,
+    ) -> Result<ListScheduledResult, ControlError> {
+        Err(ControlError::Host(HostError::new(
+            "scheduler tools are not implemented in this phase",
+        )))
+    }
+
+    fn cancel_scheduled(
+        &self,
+        _request: &CancelScheduledRequest,
+    ) -> Result<CancelScheduledResult, ControlError> {
+        Err(ControlError::Host(HostError::new(
+            "scheduler tools are not implemented in this phase",
+        )))
     }
 }
 

@@ -2,7 +2,7 @@ use serde_json::{Map, Value};
 
 use crate::backend::HueBackend;
 use crate::outcome::{ToolFailure, ToolOutcome, failure_outcome, success_outcome};
-use crate::{mutation_tools, read_tools};
+use crate::{mutation_tools, read_tools, schedule_tools};
 
 pub fn execute_tool(backend: &dyn HueBackend, name: &str, arguments: &Value) -> ToolOutcome {
     match dispatch(backend, name, arguments) {
@@ -35,6 +35,9 @@ fn dispatch(backend: &dyn HueBackend, name: &str, arguments: &Value) -> Result<V
         return result;
     }
     if let Some(result) = mutation_tools::dispatch(backend, name, arguments) {
+        return result;
+    }
+    if let Some(result) = schedule_tools::dispatch(backend, name, arguments) {
         return result;
     }
     Err(ToolFailure::unknown_tool(name))

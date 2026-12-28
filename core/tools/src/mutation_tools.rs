@@ -319,14 +319,9 @@ fn set_group(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolF
     write_payload(&result, request_id)
 }
 
-fn set_targets(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
-    let map = object(arguments)?;
-    reject_unknown_fields(
-        map,
-        &[TARGETS_ARGUMENT, DURATION_ARGUMENT, "request_id", "verify"],
-        "",
-    )?;
-    let request_id = optional_request_id(map)?;
+pub(crate) fn parse_target_writes_argument(
+    map: &Map<String, Value>,
+) -> Result<Vec<TargetWrite>, ToolFailure> {
     let target_values = as_array(
         required_field(map, TARGETS_ARGUMENT, "")?,
         TARGETS_ARGUMENT,
@@ -379,6 +374,18 @@ fn set_targets(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, Too
         }
         writes.push(TargetWrite::new(selector, state));
     }
+    Ok(writes)
+}
+
+fn set_targets(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
+    let map = object(arguments)?;
+    reject_unknown_fields(
+        map,
+        &[TARGETS_ARGUMENT, DURATION_ARGUMENT, "request_id", "verify"],
+        "",
+    )?;
+    let request_id = optional_request_id(map)?;
+    let writes = parse_target_writes_argument(map)?;
     let verification = parse_verification(map)?;
     let results = backend
         .set_targets_with_verification(&writes, verification)

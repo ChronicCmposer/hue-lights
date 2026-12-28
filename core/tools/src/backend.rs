@@ -1,4 +1,8 @@
 use std::collections::BTreeMap;
+use hue_scheduler::{
+    CancelScheduledRequest, CancelScheduledResult, ControlError, CreateScheduledRequest,
+    CreateScheduledResult, ListScheduledRequest, ListScheduledResult,
+};
 use libhue::{
     BehaviorInstanceCreate, BehaviorInstanceResource, BehaviorInstanceUpdate,
     BehaviorScriptResource, BridgeResource, DiagnosticResourceType, ErrorCategory, EventResource,
@@ -1274,4 +1278,19 @@ pub trait HueBackend: Send + Sync {
         let _ = verification;
         self.delete_scene(id)
     }
+
+    fn create_scheduled(
+        &self,
+        request: &CreateScheduledRequest,
+    ) -> Result<CreateScheduledResult, ControlError>;
+
+    fn list_scheduled(
+        &self,
+        request: &ListScheduledRequest,
+    ) -> Result<ListScheduledResult, ControlError>;
+
+    fn cancel_scheduled(
+        &self,
+        request: &CancelScheduledRequest,
+    ) -> Result<CancelScheduledResult, ControlError>;
 }

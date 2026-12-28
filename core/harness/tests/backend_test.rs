@@ -10,6 +10,11 @@ use hue_harness::{
     Clock, FileToolMetricsLogger, FixedClock, Harness, HarnessOptions, ListenerStatus,
     MemoryToolMetricsLogger, SeedStatus, ToolMetricsError, ToolMetricsLogger, ToolMetricsRecord,
 };
+use hue_scheduler::{
+    CancelScheduledRequest, ControlError, CreateScheduledRequest, ListScheduledRequest,
+    ScheduledJobView, SchedulerStore, TargetKind as SchedulerTargetKind, TargetSpec,
+    TargetWriteSpec, TerminalStatus, TriggerSelection, WriteSpec,
+};
 use hue_tools::{
     BrightnessAdjustment, GET_LIGHT_TOOL, HUE_ADJUST_TOOL, HUE_SET_TOOL, HueReadSource,
     LIST_LIGHTS_TOOL, RECALL_SCENE_TOOL, SET_LIGHT_TOOL, TargetKind, TargetSelector, TargetState,
@@ -309,6 +314,17 @@ impl TestBridge {
                 .with_client_options(client_options())
                 .with_reconnect(reconnect_policy())
                 .with_clock(clock),
+        )
+        .expect("harness start")
+    }
+
+    fn harness_with_scheduler(&self, scheduler_store: SchedulerStore) -> Harness {
+        Harness::start(
+            HarnessOptions::new(self.endpoint.clone(), trust_config())
+                .with_client_options(client_options())
+                .with_reconnect(reconnect_policy())
+                .with_write_confirmation_timeout(Duration::from_millis(1000))
+                .with_scheduler_store(scheduler_store),
         )
         .expect("harness start")
     }
@@ -5455,6 +5471,260 @@ fn scheduling_default_verify_cap_is_flat_not_duration_scaled() {
         .get_smart_scene(&resource_id("smart-1"))
         .expect("smart scene read");
     assert!(read.transitions().is_empty());
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+static NEXT_SCHEDULER_STORE: AtomicUsize = AtomicUsize::new(0);
+
+fn temp_scheduler_path() -> PathBuf {
+    let index = NEXT_SCHEDULER_STORE.fetch_add(1, Ordering::SeqCst);
+    std::env::temp_dir().join(format!(
+        "hue-harness-scheduler-{}-{}.json",
+        std::process::id(),
+        index
+    ))
+}
+
+fn scheduler_request(
+    request_id: &str,
+    trigger: TriggerSelection,
+    targets: Vec<(TargetSpec, LightState)>,
+) -> CreateScheduledRequest {
+    let entries = targets
+        .into_iter()
+        .map(|(target, state)| TargetWriteSpec::new(target, state).expect("target write spec"))
+        .collect();
+    let spec = WriteSpec::new(entries).expect("write spec");
+    CreateScheduledRequest::new(request_id, trigger, spec)
+}
+
+fn scheduled_light_state() -> LightState {
+    LightState::new()
+        .with_on(true)
+        .with_dimming(DimmingState::new(40.0).expect("dimming"))
+        .with_dynamics(DynamicsState::new().with_duration(5000))
+}
+
+#[test]
+fn scheduler_control_persists_jobs_and_captures_bridge_baseline() {
+    let server = TestBridge::start(scheduling_resources("Desk Lamp", "active", "running"));
+    let path = temp_scheduler_path();
+    let harness = server.harness_with_scheduler(SchedulerStore::new(path.clone()));
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let light_target = TargetSpec::from_id("light-1", Some(SchedulerTargetKind::Light))
+        .expect("light target");
+    let request = scheduler_request(
+        "req-harness-1",
+        TriggerSelection::new().delay(60_000),
+        vec![(light_target, scheduled_light_state())],
+    );
+    let created = backend.create_scheduled(&request).expect("create scheduled");
+    assert!(created.created());
+    let summary = created.job().summary();
+    assert_eq!(summary.job_id(), "job-000000000001");
+    assert_eq!(summary.request_id(), "req-harness-1");
+    assert_eq!(summary.status().as_str(), "pending");
+    assert_eq!(
+        summary.scheduled_at_ms(),
+        Some(created.bridge_time_ms() + 60_000)
+    );
+    assert_eq!(
+        summary.expected_completion_at_ms(),
+        Some(created.bridge_time_ms() + 65_000)
+    );
+    assert_eq!(created.bridge_time_zone(), "UTC");
+    let baseline = created.job().baseline();
+    let light_baseline = baseline.get("light-1").expect("light baseline");
+    assert_eq!(light_baseline["on"]["on"], json!(false));
+    assert_eq!(light_baseline["dimming"]["brightness"], json!(20.0));
+    assert!(path.exists());
+
+    let room_target =
+        TargetSpec::from_id("room-1", Some(SchedulerTargetKind::Room)).expect("room target");
+    let room_request = scheduler_request(
+        "req-harness-room",
+        TriggerSelection::new().delay(120_000),
+        vec![(room_target, LightState::new().with_on(true))],
+    );
+    let room_created = backend
+        .create_scheduled(&room_request)
+        .expect("create room scheduled");
+    assert_eq!(
+        room_created.job().summary().job_id(),
+        "job-000000000002"
+    );
+    assert!(
+        room_created.job().baseline().get("light-1").is_some(),
+        "room target baseline should resolve member lights"
+    );
+
+    let listed = backend
+        .list_scheduled(&ListScheduledRequest::new(true))
+        .expect("list scheduled");
+    assert!(listed.detail());
+    assert_eq!(listed.bridge_time_zone(), "UTC");
+    assert_eq!(listed.jobs().len(), 2);
+    match &listed.jobs()[0] {
+        ScheduledJobView::Detail(detail) => {
+            assert_eq!(detail.summary().request_id(), "req-harness-1");
+            assert_eq!(
+                detail.baseline().get("light-1").expect("detail baseline")["on"]["on"],
+                json!(false)
+            );
+        }
+        other => panic!("expected detail view, got {other:?}"),
+    }
+
+    let cancelled = backend
+        .cancel_scheduled(&CancelScheduledRequest::new("job-000000000002"))
+        .expect("cancel scheduled");
+    assert_eq!(
+        cancelled.cancelled_job_ids(),
+        &["job-000000000002".to_owned()]
+    );
+    assert_eq!(
+        cancelled.cancelled_jobs()[0].status(),
+        TerminalStatus::Cancelled
+    );
+
+    let repeat = backend.create_scheduled(&request).expect("repeat create");
+    assert!(!repeat.created());
+    assert_eq!(repeat.job().summary().job_id(), "job-000000000001");
+    let repeat_room = backend
+        .create_scheduled(&room_request)
+        .expect("repeat room create");
+    assert!(!repeat_room.created());
+    assert_eq!(
+        repeat_room.job().summary().status().as_str(),
+        "cancelled"
+    );
+
+    harness.shutdown().expect("shutdown");
+    let restarted = server.harness_with_scheduler(SchedulerStore::new(path.clone()));
+    wait_connected(&restarted);
+    let restarted_backend = restarted.backend();
+    let listed_after = restarted_backend
+        .list_scheduled(&ListScheduledRequest::new(false))
+        .expect("list after restart");
+    assert_eq!(listed_after.jobs().len(), 2);
+    assert_eq!(listed_after.jobs()[0].status().as_str(), "pending");
+    assert_eq!(listed_after.jobs()[1].status().as_str(), "cancelled");
+    restarted.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn scheduler_control_reports_resolution_errors_without_persisting_jobs() {
+    let server = TestBridge::start(scheduling_resources("Desk Lamp", "active", "running"));
+    let path = temp_scheduler_path();
+    let harness = server.harness_with_scheduler(SchedulerStore::new(path.clone()));
+    wait_connected(&harness);
+    let backend = harness.backend();
+
+    let duplicate = scheduler_request(
+        "req-dup",
+        TriggerSelection::new().delay(60_000),
+        vec![
+            (
+                TargetSpec::from_id("light-1", Some(SchedulerTargetKind::Light))
+                    .expect("light target"),
+                LightState::new().with_on(true),
+            ),
+            (
+                TargetSpec::from_id("room-1", Some(SchedulerTargetKind::Room))
+                    .expect("room target"),
+                LightState::new().with_on(true),
+            ),
+        ],
+    );
+    let error = backend
+        .create_scheduled(&duplicate)
+        .expect_err("duplicate resolution should fail");
+    assert!(matches!(error, ControlError::Host(_)));
+    assert!(error.to_string().contains("duplicate target: light"));
+
+    let missing = scheduler_request(
+        "req-missing",
+        TriggerSelection::new().delay(60_000),
+        vec![(
+            TargetSpec::from_id("light-missing", None).expect("missing target"),
+            LightState::new().with_on(true),
+        )],
+    );
+    let error = backend
+        .create_scheduled(&missing)
+        .expect_err("missing target should fail");
+    assert!(matches!(error, ControlError::Host(_)));
+    assert!(error.to_string().contains("target id was not found"));
+
+    let light_target = TargetSpec::from_id("light-1", Some(SchedulerTargetKind::Light))
+        .expect("light target");
+    let anchor_job = scheduler_request(
+        "req-anchor-job",
+        TriggerSelection::new().after_job("job-000000000001"),
+        vec![(light_target.clone(), LightState::new().with_on(true))],
+    );
+    let error = backend
+        .create_scheduled(&anchor_job)
+        .expect_err("after_job anchor should be rejected until P7");
+    assert!(matches!(error, ControlError::Validation(_)));
+    assert!(error.to_string().contains("not supported yet"));
+
+    let anchor_transition = scheduler_request(
+        "req-anchor-transition",
+        TriggerSelection::new().after_transition_of(vec!["light-1".to_owned()]),
+        vec![(light_target, LightState::new().with_on(true))],
+    );
+    let error = backend
+        .create_scheduled(&anchor_transition)
+        .expect_err("after_transition_of anchor should be rejected until P7");
+    assert!(matches!(error, ControlError::Validation(_)));
+    assert!(error.to_string().contains("not supported yet"));
+
+    let listed = backend
+        .list_scheduled(&ListScheduledRequest::new(false))
+        .expect("list scheduled");
+    assert!(listed.jobs().is_empty());
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn scheduler_methods_report_unconfigured_store() {
+    let server = TestBridge::start(scheduling_resources("Desk Lamp", "active", "running"));
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let request = scheduler_request(
+        "req-unconfigured",
+        TriggerSelection::new().delay(60_000),
+        vec![(
+            TargetSpec::from_id("light-1", Some(SchedulerTargetKind::Light))
+                .expect("light target"),
+            LightState::new().with_on(true),
+        )],
+    );
+    let create_error = backend
+        .create_scheduled(&request)
+        .expect_err("create should fail without scheduler");
+    assert!(matches!(create_error, ControlError::Host(_)));
+    assert!(create_error
+        .to_string()
+        .contains("scheduler store is not configured"));
+    let list_error = backend
+        .list_scheduled(&ListScheduledRequest::new(false))
+        .expect_err("list should fail without scheduler");
+    assert!(list_error
+        .to_string()
+        .contains("scheduler store is not configured"));
+    let cancel_error = backend
+        .cancel_scheduled(&CancelScheduledRequest::new("job-000000000001"))
+        .expect_err("cancel should fail without scheduler");
+    assert!(cancel_error
+        .to_string()
+        .contains("scheduler store is not configured"));
     harness.shutdown().expect("shutdown");
     server.stop();
 }

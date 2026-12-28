@@ -2,11 +2,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use hue_scheduler::{
+    CancelScheduledRequest, CancelScheduledResult, ControlError, CreateScheduledRequest,
+    CreateScheduledResult, HostError, ListScheduledRequest, ListScheduledResult,
+    SchedulerControl,
+};
 use hue_tools::{
     BrightnessAdjustment, Freshness, HueBackend, HueReadResult, HueReadSource, HueResult,
     HueWriteResult, ResourceWriteResult, SceneLightResult, SceneRecallResult, TargetKind,
-    TargetSelector, TargetState, TargetWrite, TargetWriteResult, TransitionTiming, Verification,
-    VerificationAttempt, WritePath, WriteReason, WriteStatus, error_write_status_reason,
+    TargetSelector, TargetState, TargetWrite, TargetWriteResult, TransitionTiming,
+    Verification, VerificationAttempt, WritePath, WriteReason, WriteStatus,
+    error_write_status_reason,
 };
 use libhue::state::{BRIGHTNESS_MAX, BRIGHTNESS_MIN, DimmingState, DynamicsState};
 use libhue::{
@@ -469,6 +475,137 @@ fn group_members<'a>(
     Ok(members)
 }
 
+fn store_is_connected(store: &Store) -> bool {
+    store.select(|state| state.listener_status() == ListenerStatus::Connected)
+}
+
+fn refresh_store_resources(store: &Store, service: &HueService) -> HueResult<()> {
+    let resources = service.seed_resources()?;
+    let snapshots = resources
+        .into_iter()
+        .map(ResourceSnapshot::from_event_resource)
+        .collect();
+    store
+        .dispatch(StoreAction::ResourcesStored {
+            replace: true,
+            snapshots,
+        })
+        .map_err(map_state_log_error)
+}
+
+fn scheduler_selector(spec: &hue_scheduler::TargetSpec) -> HueResult<TargetSelector> {
+    let kind = spec.kind().map(|kind| match kind {
+        hue_scheduler::TargetKind::Light => TargetKind::Light,
+        hue_scheduler::TargetKind::Room => TargetKind::Room,
+        hue_scheduler::TargetKind::Zone => TargetKind::Zone,
+    });
+    if let Some(id) = spec.id() {
+        let id = ResourceId::parse(id)
+            .map_err(|error| HueError::validation(error.context().to_owned()))?;
+        Ok(TargetSelector::from_id(id, kind))
+    } else if let Some(name) = spec.name() {
+        Ok(TargetSelector::from_name(name, kind))
+    } else {
+        Err(HueError::validation(
+            "target selector must set exactly one of id or name",
+        ))
+    }
+}
+
+pub(crate) fn resolve_scheduler_targets(
+    store: &Store,
+    service: &HueService,
+    targets: &[hue_scheduler::TargetSpec],
+) -> HueResult<Vec<(hue_scheduler::TargetSpec, Vec<String>)>> {
+    if targets.is_empty() {
+        return Err(HueError::validation(
+            "targets must contain at least one target",
+        ));
+    }
+    if !store_is_connected(store) {
+        refresh_store_resources(store, service)?;
+    }
+    let (lights, groups) = store.select(
+        |state| -> HueResult<(Vec<LightResource>, Vec<GroupView>)> {
+            let lights = state.lights()?;
+            let groups = state.groups()?;
+            Ok((lights, groups))
+        },
+    )?;
+    let candidates = build_candidates(&lights, &groups);
+    let light_by_id: BTreeMap<ResourceId, LightResource> = lights
+        .into_iter()
+        .map(|light| (light.id().clone(), light))
+        .collect();
+    let mut resolved = Vec::with_capacity(targets.len());
+    let mut seen_lights = BTreeSet::new();
+    for (index, spec) in targets.iter().enumerate() {
+        let selector = scheduler_selector(spec)?;
+        let target = resolve_target(&candidates, &selector)
+            .map_err(|error| with_target_index(index, error))?;
+        let light_ids: Vec<String> = match target {
+            ResolvedTarget::Light(light) => vec![light.id().as_str().to_owned()],
+            ResolvedTarget::Group(group) => {
+                let members = group_members(&group, &light_by_id)
+                    .map_err(|error| with_target_index(index, error))?;
+                if members.is_empty() {
+                    return Err(with_target_index(
+                        index,
+                        HueError::validation("group has no member lights"),
+                    ));
+                }
+                members
+                    .into_iter()
+                    .map(|light| light.id().as_str().to_owned())
+                    .collect()
+            }
+        };
+        for light_id in &light_ids {
+            if !seen_lights.insert(light_id.clone()) {
+                return Err(with_target_index(
+                    index,
+                    HueError::validation("duplicate target: light"),
+                ));
+            }
+        }
+        resolved.push((spec.clone(), light_ids));
+    }
+    Ok(resolved)
+}
+
+pub(crate) fn capture_scheduler_baseline(
+    store: &Store,
+    service: &HueService,
+    light_ids: &[String],
+) -> HueResult<BTreeMap<String, Value>> {
+    let mut lights = BTreeMap::new();
+    for light_id in light_ids {
+        let id = ResourceId::parse(light_id)
+            .map_err(|error| HueError::validation(error.context().to_owned()))?;
+        let key = ResourceKey::new(ResourceType::Light.as_str(), id);
+        let observed = match store.select(|state| {
+            state
+                .resource(&key)
+                .map(|snapshot| observed_state(snapshot))
+        }) {
+            Some(fields) => Value::Object(fields),
+            None => {
+                let snapshot = fetch_snapshot(service, &key)?;
+                let fields = observed_state(&snapshot);
+                store
+                    .dispatch(StoreAction::ResourcesStored {
+                        replace: false,
+                        snapshots: vec![snapshot],
+                    })
+                    .map_err(map_state_log_error)?;
+                Value::Object(fields)
+            }
+        };
+        lights.insert(light_id.clone(), observed);
+    }
+    Ok(lights)
+}
+
 enum WritePlan {
     Light {
         id: ResourceId,
@@ -607,6 +744,7 @@ pub struct HueStoreBackend {
     confirmation_sleeper: ConfirmationSleeper,
     call_metrics: Arc<CallMetricsState>,
     transitions: Mutex<BTreeMap<ResourceKey, ObservedTransition>>,
+    scheduler: Option<Arc<SchedulerControl>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -623,6 +761,7 @@ impl HueStoreBackend {
         confirmation_timeout: Duration,
         confirmation_sleeper: ConfirmationSleeper,
         call_metrics: Arc<CallMetricsState>,
+        scheduler: Option<Arc<SchedulerControl>>,
     ) -> Self {
         Self {
             store,
@@ -631,7 +770,14 @@ impl HueStoreBackend {
             confirmation_sleeper,
             call_metrics,
             transitions: Mutex::new(BTreeMap::new()),
+            scheduler,
         }
+    }
+
+    fn scheduler_control(&self) -> Result<&SchedulerControl, ControlError> {
+        self.scheduler.as_deref().ok_or_else(|| {
+            ControlError::Host(HostError::new("scheduler store is not configured"))
+        })
     }
 
     fn record_transition(
@@ -3281,5 +3427,26 @@ impl HueBackend for HueStoreBackend {
         verification: Verification,
     ) -> HueResult<ResourceWriteResult> {
         self.write_delete_scene(id, verification)
+    }
+
+    fn create_scheduled(
+        &self,
+        request: &CreateScheduledRequest,
+    ) -> Result<CreateScheduledResult, ControlError> {
+        self.scheduler_control()?.create(request.clone())
+    }
+
+    fn list_scheduled(
+        &self,
+        request: &ListScheduledRequest,
+    ) -> Result<ListScheduledResult, ControlError> {
+        self.scheduler_control()?.list(*request)
+    }
+
+    fn cancel_scheduled(
+        &self,
+        request: &CancelScheduledRequest,
+    ) -> Result<CancelScheduledResult, ControlError> {
+        self.scheduler_control()?.cancel(request.clone())
     }
 }

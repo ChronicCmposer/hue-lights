@@ -13,6 +13,7 @@ rust_library(
         "src/mutation_tools.rs",
         "src/outcome.rs",
         "src/read_tools.rs",
+        "src/schedule_tools.rs",
         "src/schema.rs",
     ],
     crate_name = "hue_tools",
@@ -20,6 +21,7 @@ rust_library(
     edition = "2024",
     deps = [
         "//core/libhue:libhue",
+        "//core/scheduler:scheduler",
         "//third_party/serde:serde",
         "//third_party/serde_json:serde_json",
     ],
@@ -34,6 +36,7 @@ rust_test(
     deps = [
         ":tools",
         "//core/libhue:libhue",
+        "//core/scheduler:scheduler",
         "//third_party/serde_json:serde_json",
     ],
 )
@@ -47,6 +50,7 @@ rust_test(
     deps = [
         ":tools",
         "//core/libhue:libhue",
+        "//core/scheduler:scheduler",
         "//third_party/serde_json:serde_json",
     ],
 )

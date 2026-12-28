@@ -101,6 +101,10 @@ pub(crate) fn as_u32(value: &Value, path: &str) -> Result<u32, ToolFailure> {
     Ok(number as u32)
 }
 
+pub(crate) fn as_u64(value: &Value, path: &str) -> Result<u64, ToolFailure> {
+    as_uint(value, path, u64::MAX)
+}
+
 fn as_uint(value: &Value, path: &str, max: u64) -> Result<u64, ToolFailure> {
     let number = value
         .as_u64()

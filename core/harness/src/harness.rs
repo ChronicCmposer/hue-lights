@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use hue_scheduler::{BridgeTimeSource, SchedulerControl, SchedulerStore, TargetResolver};
 use hue_tools::HueBackend;
 use libhue::{BridgeEndpoint, BridgeTrustConfig, HueClient, HueClientOptions, HueError, RetryPolicy};
 
@@ -13,6 +14,7 @@ use crate::backend::{
 use crate::listener::SseListenerHandle;
 use crate::service::HueService;
 use crate::state::SeedStatus;
+use crate::scheduler_host::SchedulerHost;
 use crate::state_log::{Clock, StateUpdateLogger, SystemClock};
 use crate::store::Store;
 use crate::tool_metrics::{
@@ -31,6 +33,7 @@ pub struct HarnessOptions {
     confirmation_sleeper: ConfirmationSleeper,
     metrics_logger: Option<Arc<dyn ToolMetricsLogger>>,
     metrics_warning: ToolMetricsWarning,
+    scheduler_store: Option<SchedulerStore>,
 }
 
 impl HarnessOptions {
@@ -46,6 +49,7 @@ impl HarnessOptions {
             confirmation_sleeper: Arc::new(thread::sleep),
             metrics_logger: None,
             metrics_warning: default_tool_metrics_warning(),
+            scheduler_store: None,
         }
     }
 
@@ -86,6 +90,11 @@ impl HarnessOptions {
 
     pub fn with_confirmation_sleeper(mut self, sleeper: ConfirmationSleeper) -> Self {
         self.confirmation_sleeper = sleeper;
+        self
+    }
+
+    pub fn with_scheduler_store(mut self, scheduler_store: SchedulerStore) -> Self {
+        self.scheduler_store = Some(scheduler_store);
         self
     }
 }
@@ -149,12 +158,26 @@ impl Harness {
                 return Err(error);
             }
         };
+        let scheduler = match options.scheduler_store {
+            Some(scheduler_store) => {
+                let host = Arc::new(SchedulerHost::new(store.clone(), service.clone()));
+                let bridge_time: Arc<dyn BridgeTimeSource> = host.clone();
+                let target_resolver: Arc<dyn TargetResolver> = host;
+                Some(Arc::new(SchedulerControl::new(
+                    scheduler_store,
+                    bridge_time,
+                    target_resolver,
+                )))
+            }
+            None => None,
+        };
         let backend = Arc::new(HueStoreBackend::new(
             store.clone(),
             service.clone(),
             options.write_confirmation_timeout,
             options.confirmation_sleeper,
             call_metrics.clone(),
+            scheduler,
         ));
         let executor = ToolExecutor::new(
             backend.clone(),

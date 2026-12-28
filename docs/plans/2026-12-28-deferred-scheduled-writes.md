@@ -207,31 +207,31 @@ direction added by the user on 2026-12-28.
 
 ### Phase P4: Tools and harness control-plane integration
 
-- [ ] P4.1 Add schemas and constants in `core/tools/src/schema.rs` for `hue_set_at`,
+- [x] P4.1 Add schemas and constants in `core/tools/src/schema.rs` for `hue_set_at`,
   `hue_list_scheduled`, and `hue_cancel_scheduled`. `hue_set_at` reuses `hue_set` target/state
   validation, `MAX_SET_TARGETS`, and the duration maximum; it requires exactly one of `run_at`,
   `delay_ms`, `after_transition_of`, or `after_job`, and accepts `on_drift`, `include_off`,
   `drift_tolerance`, and `request_id`. `hue_list_scheduled` uses the existing compact/detail
   list convention; `hue_cancel_scheduled` requires a job ID.
-- [ ] P4.2 Make `core/tools` depend on `//core/scheduler:scheduler`. Add a tools handler module
+- [x] P4.2 Make `core/tools` depend on `//core/scheduler:scheduler`. Add a tools handler module
   (for example `core/tools/src/schedule_tools.rs`) that parses arguments into scheduler-owned
   request types and formats scheduler results as tool JSON. Extend `HueBackend` with typed
   scheduler methods using scheduler contracts. Tools own no scheduling, storage, time, or
   validation logic beyond tool-argument parsing; validation failures use category
   `validation`. Result JSON includes `job_id`, trigger, captured pre-state, scheduled and
   expected times, and cascade-cancelled IDs.
-- [ ] P4.3 In `core/harness`, implement a `SchedulerHost` adapter over the existing store,
+- [x] P4.3 In `core/harness`, implement a `SchedulerHost` adapter over the existing store,
   service, target planning/resolution, and baseline capture; wire an injectable scheduler
   store into `HueStoreBackend`/harness. Implement the `HueBackend` scheduler methods as thin
   delegations to `SchedulerControl`. Anchor creation remains rejected cleanly until Phase P7.
-- [ ] P4.4 Add tests in `core/tools/tests/mutation_tools_test.rs` (or a new schedule tools
+- [x] P4.4 Add tests in `core/tools/tests/mutation_tools_test.rs` (or a new schedule tools
   test) for schema shape, argument errors, result JSON, and request-id forwarding; add
   harness backend tests for adapter create/list/cancel, target resolution, baseline capture,
   and unsupported anchor errors. Keep tools tests free of harness code.
-- [ ] P4.5 Verify:
+- [x] P4.5 Verify:
   `bazel build //core/scheduler:scheduler //core/tools:tools //core/harness:harness_lib --jobs=1` and
   `bazel test //core/tools:mutation_tools_test //core/scheduler:scheduler_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P4.6 Review and log defects (`P4-NN` or `No defects found.`); commit locally.
+- [x] P4.6 Review and log defects (`P4-NN` or `No defects found.`); commit locally.
 
 ### Phase P5: Time-triggered scheduler engine
 

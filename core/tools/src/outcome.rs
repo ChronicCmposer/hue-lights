@@ -49,6 +49,10 @@ impl ToolFailure {
         Self::plain("validation", message.into())
     }
 
+    pub(crate) fn categorized(category: &'static str, message: impl Into<String>) -> Self {
+        Self::plain(category, message.into())
+    }
+
     pub(crate) fn unknown_tool(name: &str) -> Self {
         Self::plain("unknown_tool", format!("unknown tool: {name}"))
     }

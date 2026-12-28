@@ -23,6 +23,7 @@ rust_library(
         "src/lib.rs",
         "src/listener.rs",
         "src/reducer.rs",
+        "src/scheduler_host.rs",
         "src/service.rs",
         "src/state.rs",
         "src/state_log.rs",
@@ -35,6 +36,7 @@ rust_library(
     edition = "2024",
     deps = [
         "//core/libhue:libhue",
+        "//core/scheduler:scheduler",
         "//core/tools:tools",
         "//third_party/libc:libc",
         "//third_party/serde:serde",
@@ -66,6 +68,7 @@ rust_test(
     deps = [
         ":harness_lib",
         "//core/libhue:libhue",
+        "//core/scheduler:scheduler",
         "//core/tools:tools",
         "//third_party/ring:ring",
         "//third_party/rustls:rustls",
