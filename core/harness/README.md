@@ -161,26 +161,37 @@ The host resolves the log path with `resolve_state_log_path`:
 
 If none is available, startup fails with exit code `1`. `FileStateLogger::open`
 creates parent directories, opens the file in create-and-append mode, and fails
-startup before the seed when it cannot. Each `Store::dispatch` appends exactly
-one JSON object per line and flushes it, including no-op, ignored, and
-reentrant dispatches. Records are append-only and contain no configuration
+startup before the seed when it cannot. Startup logs a `session_started` record
+before the seed; a failure to write that record also fails startup before the
+seed. Each `Store::dispatch` that changes state appends exactly one JSON object
+per line and flushes it, including reentrant dispatches. Dispatches whose delta
+is empty (no-op, ignored, or unchanged state) are not logged and do not consume
+a sequence number. Records are append-only and contain no configuration
 credentials.
 
 Record fields:
 
 | Field | Meaning |
 | --- | --- |
-| `sequence` | Monotonic counter starting at 1 |
+| `sequence` | Per-session counter starting at 1; counts emitted records only |
 | `timestamp` | UTC time from the injected `Clock`, formatted as `YYYY-MM-DDTHH:MM:SS.mmmZ` |
-| `action` | Serialized `StoreAction`, with `"type"` set to the snake_case variant name |
-| `changed` | `true` when the serialized before and after states differ |
-| `effects` | Array of effects; each has `type` `load_seed` with `generation`, or `fetch_resource` with `key` |
-| `before` | Full `StoreState` before reduction |
-| `after` | Full `StoreState` after reduction |
+| `action` | Snake_case action type name string with no payload; `session_started` for the session boundary record |
+| `delta` | Object with `resources`, `state`, and `fetches` maps describing the state transition |
 
-Resource snapshots inside `before.resources` and `after.resources` include their
-`updated_at` field. Snapshots serialized inside `action` carry only the input
-resource fields.
+`delta` sections and presence semantics:
+
+| Section | Key | Entry |
+| --- | --- | --- |
+| `delta.resources` | `type/id` | Optional full `before` and `after` resource snapshots. A missing `before` means the resource was added, a missing `after` means it was removed, and a change carries both. Snapshots include `updated_at`. |
+| `delta.state` | `listener_status`, `seed_status`, or `seed_generation` | `before` and `after` values for each changed field |
+| `delta.fetches` | `type/id` | Optional `before` and `after` fetch-status entries, with the same presence rules as `delta.resources` |
+
+Every session begins with a `session_started` record at `sequence` 1 with a
+timestamp and an empty delta (`{"resources": {}, "state": {}, "fetches": {}}`).
+Replay resets to the default empty `StoreState` on this record, the first state
+delta in a session has `sequence` 2, and sequence numbers reset per session;
+file order is authoritative. Records do not carry full `before` or `after`
+states, `changed`, `effects`, or action payloads.
 
 `HueStoreBackend` returns a `config` `HueError` if a dispatch during a tool call
 fails to log. `MemoryStateLogger` is the deterministic test sink, `FixedClock`

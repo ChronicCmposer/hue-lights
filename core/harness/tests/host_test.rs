@@ -274,6 +274,76 @@ fn wait_for_log_contains(path: &Path, needle: &str, timeout: Duration) {
     );
 }
 
+fn parse_state_log(contents: &str) -> Vec<Value> {
+    contents
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("state log record"))
+        .collect()
+}
+
+fn assert_state_log_records(records: &[Value]) -> Vec<String> {
+    assert!(!records.is_empty(), "state log has no records");
+    let mut actions = Vec::new();
+    let mut sequence = 0u64;
+    for (index, record) in records.iter().enumerate() {
+        let object = record.as_object().expect("record object");
+        assert_eq!(object.len(), 4, "record fields: {record}");
+        for field in ["sequence", "timestamp", "action", "delta"] {
+            assert!(
+                object.contains_key(field),
+                "missing record field {field}: {record}"
+            );
+        }
+        for obsolete in ["before", "after", "effects", "changed"] {
+            assert!(
+                object.get(obsolete).is_none(),
+                "obsolete record field {obsolete}: {record}"
+            );
+        }
+        let action = record["action"].as_str().expect("action string");
+        if action == "session_started" {
+            sequence = 1;
+        } else {
+            sequence += 1;
+        }
+        if index == 0 {
+            assert_eq!(action, "session_started");
+        }
+        assert_eq!(
+            record["sequence"],
+            json!(sequence),
+            "record sequence: {record}"
+        );
+        assert!(
+            record["timestamp"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty()),
+            "record timestamp: {record}"
+        );
+        let delta = record["delta"].as_object().expect("delta object");
+        assert_eq!(delta.len(), 3, "delta sections: {record}");
+        let mut empty = true;
+        for section in ["resources", "state", "fetches"] {
+            let map = delta
+                .get(section)
+                .expect("delta section")
+                .as_object()
+                .expect("delta section map");
+            if !map.is_empty() {
+                empty = false;
+            }
+        }
+        if action == "session_started" {
+            assert_eq!(record["sequence"], json!(1));
+            assert!(empty, "session_started delta must be empty: {record}");
+        } else {
+            assert!(!empty, "emitted record has empty delta: {record}");
+        }
+        actions.push(action.to_owned());
+    }
+    actions
+}
+
 fn bridge_json() -> Value {
     json!({
         "id": "bridge-1",
@@ -1384,6 +1454,55 @@ fn unwritable_state_log_fails_startup_before_seed() {
 }
 
 #[test]
+fn startup_logs_session_started_before_seed_in_one_shot_and_repl_modes() {
+    let temp = TempDir::new("session-start-order");
+    let bridge = TestBridge::start(snapshot_resources());
+    let model = MockOpenAi::start(|_, _| ResponseSpec::sse(text_events("Hello.", "stop")));
+    let config = write_config(&temp, "config.json", &default_spec(model.base_url()));
+    for (label, prompt, input) in [
+        ("one-shot", Some("hello"), ""),
+        ("repl", None, "/exit\n"),
+    ] {
+        let log_path = temp.path().join(format!("{label}.jsonl"));
+        let env = host_env(&log_path);
+        let args = host_args(&config, &bridge, prompt);
+        let (code, _stdout, stderr) = run_capture(&args, input, &env, no_discovery);
+        assert_eq!(code, 0, "{label} failed: {stderr}");
+        let contents = std::fs::read_to_string(&log_path).expect("state log");
+        let records = parse_state_log(&contents);
+        let actions = assert_state_log_records(&records);
+        assert_eq!(actions[0], "session_started", "{label}: {actions:?}");
+        assert_eq!(actions[1], "seed_started", "{label}: {actions:?}");
+        assert_eq!(
+            records[1]["delta"]["state"]["seed_status"],
+            json!({"before": {"state": "idle"}, "after": {"state": "loading"}})
+        );
+    }
+}
+
+#[test]
+fn state_log_session_started_write_failure_fails_startup_before_seed() {
+    let temp = TempDir::new("state-log-write-failure");
+    let model = MockOpenAi::start(|_, _| ResponseSpec::sse(text_events("unused", "stop")));
+    let bridge = TestBridge::start(snapshot_resources());
+    let config = write_config(&temp, "config.json", &default_spec(model.base_url()));
+    let log_path = temp.path().join("state.jsonl");
+    std::os::unix::fs::symlink("/dev/full", &log_path).expect("symlink to full device");
+    let env = host_env(&log_path);
+    let args = host_args(&config, &bridge, Some("hello"));
+    let (code, stdout, stderr) = run_capture(&args, "", &env, no_discovery);
+    assert_eq!(code, 1);
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("startup failed"), "{stderr}");
+    assert!(stderr.contains("state update log failed"), "{stderr}");
+    assert!(stderr.contains("failed to write"), "{stderr}");
+    assert_no_secret("stderr", &stderr, MODEL_TOKEN);
+    assert_no_secret("stderr", &stderr, APP_KEY);
+    assert_eq!(model.request_count(), 0);
+    assert_eq!(bridge.state.count_requests("GET", "/clip/v2/resource"), 0);
+}
+
+#[test]
 fn state_log_records_each_dispatch_during_startup_and_listener_activity() {
     let temp = TempDir::new("state-log");
     let bridge = TestBridge::start(snapshot_resources());
@@ -1432,23 +1551,39 @@ fn state_log_records_each_dispatch_during_startup_and_listener_activity() {
     assert!(bridge.state.stream_connects() >= 1);
 
     let contents = std::fs::read_to_string(&log_path).expect("state log");
-    let lines: Vec<&str> = contents.lines().collect();
-    assert!(lines.len() >= 4);
-    let mut actions = Vec::new();
-    for (index, line) in lines.iter().enumerate() {
-        let record: Value = serde_json::from_str(line).expect("jsonl record");
-        assert_eq!(record["sequence"], json!(index as u64 + 1));
-        assert!(record["timestamp"].as_str().is_some_and(|value| !value.is_empty()));
-        assert!(record["changed"].is_boolean());
-        let action = record["action"]["type"].as_str().expect("action type");
-        actions.push(action.to_owned());
-    }
+    let records = parse_state_log(&contents);
+    let actions = assert_state_log_records(&records);
+    assert_eq!(actions[0], "session_started");
+    assert_eq!(actions[1], "seed_started");
     for expected in ["seed_started", "seed_succeeded", "listener_connected", "event_received"] {
         assert!(
             actions.iter().any(|action| action == expected),
             "missing {expected} in {actions:?}"
         );
     }
+    let seed = records
+        .iter()
+        .find(|record| record["action"] == "seed_started")
+        .expect("seed_started record");
+    assert_eq!(
+        seed["delta"]["state"]["seed_status"],
+        json!({"before": {"state": "idle"}, "after": {"state": "loading"}})
+    );
+    let seeded = records
+        .iter()
+        .find(|record| record["action"] == "seed_succeeded")
+        .expect("seed_succeeded record");
+    assert!(seeded["delta"]["resources"]["light/light-a"]
+        .get("after")
+        .is_some());
+    let event = records
+        .iter()
+        .find(|record| record["action"] == "event_received")
+        .expect("event_received record");
+    let change = &event["delta"]["resources"]["light/light-a"];
+    assert_eq!(change["before"]["on"]["on"], false);
+    assert_eq!(change["after"]["on"]["on"], true);
+    assert_eq!(change["after"]["dimming"]["brightness"], 30.0);
     assert_no_secret("state log", &contents, MODEL_TOKEN);
     assert_no_secret("state log", &contents, APP_KEY);
 }
@@ -1473,8 +1608,10 @@ fn state_log_uses_xdg_state_home_and_home_defaults() {
     assert_eq!(code, 0, "xdg run failed: {stderr}");
     let xdg_log = xdg_root.join("hue-lights").join("state-updates.jsonl");
     let contents = std::fs::read_to_string(&xdg_log).expect("xdg log");
-    assert!(contents.contains("seed_started"));
-    assert!(contents.contains("seed_succeeded"));
+    let actions = assert_state_log_records(&parse_state_log(&contents));
+    assert_eq!(actions[0], "session_started");
+    assert!(actions.iter().any(|action| action == "seed_started"));
+    assert!(actions.iter().any(|action| action == "seed_succeeded"));
 
     let home_root = temp.path().join("home");
     let home_text = home_root.to_string_lossy().into_owned();
@@ -1491,7 +1628,9 @@ fn state_log_uses_xdg_state_home_and_home_defaults() {
         .join("hue-lights")
         .join("state-updates.jsonl");
     let contents = std::fs::read_to_string(&home_log).expect("home log");
-    assert!(contents.contains("seed_started"));
+    let actions = assert_state_log_records(&parse_state_log(&contents));
+    assert_eq!(actions[0], "session_started");
+    assert!(actions.iter().any(|action| action == "seed_started"));
 }
 
 #[test]
@@ -1992,8 +2131,10 @@ fn seed_failure_fails_startup_fast_and_logs_seed_records() {
     assert_eq!(model.request_count(), 0);
     assert_eq!(bridge.state.stream_connects(), 0);
     let contents = std::fs::read_to_string(&log_path).expect("state log");
-    assert!(contents.contains("seed_started"));
-    assert!(contents.contains("seed_failed"));
+    let actions = assert_state_log_records(&parse_state_log(&contents));
+    assert_eq!(actions[0], "session_started");
+    assert_eq!(actions[1], "seed_started");
+    assert!(actions.iter().any(|action| action == "seed_failed"));
 }
 
 #[test]
@@ -2300,7 +2441,8 @@ fn redaction_parity_streams_tool_arguments_errors_and_state_log() {
     assert_no_secret("stderr", &stderr, MODEL_TOKEN);
     assert_no_secret("stderr", &stderr, APP_KEY);
     let contents = std::fs::read_to_string(&log_path).expect("state log");
-    assert!(contents.contains("seed_succeeded"), "{contents}");
+    let actions = assert_state_log_records(&parse_state_log(&contents));
+    assert!(actions.iter().any(|action| action == "seed_succeeded"));
     assert_no_secret("state log", &contents, MODEL_TOKEN);
     assert_no_secret("state log", &contents, APP_KEY);
     assert_eq!(model.request_count(), 3);

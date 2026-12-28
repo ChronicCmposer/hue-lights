@@ -613,6 +613,77 @@ fn assert_no_secret(label: &str, text: &str, secret: &str) {
     );
 }
 
+fn parse_state_log(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .expect("state log")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("state log record"))
+        .collect()
+}
+
+fn assert_state_log_records(records: &[Value]) -> Vec<String> {
+    assert!(!records.is_empty(), "state log has no records");
+    let mut actions = Vec::new();
+    let mut sequence = 0u64;
+    for (index, record) in records.iter().enumerate() {
+        let object = record.as_object().expect("record object");
+        assert_eq!(object.len(), 4, "record fields: {record}");
+        for field in ["sequence", "timestamp", "action", "delta"] {
+            assert!(
+                object.contains_key(field),
+                "missing record field {field}: {record}"
+            );
+        }
+        for obsolete in ["before", "after", "effects", "changed"] {
+            assert!(
+                object.get(obsolete).is_none(),
+                "obsolete record field {obsolete}: {record}"
+            );
+        }
+        let action = record["action"].as_str().expect("action string");
+        if action == "session_started" {
+            sequence = 1;
+        } else {
+            sequence += 1;
+        }
+        if index == 0 {
+            assert_eq!(action, "session_started");
+        }
+        assert_eq!(
+            record["sequence"],
+            json!(sequence),
+            "record sequence: {record}"
+        );
+        assert!(
+            record["timestamp"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty()),
+            "record timestamp: {record}"
+        );
+        let delta = record["delta"].as_object().expect("delta object");
+        assert_eq!(delta.len(), 3, "delta sections: {record}");
+        let mut empty = true;
+        for section in ["resources", "state", "fetches"] {
+            let map = delta
+                .get(section)
+                .expect("delta section")
+                .as_object()
+                .expect("delta section map");
+            if !map.is_empty() {
+                empty = false;
+            }
+        }
+        if action == "session_started" {
+            assert_eq!(record["sequence"], json!(1));
+            assert!(empty, "session_started delta must be empty: {record}");
+        } else {
+            assert!(!empty, "emitted record has empty delta: {record}");
+        }
+        actions.push(action.to_owned());
+    }
+    actions
+}
+
 #[test]
 fn binary_one_shot_and_repl_use_loopback_services_and_inject_snapshot() {
     let temp = TempDir::new("binary-run");
@@ -679,7 +750,45 @@ fn binary_one_shot_and_repl_use_loopback_services_and_inject_snapshot() {
     assert_no_secret("stdout", &stdout_text(&output), MODEL_TOKEN);
     assert_no_secret("stderr", &stderr_text(&output), MODEL_TOKEN);
     let log_contents = std::fs::read_to_string(&log_path).expect("state log");
-    assert!(log_contents.contains("seed_started"));
+    let records = parse_state_log(&log_path);
+    let actions = assert_state_log_records(&records);
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|action| *action == "session_started")
+            .count(),
+        2
+    );
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|action| *action == "seed_started")
+            .count(),
+        2
+    );
+    let seed_records: Vec<&Value> = records
+        .iter()
+        .filter(|record| record["action"] == "seed_started")
+        .collect();
+    assert_eq!(seed_records.len(), 2);
+    for seed in seed_records {
+        assert_eq!(seed["sequence"], json!(2));
+        assert_eq!(
+            seed["delta"]["state"]["seed_status"],
+            json!({"before": {"state": "idle"}, "after": {"state": "loading"}})
+        );
+        assert_eq!(
+            seed["delta"]["state"]["seed_generation"],
+            json!({"before": 0, "after": 1})
+        );
+    }
+    let seeded = records
+        .iter()
+        .find(|record| record["action"] == "seed_succeeded")
+        .expect("seed_succeeded record");
+    let light = &seeded["delta"]["resources"]["light/light-a"];
+    assert!(light.get("before").is_none());
+    assert!(light.get("after").is_some());
     assert_no_secret("state log", &log_contents, MODEL_TOKEN);
     assert_no_secret("state log", &log_contents, APP_KEY);
 }

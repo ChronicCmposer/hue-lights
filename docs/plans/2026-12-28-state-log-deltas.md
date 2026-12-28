@@ -1,6 +1,6 @@
 ---
 status: in_progress
-phase: 1
+phase: 2
 updated: 2026-12-28
 ---
 
@@ -81,12 +81,12 @@ Settled by design grilling on 2026-12-28 (Q1-Q14), then confirmed by the user.
 
 ### Phase S2: Host integration, end-to-end coverage, and documentation
 
-- [ ] S2.1 Update state-log assertions in `core/harness/tests/host_test.rs`, `host_binary_test.rs`, and `e2e_test.rs` for the new record shape: `action` is a string, records have no `changed` or old fields, sequence starts at 1 with `session_started` and counts emitted records, and logs contain delta entries for seed/event transitions. Keep action-name wait checks and secret-free log assertions working.
-- [ ] S2.2 Confirm the host startup path emits `session_started` before the seed in both REPL and one-shot modes and surfaces a state-log open/write failure as a startup failure; adjust or add host tests for those behaviors. Ensure failure of the marker write is not swallowed.
-- [ ] S2.3 Extend the private store replay test coverage with a multi-session reset scenario (two store sessions in one file or replay sequence resetting on `session_started`) and a no-op interleaved scenario if Phase S1 did not already cover them. Keep the helper test-only and unexported.
-- [ ] S2.4 Update the `State-update JSONL log` section and record-field table in `core/harness/README.md` for the new envelope, delta map shape and presence semantics, `session_started`, skipped no-ops, per-session sequence, and removal of `before`/`after`/`effects`/`changed` and action payloads.
-- [ ] S2.5 Verify: `bazel build //core/harness/... --jobs=1` and `bazel test //core/harness:store_test //core/harness:host_test //core/harness:host_binary_test //core/harness:e2e_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] S2.6 Review and log defects (`S2-NN` or `No defects found.` with what was checked); commit locally.
+- [x] S2.1 Update state-log assertions in `core/harness/tests/host_test.rs`, `host_binary_test.rs`, and `e2e_test.rs` for the new record shape: `action` is a string, records have no `changed` or old fields, sequence starts at 1 with `session_started` and counts emitted records, and logs contain delta entries for seed/event transitions. Keep action-name wait checks and secret-free log assertions working.
+- [x] S2.2 Confirm the host startup path emits `session_started` before the seed in both REPL and one-shot modes and surfaces a state-log open/write failure as a startup failure; adjust or add host tests for those behaviors. Ensure failure of the marker write is not swallowed.
+- [x] S2.3 Extend the private store replay test coverage with a multi-session reset scenario (two store sessions in one file or replay sequence resetting on `session_started`) and a no-op interleaved scenario if Phase S1 did not already cover them. Keep the helper test-only and unexported.
+- [x] S2.4 Update the `State-update JSONL log` section and record-field table in `core/harness/README.md` for the new envelope, delta map shape and presence semantics, `session_started`, skipped no-ops, per-session sequence, and removal of `before`/`after`/`effects`/`changed` and action payloads.
+- [x] S2.5 Verify: `bazel build //core/harness/... --jobs=1` and `bazel test //core/harness:store_test //core/harness:host_test //core/harness:host_binary_test //core/harness:e2e_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
+- [x] S2.6 Review and log defects (`S2-NN` or `No defects found.` with what was checked); commit locally.
 
 ### Phase S3: Final verification and defect audit
 
@@ -100,3 +100,4 @@ Settled by design grilling on 2026-12-28 (Q1-Q14), then confirmed by the user.
 - Option two (rotation, retention, opt-out) is a separate future change and is not part of this plan.
 - The state log remains append-only with per-record flush and secret redaction; only the record payload shape and emitted-record selection change.
 - 2026-12-28: Phase S1 complete (S1.1-S1.8). Verification: `bazel build //core/harness:harness_lib //core/harness:store_test --jobs=1` passed; `bazel test //core/harness:store_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 4/4. Review found no defects; no open Critical or High defect.
+- 2026-12-28: Phase S2 complete (S2.1-S2.6). Host/e2e state-log assertions now validate the envelope, per-session sequence, and seed/event/fetch deltas, and cover `session_started` before the seed in one-shot and REPL modes plus startup failure on marker write (`/dev/full`). Phase S1's store tests already covered multi-session replay reset and interleaved no-op skipping, so S2.3 required no test change. Verification: `bazel build //core/harness/... --jobs=1` passed; `bazel test //core/harness:store_test //core/harness:host_test //core/harness:host_binary_test //core/harness:e2e_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 6/6. Review found no defects; no open Critical or High defect.

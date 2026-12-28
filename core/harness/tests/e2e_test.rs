@@ -903,6 +903,77 @@ fn assert_no_secrets(output: &Output, log_contents: &str) {
     assert_no_secret("state log", log_contents, APP_KEY);
 }
 
+fn parse_state_log(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .expect("state log")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("state log record"))
+        .collect()
+}
+
+fn assert_state_log_records(records: &[Value]) -> Vec<String> {
+    assert!(!records.is_empty(), "state log has no records");
+    let mut actions = Vec::new();
+    let mut sequence = 0u64;
+    for (index, record) in records.iter().enumerate() {
+        let object = record.as_object().expect("record object");
+        assert_eq!(object.len(), 4, "record fields: {record}");
+        for field in ["sequence", "timestamp", "action", "delta"] {
+            assert!(
+                object.contains_key(field),
+                "missing record field {field}: {record}"
+            );
+        }
+        for obsolete in ["before", "after", "effects", "changed"] {
+            assert!(
+                object.get(obsolete).is_none(),
+                "obsolete record field {obsolete}: {record}"
+            );
+        }
+        let action = record["action"].as_str().expect("action string");
+        if action == "session_started" {
+            sequence = 1;
+        } else {
+            sequence += 1;
+        }
+        if index == 0 {
+            assert_eq!(action, "session_started");
+        }
+        assert_eq!(
+            record["sequence"],
+            json!(sequence),
+            "record sequence: {record}"
+        );
+        assert!(
+            record["timestamp"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty()),
+            "record timestamp: {record}"
+        );
+        let delta = record["delta"].as_object().expect("delta object");
+        assert_eq!(delta.len(), 3, "delta sections: {record}");
+        let mut empty = true;
+        for section in ["resources", "state", "fetches"] {
+            let map = delta
+                .get(section)
+                .expect("delta section")
+                .as_object()
+                .expect("delta section map");
+            if !map.is_empty() {
+                empty = false;
+            }
+        }
+        if action == "session_started" {
+            assert_eq!(record["sequence"], json!(1));
+            assert!(empty, "session_started delta must be empty: {record}");
+        } else {
+            assert!(!empty, "emitted record has empty delta: {record}");
+        }
+        actions.push(action.to_owned());
+    }
+    actions
+}
+
 #[test]
 fn one_shot_tool_roundtrip_mutates_light_and_consumes_results() {
     let temp = TempDir::new("one-shot");
@@ -1007,11 +1078,30 @@ fn one_shot_tool_roundtrip_mutates_light_and_consumes_results() {
         json!({"on": {"on": true}, "dimming": {"brightness": 65.0}})
     );
     let log_contents = std::fs::read_to_string(&log_path).expect("state log");
-    assert!(!log_contents.contains("\"set_applied\""));
+    let records = parse_state_log(&log_path);
+    let actions = assert_state_log_records(&records);
+    assert_eq!(actions[0], "session_started");
+    assert_eq!(actions[1], "seed_started");
+    assert!(!actions.iter().any(|action| action == "set_applied"));
     assert!(
-        log_contents.contains("\"event_received\"")
-            || log_contents.contains("\"resources_stored\"")
+        actions.iter().any(|action| action == "event_received")
+            || actions.iter().any(|action| action == "resources_stored")
     );
+    let seed = records
+        .iter()
+        .find(|record| record["action"] == "seed_started")
+        .expect("seed_started record");
+    assert_eq!(
+        seed["delta"]["state"]["seed_status"],
+        json!({"before": {"state": "idle"}, "after": {"state": "loading"}})
+    );
+    let seeded = records
+        .iter()
+        .find(|record| record["action"] == "seed_succeeded")
+        .expect("seed_succeeded record");
+    assert!(seeded["delta"]["resources"]["light/light-a"]
+        .get("after")
+        .is_some());
     assert_no_secrets(&output, &log_contents);
 }
 
@@ -1232,10 +1322,28 @@ fn repl_group_and_scene_operations_consume_tool_results() {
         )]
     );
     let log_contents = std::fs::read_to_string(&log_path).expect("state log");
-    assert!(!log_contents.contains("\"set_applied\""));
+    let records = parse_state_log(&log_path);
+    let actions = assert_state_log_records(&records);
+    assert_eq!(actions[0], "session_started");
+    assert_eq!(actions[1], "seed_started");
+    assert!(!actions.iter().any(|action| action == "set_applied"));
     assert!(
-        log_contents.contains("\"event_received\"")
-            || log_contents.contains("\"resources_stored\"")
+        actions.iter().any(|action| action == "event_received")
+            || actions.iter().any(|action| action == "resources_stored")
+    );
+    assert!(records.iter().any(|record| {
+        record["action"] == "event_received"
+            && record["delta"]["resources"]
+                .as_object()
+                .is_some_and(|resources| !resources.is_empty())
+    }));
+    let seed = records
+        .iter()
+        .find(|record| record["action"] == "seed_started")
+        .expect("seed_started record");
+    assert_eq!(
+        seed["delta"]["state"]["seed_status"],
+        json!({"before": {"state": "idle"}, "after": {"state": "loading"}})
     );
     assert_no_secrets(&output, &log_contents);
 }
@@ -1306,8 +1414,21 @@ fn sse_updates_are_visible_to_tool_calls_without_live_fetch() {
     );
     assert!(bridge.state.stream_connects() >= 1);
     let log_contents = std::fs::read_to_string(&log_path).expect("state log");
-    assert!(log_contents.contains("\"event_received\""));
-    assert!(!log_contents.contains("\"live_fetch_started\""));
+    let records = parse_state_log(&log_path);
+    let actions = assert_state_log_records(&records);
+    assert_eq!(actions[0], "session_started");
+    assert_eq!(actions[1], "seed_started");
+    assert!(actions.iter().any(|action| action == "event_received"));
+    assert!(!actions.iter().any(|action| action == "live_fetch_started"));
+    let event = records
+        .iter()
+        .find(|record| record["action"] == "event_received")
+        .expect("event_received record");
+    let delta = &event["delta"]["resources"]["light/light-a"];
+    assert!(delta.get("before").is_some());
+    assert!(delta.get("after").is_some());
+    assert_eq!(delta["after"]["on"]["on"], true);
+    assert_eq!(delta["after"]["dimming"]["brightness"], 10.0);
     assert_no_secrets(&output, &log_contents);
 }
 
@@ -1377,9 +1498,29 @@ fn live_fallback_fetches_when_event_stream_is_unavailable() {
         >= 1);
     assert_eq!(bridge.state.stream_connects(), 0);
     let log_contents = std::fs::read_to_string(&log_path).expect("state log");
-    assert!(!log_contents.contains("\"listener_connected\""));
-    assert!(log_contents.contains("\"live_fetch_started\""));
-    assert!(log_contents.contains("\"live_fetch_succeeded\""));
+    let records = parse_state_log(&log_path);
+    let actions = assert_state_log_records(&records);
+    assert_eq!(actions[0], "session_started");
+    assert_eq!(actions[1], "seed_started");
+    assert!(!actions.iter().any(|action| action == "listener_connected"));
+    assert!(actions.iter().any(|action| action == "live_fetch_started"));
+    assert!(actions.iter().any(|action| action == "live_fetch_succeeded"));
+    let started = records
+        .iter()
+        .find(|record| record["action"] == "live_fetch_started")
+        .expect("live_fetch_started record");
+    assert_eq!(
+        started["delta"]["fetches"]["light/light-a"],
+        json!({"after": {"state": "loading"}})
+    );
+    let succeeded = records
+        .iter()
+        .find(|record| record["action"] == "live_fetch_succeeded")
+        .expect("live_fetch_succeeded record");
+    assert_eq!(
+        succeeded["delta"]["resources"]["light/light-a"]["after"]["dimming"]["brightness"],
+        55.0
+    );
     assert_no_secrets(&output, &log_contents);
 }
 
@@ -1455,7 +1596,19 @@ fn mutation_failure_returns_error_envelope_and_preserves_cache() {
         1
     );
     let log_contents = std::fs::read_to_string(&log_path).expect("state log");
-    assert!(!log_contents.contains("\"set_applied\""));
+    let records = parse_state_log(&log_path);
+    let actions = assert_state_log_records(&records);
+    assert_eq!(actions[0], "session_started");
+    assert_eq!(actions[1], "seed_started");
+    assert!(!actions.iter().any(|action| action == "set_applied"));
+    let seed = records
+        .iter()
+        .find(|record| record["action"] == "seed_started")
+        .expect("seed_started record");
+    assert_eq!(
+        seed["delta"]["state"]["seed_status"],
+        json!({"before": {"state": "idle"}, "after": {"state": "loading"}})
+    );
     assert_no_secrets(&output, &log_contents);
 }
 
@@ -1524,6 +1677,21 @@ fn repl_missing_light_reports_not_found_and_continues() {
         "Say still here"
     );
     let log_contents = std::fs::read_to_string(&log_path).expect("state log");
-    assert!(log_contents.contains("\"live_fetch_failed\""));
+    let records = parse_state_log(&log_path);
+    let actions = assert_state_log_records(&records);
+    assert_eq!(actions[0], "session_started");
+    assert_eq!(actions[1], "seed_started");
+    let failed = records
+        .iter()
+        .find(|record| record["action"] == "live_fetch_failed")
+        .expect("live_fetch_failed record");
+    assert_eq!(
+        failed["delta"]["fetches"]["light/light-missing"]["before"],
+        json!({"state": "loading"})
+    );
+    assert_eq!(
+        failed["delta"]["fetches"]["light/light-missing"]["after"]["state"],
+        "failed"
+    );
     assert_no_secrets(&output, &log_contents);
 }
