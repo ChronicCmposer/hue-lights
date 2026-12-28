@@ -1,6 +1,6 @@
 ---
 status: in-progress
-phase: 2
+phase: 3
 updated: 2026-12-28
 ---
 
@@ -185,25 +185,25 @@ direction added by the user on 2026-12-28.
 
 ### Phase P3: Scheduler control-plane library
 
-- [ ] P3.1 Add scheduler-owned request/result/error contracts and UTC timestamp helpers in
+- [x] P3.1 Add scheduler-owned request/result/error contracts and UTC timestamp helpers in
   `core/scheduler` for scheduled-write create, list, and cancel: targets, state, triggers,
   `on_drift`, `include_off`, `drift_tolerance`, `request_id`, compact/detail job views, UTC
   times with bridge time zone, and cancellation results. Reject unsupported anchor creation
   cleanly until Phase P7. No tools or harness types appear in these contracts.
-- [ ] P3.2 Implement the scheduler control plane in `hue_scheduler` using the injected store
+- [x] P3.2 Implement the scheduler control plane in `hue_scheduler` using the injected store
   and host contracts: idempotent `request_id` lookup across retained jobs, bridge-time source,
   target resolution and baseline capture through the host, creation bounds and validation,
   time-trigger persistence, compact/detail listing, and pending-only cancellation with
   recursive `after_job` cascade. Hold the store lock only around short read-modify-write
   windows, never across host or bridge work.
-- [ ] P3.3 Add deterministic `scheduler_test` coverage with fake host/store dependencies for
+- [x] P3.3 Add deterministic `scheduler_test` coverage with fake host/store dependencies for
   validation errors, time create/list/cancel, idempotent create after reload, pending cap,
   24-hour bound, past `run_at` rejection, cancel cascade, non-pending cancel rejection, and
   unsupported anchor rejection.
-- [ ] P3.4 Verify:
+- [x] P3.4 Verify:
   `bazel build //core/scheduler:scheduler //core/scheduler:scheduler_test --jobs=1` and
   `bazel test //core/scheduler:scheduler_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P3.5 Review and log defects (`P3-NN` or `No defects found.`); commit locally.
+- [x] P3.5 Review and log defects (`P3-NN` or `No defects found.`); commit locally.
 
 ### Phase P4: Tools and harness control-plane integration
 
@@ -460,3 +460,4 @@ direction added by the user on 2026-12-28.
   into the new package; it is not counted as completion of the revised Phase P1.
 - 2026-12-28: Phase P1 complete and gate passed. `core/scheduler` (`hue_scheduler`) now owns the moved scheduler model/validation (`src/model.rs`), durable store/locks (`src/store.rs`), and the injected host contracts (`src/host.rs`: bridge time/time-zone, target resolution and baseline capture, observed-state reads, scheduled write execution, clock/sleeper, notification intake) with `MAX_WRITE_TARGETS` replacing the tools constant; `core/harness` dropped the scheduler module, BUILD entry, re-exports, and scheduler test. Verification: `bazel build //core/scheduler:scheduler //core/scheduler:scheduler_test //core/harness:harness_lib //core/tools:tools --jobs=1` passed; `bazel test //core/scheduler:scheduler_test //core/harness:backend_test //core/harness:store_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 5/5. No defects found.
 - 2026-12-28: Phase P2 complete and gate passed. `HueService` is now a bounded parallel worker pool (default 4 workers, internal test-configurable worker/queue limits, max 16 workers) with one `HueClient` and Tokio runtime per worker, a shared bounded 32-command condvar queue with blocking backpressure, per-job panic isolation, deterministic construction failure cleanup, and shutdown that stops accepting work, drains queued jobs, and joins every worker. Ordering holds because each synchronous caller waits for its reply before issuing its next call, so sequential method calls and composite-write steps stay ordered while independent callers overlap. Added `//core/harness:service_test` with committed loopback TLS fixtures covering overlapping blocked requests, sequential ordering, queue-bound backpressure, panic isolation, shutdown/join and closed-service rejection, and construction bounds. Verification: `bazel build //core/harness:harness_lib //core/harness:service_test --jobs=1` passed; `bazel test //core/harness:service_test //core/harness:backend_test //core/harness:store_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 5/5; adjacent harness tests `host_test`, `host_binary_test`, `e2e_test`, `startup_test` also passed. No defects found.
+- 2026-12-28: Phase P3 complete and gate passed. `core/scheduler` now has scheduler-owned control-plane contracts and UTC helpers (`src/control.rs` create/list/cancel requests, compact/detail job views, UTC times with bridge time zone, cancellation/cascade results, `ControlError`; `src/time.rs` ISO-8601 UTC parse/format), and `SchedulerControl` implements idempotent `request_id` lookup across retained jobs, bridge-time authority, host target resolution and baseline capture, time-trigger creation with validation/bounds, compact and detail listing, and pending-only cancellation with recursive `after_job` cascade; anchor creation is rejected cleanly until Phase P7. Store locking is limited to short read and read-modify-write windows (`SchedulerStore::update_checked` adds atomic domain-error updates without writes), never across host/bridge work. Added deterministic control tests with fake host and temporary stores covering validation, time create/list/cancel, idempotency after time advance and reload, pending cap, 24 h bound, past `run_at`, cascade, non-pending and dispatching cancel rejection, unsupported anchors, UTC helpers, and `Send + Sync`. Verification: `bazel build //core/scheduler:scheduler //core/scheduler:scheduler_test --jobs=1` passed; `bazel test //core/scheduler:scheduler_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 3/3. No defects found.

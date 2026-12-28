@@ -1,18 +1,23 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use hue_scheduler::{
-    AddJobOutcome, Baseline, DriftTolerance, JobOptions, JobStatus, MAX_DRIFT_MIREK,
-    MAX_JOB_DELAY_MS, MAX_NOTIFICATIONS, MAX_PENDING_JOBS, MAX_PENDING_NOTIFICATIONS,
-    MAX_SCHEDULER_FILE_BYTES, MAX_TERMINAL_JOBS, NewJob, OnDrift, SchedulerData, SchedulerError,
-    SchedulerStore, ScheduledJob, TargetKind, TargetResult, TargetResultStatus, TargetSpec,
-    TargetWriteSpec, TerminalResult, TerminalStatus, Trigger, TriggerSelection, WriteSpec,
-    notification_id_for_job, scheduler_owner_lock_path, scheduler_store_lock_path,
-    validate_duration_ms, validate_identifier, validate_pending_capacity,
+    AddJobOutcome, Baseline, BridgeTime, BridgeTimeSource, CancelScheduledRequest,
+    ControlError, CreateScheduledRequest, DriftTolerance, HostError, JobOptions, JobStatus,
+    ListScheduledRequest, MAX_DRIFT_MIREK, MAX_JOB_DELAY_MS, MAX_NOTIFICATIONS,
+    MAX_PENDING_JOBS, MAX_PENDING_NOTIFICATIONS, MAX_SCHEDULER_FILE_BYTES, MAX_TERMINAL_JOBS,
+    NewJob, OnDrift, ResolvedTarget, ResolvedTargets, SchedulerControl, SchedulerData,
+    SchedulerError, SchedulerStore, ScheduledJob, ScheduledJobView, TargetKind, TargetResolver,
+    TargetResult, TargetResultStatus, TargetSpec, TargetWriteSpec, TerminalResult,
+    TerminalStatus, Trigger, TriggerSelection, WriteSpec, format_utc_ms,
+    notification_id_for_job, parse_utc_timestamp, scheduler_owner_lock_path,
+    scheduler_store_lock_path, validate_duration_ms, validate_identifier,
+    validate_pending_capacity,
 };
 use libhue::state::{DimmingState, DynamicsState};
 use libhue::{LightState, MAX_TRANSITION_DURATION_MS};
@@ -917,6 +922,8 @@ fn package_boundary_stays_free_of_tools_and_harness() {
         ("model.rs", include_str!("../src/model.rs")),
         ("store.rs", include_str!("../src/store.rs")),
         ("host.rs", include_str!("../src/host.rs")),
+        ("control.rs", include_str!("../src/control.rs")),
+        ("time.rs", include_str!("../src/time.rs")),
     ];
     for (name, source) in sources {
         assert!(!source.contains("hue_tools"), "{name} references hue_tools");
@@ -1041,4 +1048,771 @@ fn host_contracts_accept_send_sync_fakes() {
     .expect("notification fixture");
     assert_eq!(notification.notification_id(), "notification-job-000000000001");
     intake.admit_notification(notification).expect("intake");
+}
+
+struct FakeHost {
+    now_ms: AtomicU64,
+    time_zone: String,
+    resolve_calls: AtomicUsize,
+    baseline_calls: AtomicUsize,
+}
+
+impl FakeHost {
+    fn new(now_ms: u64) -> Self {
+        Self {
+            now_ms: AtomicU64::new(now_ms),
+            time_zone: "Europe/Amsterdam".to_owned(),
+            resolve_calls: AtomicUsize::new(0),
+            baseline_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn set_now_ms(&self, now_ms: u64) {
+        self.now_ms.store(now_ms, Ordering::SeqCst);
+    }
+
+    fn resolve_calls(&self) -> usize {
+        self.resolve_calls.load(Ordering::SeqCst)
+    }
+
+    fn baseline_calls(&self) -> usize {
+        self.baseline_calls.load(Ordering::SeqCst)
+    }
+}
+
+impl BridgeTimeSource for FakeHost {
+    fn bridge_time(&self) -> Result<BridgeTime, HostError> {
+        Ok(BridgeTime::new(
+            self.now_ms.load(Ordering::SeqCst),
+            self.time_zone.clone(),
+        ))
+    }
+}
+
+impl TargetResolver for FakeHost {
+    fn resolve_targets(&self, targets: &[TargetSpec]) -> Result<ResolvedTargets, HostError> {
+        self.resolve_calls.fetch_add(1, Ordering::SeqCst);
+        let resolved = targets
+            .iter()
+            .map(|target| {
+                let light_id = match (target.id(), target.name()) {
+                    (Some(id), _) => id.to_owned(),
+                    (None, Some("Desk lamp")) => "light-1".to_owned(),
+                    (None, Some("Lamp")) => "light-2".to_owned(),
+                    _ => "light-1".to_owned(),
+                };
+                ResolvedTarget::new(target.clone(), vec![light_id])
+            })
+            .collect();
+        Ok(ResolvedTargets::new(resolved))
+    }
+
+    fn capture_baseline(&self, light_ids: &[String]) -> Result<Baseline, HostError> {
+        self.baseline_calls.fetch_add(1, Ordering::SeqCst);
+        let lights = light_ids
+            .iter()
+            .map(|light_id| {
+                (
+                    light_id.clone(),
+                    json!({"on": {"on": true}, "dimming": {"brightness": 50.0}}),
+                )
+            })
+            .collect();
+        Baseline::new(lights).map_err(|error| HostError::new(error.to_string()))
+    }
+}
+
+fn control_for(store: &SchedulerStore, host: &Arc<FakeHost>) -> SchedulerControl {
+    let bridge: Arc<dyn BridgeTimeSource> = host.clone();
+    let resolver: Arc<dyn TargetResolver> = host.clone();
+    SchedulerControl::new(store.clone(), bridge, resolver)
+}
+
+fn create_request(request_id: &str, trigger: TriggerSelection) -> CreateScheduledRequest {
+    CreateScheduledRequest::new(request_id, trigger, write_spec("light-1"))
+}
+
+fn expect_control_validation(
+    result: Result<impl std::fmt::Debug, ControlError>,
+    needle: &str,
+) {
+    match result {
+        Err(ControlError::Validation(message)) => {
+            assert!(
+                message.contains(needle),
+                "expected validation error containing {needle:?}, got {message:?}"
+            );
+        }
+        other => panic!("expected control validation error containing {needle:?}, got {other:?}"),
+    }
+}
+
+#[test]
+fn utc_timestamp_helpers_parse_and_format_round_trip() {
+    assert_eq!(format_utc_ms(0), "1970-01-01T00:00:00.000Z");
+    assert_eq!(format_utc_ms(1_000_000), "1970-01-01T00:16:40.000Z");
+    let parsed = parse_utc_timestamp("2026-12-28T05:30:00.123Z").expect("utc timestamp");
+    assert_eq!(format_utc_ms(parsed), "2026-12-28T05:30:00.123Z");
+    assert_eq!(
+        parse_utc_timestamp("2026-12-28T06:30:00+01:00").expect("positive offset"),
+        parse_utc_timestamp("2026-12-28T05:30:00Z").expect("zulu")
+    );
+    assert_eq!(
+        parse_utc_timestamp("2026-12-28T04:30:00-01:00").expect("negative offset"),
+        parse_utc_timestamp("2026-12-28T05:30:00Z").expect("zulu")
+    );
+    let base = parse_utc_timestamp("2026-12-28T05:30:00Z").expect("zulu");
+    assert_eq!(
+        parse_utc_timestamp("2026-12-28T05:30:00.5Z").expect("fraction"),
+        base + 500
+    );
+    assert_eq!(
+        parse_utc_timestamp("2026-12-28T05:30:00.05Z").expect("fraction"),
+        base + 50
+    );
+    assert_eq!(
+        parse_utc_timestamp("2026-12-28T05:30:00.005Z").expect("fraction"),
+        base + 5
+    );
+    let leap = parse_utc_timestamp("2024-02-29T00:00:00Z").expect("leap day");
+    assert_eq!(format_utc_ms(leap), "2024-02-29T00:00:00.000Z");
+
+    for invalid in [
+        "",
+        "2026-12-28T05:30:00",
+        "2026-12-28 05:30:00Z",
+        "2026-12-28T05:30:00.Z",
+        "2026-12-28T05:30:00.1234Z",
+        "2026-12-28T05:30:00+24:00",
+        "2026-12-28T05:30:00+01:60",
+        "2026-12-28T05:30:00+0100",
+        "2026-13-01T00:00:00Z",
+        "2026-01-00T00:00:00Z",
+        "2023-02-29T00:00:00Z",
+        "2026-04-31T00:00:00Z",
+        "2026-12-28T24:00:00Z",
+        "2026-12-28T05:60:00Z",
+        "2026-12-28T05:30:60Z",
+        "1969-12-31T23:59:59Z",
+        "20xx-12-28T05:30:00Z",
+        "2026-12-28T05:30:00Z trailing",
+    ] {
+        match parse_utc_timestamp(invalid) {
+            Err(SchedulerError::Validation(_)) => {}
+            other => panic!("expected validation error for {invalid:?}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn control_validation_rejects_bad_requests_without_host_work() {
+    let path = store_path("control_validation");
+    let store = SchedulerStore::new(&path);
+    let host = Arc::new(FakeHost::new(1_000_000));
+    let control = control_for(&store, &host);
+
+    expect_control_validation(
+        control.create(create_request("", TriggerSelection::new().delay(1000))),
+        "request_id must not be empty",
+    );
+    expect_control_validation(
+        control.create(create_request("req-none", TriggerSelection::new())),
+        "exactly one trigger",
+    );
+    expect_control_validation(
+        control.create(create_request(
+            "req-many",
+            TriggerSelection::new().run_at(2_000_000).delay(1000),
+        )),
+        "exactly one trigger",
+    );
+    expect_control_validation(
+        control.create(create_request(
+            "req-anchor-transition",
+            TriggerSelection::new().after_transition_of(vec!["light-1".to_owned()]),
+        )),
+        "not supported",
+    );
+    expect_control_validation(
+        control.create(create_request(
+            "req-anchor-job",
+            TriggerSelection::new().after_job("job-000000000001"),
+        )),
+        "not supported",
+    );
+    let invalid_write: WriteSpec =
+        serde_json::from_value(json!({"targets": []})).expect("decode empty write spec");
+    expect_control_validation(
+        control.create(CreateScheduledRequest::new(
+            "req-empty-write",
+            TriggerSelection::new().delay(1000),
+            invalid_write,
+        )),
+        "at least one target",
+    );
+    let invalid_state_write: WriteSpec = serde_json::from_value(json!({
+        "targets": [{
+            "target": {"kind": "light", "id": "bad id"},
+            "state": {"on": {"on": true}}
+        }]
+    }))
+    .expect("decode invalid target");
+    expect_control_validation(
+        control.create(CreateScheduledRequest::new(
+            "req-bad-target",
+            TriggerSelection::new().delay(1000),
+            invalid_state_write,
+        )),
+        "invalid characters",
+    );
+    let invalid_tolerance: DriftTolerance =
+        serde_json::from_value(json!({"brightness": 150.0})).expect("decode tolerance");
+    expect_control_validation(
+        control.create(
+            create_request("req-tolerance", TriggerSelection::new().delay(1000))
+                .with_drift_tolerance(invalid_tolerance),
+        ),
+        "brightness must be within",
+    );
+    assert_eq!(host.resolve_calls(), 0);
+    assert_eq!(host.baseline_calls(), 0);
+    expect_control_validation(
+        control.create(create_request(
+            "req-past",
+            TriggerSelection::new().run_at(999_999),
+        )),
+        "must not be in the past",
+    );
+    assert_eq!(host.resolve_calls(), 0);
+    assert_eq!(host.baseline_calls(), 0);
+    assert!(store.load().expect("load").jobs().is_empty());
+}
+
+#[test]
+fn control_enforces_time_bounds_and_pending_cap() {
+    let path = store_path("control_bounds");
+    let store = SchedulerStore::new(&path);
+    let host = Arc::new(FakeHost::new(1_000_000));
+    let control = control_for(&store, &host);
+    let now = 1_000_000;
+
+    expect_control_validation(
+        control.create(create_request(
+            "req-past",
+            TriggerSelection::new().run_at(now - 1),
+        )),
+        "must not be in the past",
+    );
+    expect_control_validation(
+        control.create(create_request(
+            "req-too-far",
+            TriggerSelection::new().run_at(now + MAX_JOB_DELAY_MS + 1),
+        )),
+        "at most",
+    );
+    expect_control_validation(
+        control.create(create_request(
+            "req-delay-too-far",
+            TriggerSelection::new().delay(MAX_JOB_DELAY_MS + 1),
+        )),
+        "delay_ms must be at most",
+    );
+    let boundary_run = control
+        .create(create_request(
+            "req-boundary-run",
+            TriggerSelection::new().run_at(now + MAX_JOB_DELAY_MS),
+        ))
+        .expect("boundary run_at");
+    assert_eq!(
+        boundary_run.job().summary().scheduled_at_ms(),
+        Some(now + MAX_JOB_DELAY_MS)
+    );
+    let boundary_delay = control
+        .create(create_request(
+            "req-boundary-delay",
+            TriggerSelection::new().delay(MAX_JOB_DELAY_MS),
+        ))
+        .expect("boundary delay");
+    assert_eq!(
+        boundary_delay.job().summary().scheduled_at_ms(),
+        Some(now + MAX_JOB_DELAY_MS)
+    );
+    assert_eq!(store.load().expect("load").pending_job_count(), 2);
+
+    for index in 2..MAX_PENDING_JOBS {
+        let result = control
+            .create(create_request(
+                &format!("req-{index}"),
+                TriggerSelection::new().delay(1000),
+            ))
+            .expect("job within cap");
+        assert!(result.created());
+    }
+    assert_eq!(store.load().expect("load").pending_job_count(), MAX_PENDING_JOBS);
+    expect_control_validation(
+        control.create(create_request(
+            "req-over-cap",
+            TriggerSelection::new().delay(1000),
+        )),
+        "pending job limit",
+    );
+    assert_eq!(store.load().expect("load").pending_job_count(), MAX_PENDING_JOBS);
+    let calls_before_duplicate = host.resolve_calls();
+    let duplicate = control
+        .create(create_request(
+            "req-boundary-run",
+            TriggerSelection::new().delay(9000),
+        ))
+        .expect("duplicate request id");
+    assert!(!duplicate.created());
+    assert_eq!(
+        duplicate.job().summary().request_id(),
+        "req-boundary-run"
+    );
+    assert_eq!(host.resolve_calls(), calls_before_duplicate);
+}
+
+#[test]
+fn control_creates_lists_and_cancels_time_jobs() {
+    let path = store_path("control_time_lifecycle");
+    let store = SchedulerStore::new(&path);
+    let now = 1_000_000;
+    let host = Arc::new(FakeHost::new(now));
+    let control = control_for(&store, &host);
+
+    let tolerance = DriftTolerance::new(Some(2.5), Some(10), Some(0.05)).expect("tolerance");
+    let first = control
+        .create(
+            create_request(
+                "req-run",
+                TriggerSelection::new().run_at(now + 60_000),
+            )
+            .with_on_drift(OnDrift::Proceed)
+            .with_include_off(true)
+            .with_drift_tolerance(tolerance),
+        )
+        .expect("create run_at job");
+    assert!(first.created());
+    assert_eq!(first.job().summary().job_id(), "job-000000000001");
+    assert_eq!(first.job().summary().status(), JobStatus::Pending);
+    assert_eq!(first.job().summary().trigger(), &Trigger::RunAt { run_at_ms: now + 60_000 });
+    assert_eq!(first.job().summary().created_at_ms(), now);
+    assert_eq!(first.job().summary().created_at(), format_utc_ms(now));
+    assert_eq!(first.job().summary().scheduled_at_ms(), Some(now + 60_000));
+    assert_eq!(
+        first.job().summary().scheduled_at(),
+        Some(format_utc_ms(now + 60_000).as_str())
+    );
+    assert_eq!(
+        first.job().summary().expected_completion_at_ms(),
+        Some(now + 65_000)
+    );
+    assert_eq!(first.job().summary().completed_at_ms(), None);
+    assert_eq!(first.job().summary().on_drift(), OnDrift::Proceed);
+    assert!(first.job().summary().include_off());
+    assert_eq!(first.job().summary().target_count(), 1);
+    assert_eq!(first.bridge_time_ms(), now);
+    assert_eq!(first.bridge_time(), format_utc_ms(now));
+    assert_eq!(first.bridge_time_zone(), "Europe/Amsterdam");
+    assert!(first.job().baseline().get("light-1").is_some());
+    assert_eq!(first.job().write_spec().targets().len(), 1);
+    assert!(first.job().drift_tolerance().is_some());
+    assert_eq!(host.resolve_calls(), 1);
+    assert_eq!(host.baseline_calls(), 1);
+    let first_value = serde_json::to_value(&first).expect("create result json");
+    assert_eq!(first_value["created"], json!(true));
+    assert_eq!(first_value["job"]["job_id"], json!("job-000000000001"));
+    assert_eq!(
+        first_value["job"]["trigger"],
+        json!({"type": "run_at", "run_at_ms": now + 60_000})
+    );
+    assert_eq!(
+        first_value["job"]["scheduled_at"],
+        json!(format_utc_ms(now + 60_000))
+    );
+    assert_eq!(
+        first_value["job"]["expected_completion_at"],
+        json!(format_utc_ms(now + 65_000))
+    );
+    assert_eq!(
+        first_value["job"]["baseline"]["lights"]["light-1"]["on"]["on"],
+        json!(true)
+    );
+    assert_eq!(first_value["job"]["drift_tolerance"]["brightness"], json!(2.5));
+    assert_eq!(first_value["bridge_time_ms"], json!(now));
+    assert_eq!(first_value["bridge_time"], json!(format_utc_ms(now)));
+    assert_eq!(first_value["bridge_time_zone"], json!("Europe/Amsterdam"));
+
+    let second = control
+        .create(create_request(
+            "req-delay",
+            TriggerSelection::new().delay(10_000),
+        ))
+        .expect("create delay job");
+    assert!(second.created());
+    assert_eq!(second.job().summary().job_id(), "job-000000000002");
+    assert_eq!(second.job().summary().scheduled_at_ms(), Some(now + 10_000));
+    assert_eq!(
+        second.job().summary().expected_completion_at_ms(),
+        Some(now + 15_000)
+    );
+    assert_eq!(second.job().summary().on_drift(), OnDrift::Abort);
+    assert!(!second.job().summary().include_off());
+
+    let compact = control
+        .list(ListScheduledRequest::new(false))
+        .expect("compact list");
+    assert!(!compact.detail());
+    assert_eq!(compact.jobs().len(), 2);
+    assert!(matches!(compact.jobs()[0], ScheduledJobView::Compact(_)));
+    assert_eq!(compact.jobs()[0].job_id(), "job-000000000001");
+    assert_eq!(compact.jobs()[1].job_id(), "job-000000000002");
+    assert_eq!(compact.bridge_time_zone(), "Europe/Amsterdam");
+    let compact_value = serde_json::to_value(&compact).expect("compact list json");
+    assert!(compact_value["jobs"][0].get("write_spec").is_none());
+    assert!(compact_value["jobs"][0].get("baseline").is_none());
+    assert_eq!(
+        compact_value["jobs"][0]["status"],
+        json!("pending")
+    );
+
+    let detail = control
+        .list(ListScheduledRequest::new(true))
+        .expect("detail list");
+    assert!(detail.detail());
+    assert_eq!(detail.jobs().len(), 2);
+    assert!(matches!(detail.jobs()[0], ScheduledJobView::Detail(_)));
+    let detail_value = serde_json::to_value(&detail).expect("detail list json");
+    assert_eq!(
+        detail_value["jobs"][0]["write_spec"]["targets"][0]["target"]["id"],
+        json!("light-1")
+    );
+    assert_eq!(
+        detail_value["jobs"][0]["baseline"]["lights"]["light-1"]["on"]["on"],
+        json!(true)
+    );
+
+    let cancel = control
+        .cancel(CancelScheduledRequest::new("job-000000000001"))
+        .expect("cancel pending job");
+    assert_eq!(cancel.job_id(), "job-000000000001");
+    assert_eq!(cancel.cancelled_job_ids(), ["job-000000000001".to_owned()]);
+    assert!(cancel.cascade_cancelled_ids().is_empty());
+    assert_eq!(cancel.cancelled_jobs().len(), 1);
+    assert_eq!(cancel.cancelled_jobs()[0].status(), TerminalStatus::Cancelled);
+    assert_eq!(cancel.cancelled_jobs()[0].completed_at_ms(), now);
+    assert_eq!(cancel.cancelled_jobs()[0].completed_at(), format_utc_ms(now));
+    let cancel_value = serde_json::to_value(&cancel).expect("cancel result json");
+    assert_eq!(
+        cancel_value["cancelled_job_ids"],
+        json!(["job-000000000001"])
+    );
+    assert_eq!(cancel_value["cascade_cancelled_ids"], json!([]));
+    assert_eq!(cancel_value["cancelled_jobs"][0]["status"], json!("cancelled"));
+    assert_eq!(
+        cancel_value["cancelled_jobs"][0]["completed_at"],
+        json!(format_utc_ms(now))
+    );
+
+    let after_cancel = control
+        .list(ListScheduledRequest::new(false))
+        .expect("list after cancel");
+    assert_eq!(
+        after_cancel.jobs()[0].status(),
+        JobStatus::Terminal(TerminalStatus::Cancelled)
+    );
+    match &after_cancel.jobs()[0] {
+        ScheduledJobView::Compact(summary) => {
+            assert_eq!(summary.completed_at_ms(), Some(now));
+            assert_eq!(summary.completed_at(), Some(format_utc_ms(now).as_str()));
+        }
+        other => panic!("expected compact view, got {other:?}"),
+    }
+    assert_eq!(after_cancel.jobs()[1].status(), JobStatus::Pending);
+
+    match control.cancel(CancelScheduledRequest::new("job-000000000001")) {
+        Err(ControlError::NotPending { job_id, status }) => {
+            assert_eq!(job_id, "job-000000000001");
+            assert_eq!(
+                status,
+                JobStatus::Terminal(TerminalStatus::Cancelled)
+            );
+        }
+        other => panic!("expected not pending error, got {other:?}"),
+    }
+    match control.cancel(CancelScheduledRequest::new("job-999999999999")) {
+        Err(ControlError::NotFound { job_id }) => {
+            assert_eq!(job_id, "job-999999999999");
+        }
+        other => panic!("expected not found error, got {other:?}"),
+    }
+    let invalid = control
+        .cancel(CancelScheduledRequest::new("bad id"))
+        .expect_err("invalid job id");
+    assert_eq!(invalid.kind(), "validation");
+}
+
+#[test]
+fn control_duplicate_request_returns_existing_job_after_time_advance_and_reload() {
+    let path = store_path("control_idempotent");
+    let store = SchedulerStore::new(&path);
+    let now = 5_000_000;
+    let host = Arc::new(FakeHost::new(now));
+    let control = control_for(&store, &host);
+
+    let first = control
+        .create(create_request(
+            "req-dup",
+            TriggerSelection::new().run_at(now + 1000),
+        ))
+        .expect("first create");
+    assert!(first.created());
+    assert_eq!(first.job().summary().job_id(), "job-000000000001");
+    assert_eq!(host.resolve_calls(), 1);
+    assert_eq!(host.baseline_calls(), 1);
+
+    host.set_now_ms(now + 2000);
+    let duplicate = control
+        .create(create_request(
+            "req-dup",
+            TriggerSelection::new().run_at(now + 1000),
+        ))
+        .expect("duplicate create after run_at passed");
+    assert!(!duplicate.created());
+    assert_eq!(duplicate.job().summary().job_id(), "job-000000000001");
+    assert_eq!(duplicate.bridge_time_ms(), now + 2000);
+    assert_eq!(host.resolve_calls(), 1);
+    assert_eq!(host.baseline_calls(), 1);
+
+    let reloaded_store = SchedulerStore::new(&path);
+    let reloaded_control = control_for(&reloaded_store, &host);
+    let after_reload = reloaded_control
+        .create(create_request(
+            "req-dup",
+            TriggerSelection::new().delay(500),
+        ))
+        .expect("duplicate create after reload");
+    assert!(!after_reload.created());
+    assert_eq!(after_reload.job().summary().job_id(), "job-000000000001");
+    assert_eq!(
+        after_reload.job().summary().trigger(),
+        &Trigger::RunAt { run_at_ms: now + 1000 }
+    );
+    assert_eq!(host.resolve_calls(), 1);
+    assert_eq!(host.baseline_calls(), 1);
+    assert_eq!(reloaded_store.load().expect("load").jobs().len(), 1);
+
+    let next = reloaded_control
+        .create(create_request(
+            "req-next",
+            TriggerSelection::new().delay(1000),
+        ))
+        .expect("new request after reload");
+    assert!(next.created());
+    assert_eq!(next.job().summary().job_id(), "job-000000000002");
+    assert_eq!(host.resolve_calls(), 2);
+    assert_eq!(host.baseline_calls(), 2);
+}
+
+#[test]
+fn control_cancel_cascades_pending_after_job_chain_and_rejects_non_pending() {
+    let path = store_path("control_cascade");
+    let store = SchedulerStore::new(&path);
+    let now = 10_000;
+    let host = Arc::new(FakeHost::new(now));
+    let control = control_for(&store, &host);
+
+    let root = created_job(
+        store
+            .add_job(now, new_job("root", Trigger::Delay { delay_ms: 1000 }))
+            .expect("seed root"),
+    );
+    let dep_b = created_job(
+        store
+            .add_job(
+                now,
+                new_job(
+                    "dep-b",
+                    Trigger::AfterJob {
+                        job_id: root.job_id().to_owned(),
+                    },
+                ),
+            )
+            .expect("seed dep b"),
+    );
+    let dep_c = created_job(
+        store
+            .add_job(
+                now,
+                new_job(
+                    "dep-c",
+                    Trigger::AfterJob {
+                        job_id: dep_b.job_id().to_owned(),
+                    },
+                ),
+            )
+            .expect("seed dep c"),
+    );
+    let dep_f = created_job(
+        store
+            .add_job(
+                now,
+                new_job(
+                    "dep-f",
+                    Trigger::AfterJob {
+                        job_id: root.job_id().to_owned(),
+                    },
+                ),
+            )
+            .expect("seed dep f"),
+    );
+    let other = created_job(
+        store
+            .add_job(now, new_job("other", Trigger::Delay { delay_ms: 1000 }))
+            .expect("seed other"),
+    );
+    let other_dep = created_job(
+        store
+            .add_job(
+                now,
+                new_job(
+                    "other-dep",
+                    Trigger::AfterJob {
+                        job_id: other.job_id().to_owned(),
+                    },
+                ),
+            )
+            .expect("seed other dep"),
+    );
+    let fired = created_job(
+        store
+            .add_job(now, new_job("fired", Trigger::Delay { delay_ms: 1000 }))
+            .expect("seed fired"),
+    );
+    store
+        .update(|data| {
+            data.mark_terminal(
+                fired.job_id(),
+                TerminalResult::new(TerminalStatus::Fired, now),
+            )
+        })
+        .expect("mark fired terminal");
+    let dispatching = created_job(
+        store
+            .add_job(
+                now,
+                new_job("dispatching", Trigger::Delay { delay_ms: 1000 }),
+            )
+            .expect("seed dispatching"),
+    );
+    let data = store.load().expect("load seeded");
+    let mut value = serde_json::to_value(&data).expect("encode seeded");
+    let jobs = value["jobs"].as_array_mut().expect("jobs array");
+    let target_index = jobs
+        .iter()
+        .position(|job| job["job_id"] == json!(dispatching.job_id()))
+        .expect("dispatching job index");
+    jobs[target_index]["status"] = json!("dispatching");
+    fs::write(&path, serde_json::to_vec_pretty(&value).expect("encode updated"))
+        .expect("write dispatching status");
+
+    let cancel = control
+        .cancel(CancelScheduledRequest::new(root.job_id()))
+        .expect("cancel root with cascade");
+    assert_eq!(cancel.cancelled_job_ids()[0], root.job_id());
+    let cancelled_set: std::collections::BTreeSet<&str> =
+        cancel.cancelled_job_ids().iter().map(String::as_str).collect();
+    let expected_set: std::collections::BTreeSet<&str> = [
+        root.job_id(),
+        dep_b.job_id(),
+        dep_c.job_id(),
+        dep_f.job_id(),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(cancelled_set, expected_set);
+    let cascade_set: std::collections::BTreeSet<&str> = cancel
+        .cascade_cancelled_ids()
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let expected_cascade: std::collections::BTreeSet<&str> =
+        [dep_b.job_id(), dep_c.job_id(), dep_f.job_id()]
+            .into_iter()
+            .collect();
+    assert_eq!(cascade_set, expected_cascade);
+    assert_eq!(cancel.cancelled_jobs().len(), 4);
+    for entry in cancel.cancelled_jobs() {
+        assert_eq!(entry.status(), TerminalStatus::Cancelled);
+        assert_eq!(entry.completed_at_ms(), now);
+        assert_eq!(entry.completed_at(), format_utc_ms(now));
+    }
+    let cancel_value = serde_json::to_value(&cancel).expect("cancel json");
+    assert_eq!(
+        cancel_value["cancelled_job_ids"].as_array().expect("ids").len(),
+        4
+    );
+    assert_eq!(
+        cancel_value["cascade_cancelled_ids"]
+            .as_array()
+            .expect("cascade ids")
+            .len(),
+        3
+    );
+
+    let after = store.load().expect("load after cancel");
+    for job in after.jobs() {
+        let status = job.status();
+        if expected_set.contains(job.job_id()) {
+            assert_eq!(status, JobStatus::Terminal(TerminalStatus::Cancelled));
+        } else if job.job_id() == other.job_id() || job.job_id() == other_dep.job_id() {
+            assert_eq!(status, JobStatus::Pending);
+        } else if job.job_id() == fired.job_id() {
+            assert_eq!(status, JobStatus::Terminal(TerminalStatus::Fired));
+        } else {
+            assert_eq!(status, JobStatus::Dispatching);
+        }
+    }
+
+    match control.cancel(CancelScheduledRequest::new(fired.job_id())) {
+        Err(ControlError::NotPending { job_id, status }) => {
+            assert_eq!(job_id, fired.job_id());
+            assert_eq!(status, JobStatus::Terminal(TerminalStatus::Fired));
+        }
+        other => panic!("expected not pending error, got {other:?}"),
+    }
+    match control.cancel(CancelScheduledRequest::new(dispatching.job_id())) {
+        Err(ControlError::NotPending { job_id, status }) => {
+            assert_eq!(job_id, dispatching.job_id());
+            assert_eq!(status, JobStatus::Dispatching);
+        }
+        other => panic!("expected not pending error, got {other:?}"),
+    }
+    assert_eq!(
+        store
+            .load()
+            .expect("load after rejected cancels")
+            .job(dispatching.job_id())
+            .expect("dispatching job")
+            .status(),
+        JobStatus::Dispatching
+    );
+
+    let other_cancel = control
+        .cancel(CancelScheduledRequest::new(other.job_id()))
+        .expect("cancel other");
+    assert_eq!(
+        other_cancel.cancelled_job_ids(),
+        [other.job_id().to_owned(), other_dep.job_id().to_owned()]
+    );
+    assert_eq!(
+        other_cancel.cascade_cancelled_ids(),
+        [other_dep.job_id().to_owned()]
+    );
+}
+
+#[test]
+fn control_is_send_sync_for_background_workers() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<SchedulerControl>();
 }

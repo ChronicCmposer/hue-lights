@@ -178,13 +178,27 @@ impl SchedulerStore {
         &self,
         update: impl FnOnce(&mut SchedulerData) -> Result<T, SchedulerError>,
     ) -> Result<T, SchedulerError> {
+        match self.update_checked(update)? {
+            Ok(value) => Ok(value),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn update_checked<T, E>(
+        &self,
+        update: impl FnOnce(&mut SchedulerData) -> Result<T, E>,
+    ) -> Result<Result<T, E>, SchedulerError> {
         let _lock = self.acquire_store_lock()?;
         let mut data = self.read_unlocked()?;
-        let result = update(&mut data)?;
-        data.enforce_retention();
-        data.validate()?;
-        self.write_unlocked(&data)?;
-        Ok(result)
+        match update(&mut data) {
+            Ok(value) => {
+                data.enforce_retention();
+                data.validate()?;
+                self.write_unlocked(&data)?;
+                Ok(Ok(value))
+            }
+            Err(error) => Ok(Err(error)),
+        }
     }
 
     pub fn add_job(
