@@ -407,6 +407,10 @@ pub enum Trigger {
 }
 
 impl Trigger {
+    pub fn is_anchor(&self) -> bool {
+        matches!(self, Self::AfterTransitionOf { .. } | Self::AfterJob { .. })
+    }
+
     pub fn validate_structure(&self) -> Result<(), SchedulerError> {
         match self {
             Self::RunAt { .. } => Ok(()),
@@ -1562,13 +1566,64 @@ impl SchedulerData {
         let Some((_, job_id)) = due.into_iter().next() else {
             return Ok(None);
         };
+        self.claim_pending_job(&job_id)
+    }
+
+    pub fn claim_pending_job(
+        &mut self,
+        job_id: &str,
+    ) -> Result<Option<ScheduledJob>, SchedulerError> {
         let job = self
             .jobs
             .iter_mut()
             .find(|job| job.job_id == job_id)
             .ok_or_else(|| validation(format!("job {job_id} was not found")))?;
+        if job.status != JobStatus::Pending {
+            return Ok(None);
+        }
         job.status = JobStatus::Dispatching;
         Ok(Some(job.clone()))
+    }
+
+    pub fn pending_anchor_job_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .jobs
+            .iter()
+            .filter(|job| job.status == JobStatus::Pending)
+            .filter(|job| job.trigger.is_anchor())
+            .map(|job| job.job_id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    pub fn pending_dependent_job_ids(&self, predecessor_id: &str) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .jobs
+            .iter()
+            .filter(|job| job.status == JobStatus::Pending)
+            .filter(|job| match job.trigger() {
+                Trigger::AfterJob { job_id } => job_id == predecessor_id,
+                _ => false,
+            })
+            .map(|job| job.job_id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    pub fn anchor_expected_completion_at_ms(&self, job_id: &str) -> Option<u64> {
+        let job = self.job(job_id)?;
+        match job.trigger() {
+            Trigger::AfterTransitionOf { .. } => job.anchor_expected_end_at_ms(),
+            Trigger::AfterJob { job_id: predecessor_id } => {
+                job.anchor_expected_end_at_ms().or_else(|| {
+                    let predecessor = self.job(predecessor_id)?;
+                    fired_transition_end_at_ms(predecessor)
+                })
+            }
+            _ => None,
+        }
     }
 
     pub fn validate(&self) -> Result<(), SchedulerError> {
@@ -1840,6 +1895,20 @@ impl SchedulerData {
         self.notifications
             .retain(|notification| !remove.contains(&notification.notification_id));
     }
+}
+
+pub fn fired_transition_end_at_ms(job: &ScheduledJob) -> Option<u64> {
+    if job.status() != JobStatus::Terminal(TerminalStatus::Fired) {
+        return None;
+    }
+    let terminal = job.terminal_result()?;
+    let mut end_at_ms = terminal.completed_at_ms();
+    for target in terminal.targets() {
+        if let Some(transition_end) = target.transition_ends_at_ms() {
+            end_at_ms = end_at_ms.max(transition_end);
+        }
+    }
+    Some(end_at_ms)
 }
 
 fn job_id_sequence(job_id: &str) -> Option<u64> {

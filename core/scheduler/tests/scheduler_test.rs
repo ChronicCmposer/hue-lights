@@ -7,10 +7,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use hue_scheduler::{
-    AddJobOutcome, Baseline, BridgeTime, BridgeTimeSource, CancelScheduledRequest,
-    ControlError, CreateScheduledRequest, DriftTolerance, EngineHost, HostError, JobOptions,
-    JobStatus, ListScheduledRequest, MAX_DRIFT_MIREK, MAX_JOB_DELAY_MS, MAX_NOTIFICATIONS,
-    MAX_OBSERVED_MAX_AGE_MS, MAX_PENDING_JOBS, MAX_PENDING_NOTIFICATIONS,
+    ANCHOR_POLL_INTERVAL_MS, AddJobOutcome, Baseline, BridgeTime, BridgeTimeSource,
+    CancelScheduledRequest, ControlError, CreateScheduledRequest, DriftTolerance, EngineHost,
+    HostError, JobOptions, JobStatus, ListScheduledRequest, MAX_DRIFT_MIREK, MAX_JOB_DELAY_MS,
+    MAX_NOTIFICATIONS, MAX_OBSERVED_MAX_AGE_MS, MAX_PENDING_JOBS, MAX_PENDING_NOTIFICATIONS,
     MAX_SCHEDULER_FILE_BYTES, MAX_TERMINAL_JOBS, MAX_WRITE_ATTEMPTS, NewJob, ObservedState,
     ObservedStateReader, ObservedStateRequest, OnDrift, RETRY_WINDOW_MS, ResolvedTarget,
     ResolvedTargets, ScheduledJob, ScheduledJobView, ScheduledWriteExecutor,
@@ -272,6 +272,13 @@ fn trigger_exclusivity_is_enforced() {
     }))
     .expect_err("unknown trigger field must be rejected");
     assert!(invalid_trigger.to_string().contains("unknown field"));
+    let run_anyway = serde_json::from_value::<Trigger>(json!({
+        "type": "after_job",
+        "job_id": "job-000000000001",
+        "run_anyway": true
+    }))
+    .expect_err("run_anyway override must be rejected");
+    assert!(run_anyway.to_string().contains("unknown field"));
 }
 
 #[test]
@@ -1878,11 +1885,22 @@ fn baseline_from_observed(observed: &BTreeMap<String, Value>) -> Baseline {
 }
 
 fn write_spec_for_lights(light_ids: &[&str]) -> WriteSpec {
+    write_spec_with_brightness(light_ids, 80.0, 5000)
+}
+
+fn write_spec_with_brightness(
+    light_ids: &[&str],
+    brightness: f64,
+    duration_ms: u32,
+) -> WriteSpec {
     let targets = light_ids
         .iter()
         .map(|light_id| {
-            TargetWriteSpec::new(target_spec(light_id), light_state(80.0, 5000))
-                .expect("target write spec")
+            TargetWriteSpec::new(
+                target_spec(light_id),
+                light_state(brightness, duration_ms),
+            )
+            .expect("target write spec")
         })
         .collect();
     WriteSpec::new(targets).expect("multi-target write spec")
@@ -1897,13 +1915,28 @@ fn seed_engine_job(
     baseline: &Baseline,
     options: JobOptions,
 ) -> ScheduledJob {
-    let job = NewJob::new(
+    seed_engine_job_with_write_spec(
+        store,
+        now_ms,
         request_id,
         trigger,
         write_spec_for_lights(light_ids),
-        baseline.clone(),
+        baseline,
+        options,
     )
-    .with_options(options);
+}
+
+fn seed_engine_job_with_write_spec(
+    store: &SchedulerStore,
+    now_ms: u64,
+    request_id: &str,
+    trigger: Trigger,
+    write_spec: WriteSpec,
+    baseline: &Baseline,
+    options: JobOptions,
+) -> ScheduledJob {
+    let job = NewJob::new(request_id, trigger, write_spec, baseline.clone())
+        .with_options(options);
     created_job(store.add_job(now_ms, job).expect("seed engine job"))
 }
 
@@ -2883,9 +2916,9 @@ fn engine_recovery_marks_overdue_pending_and_interrupted_dispatch_missed() {
     );
     assert_eq!(
         recovered.job(anchor.job_id()).expect("anchor").status(),
-        JobStatus::Pending
+        JobStatus::Terminal(TerminalStatus::Cancelled)
     );
-    assert_eq!(recovered.notifications().len(), 2);
+    assert_eq!(recovered.notifications().len(), 3);
     let overdue_notification = recovered
         .notifications()
         .iter()
@@ -2912,9 +2945,17 @@ fn engine_recovery_marks_overdue_pending_and_interrupted_dispatch_missed() {
         notification_id_for_job(interrupted.job_id())
     );
 
+    let cancelled_notification = recovered
+        .notifications()
+        .iter()
+        .find(|notification| notification.job_id() == anchor.job_id())
+        .expect("cancelled dependent notification");
+    assert_eq!(cancelled_notification.status(), TerminalStatus::Cancelled);
+    assert!(report.missed_anchored().is_empty());
+
     let second = engine.recover().expect("second recovery");
     assert!(second.is_empty());
-    assert_eq!(store.load().expect("load after second recovery").notifications().len(), 2);
+    assert_eq!(store.load().expect("load after second recovery").notifications().len(), 3);
 }
 
 #[test]
@@ -2950,6 +2991,596 @@ fn engine_resolution_failure_marks_job_failed_with_notification() {
         JobStatus::Terminal(TerminalStatus::Failed)
     );
     assert_eq!(data.notifications().len(), 1);
+}
+
+fn transitioning_observed_value(brightness: f64) -> Value {
+    let mut value = engine_observed_value(brightness);
+    value["dynamics"] = json!({"status": "transitioning"});
+    value
+}
+
+fn expected_baseline(light_id: &str, brightness: f64) -> Baseline {
+    Baseline::new(BTreeMap::from([(
+        light_id.to_owned(),
+        engine_observed_value(brightness),
+    )]))
+    .expect("expected baseline")
+}
+
+#[test]
+fn engine_after_transition_of_waits_for_all_anchored_lights_to_stop_transitioning() {
+    let path = store_path("engine_anchor_transition");
+    let store = SchedulerStore::new(&path);
+    let now = 120_000;
+    let observed = observed_map(&[
+        ("light-1", transitioning_observed_value(80.0)),
+        ("light-2", transitioning_observed_value(60.0)),
+    ]);
+    let creation_baseline = baseline_from_observed(&observed_map(&[(
+        "light-1",
+        engine_observed_value(40.0),
+    )]));
+    let host = Arc::new(EngineFakeHost::new(now, observed));
+    let job = seed_engine_job(
+        &store,
+        now,
+        "req-anchor-transition",
+        Trigger::AfterTransitionOf {
+            lights: vec!["light-1".to_owned(), "light-2".to_owned()],
+        },
+        &["light-1"],
+        &creation_baseline,
+        JobOptions::new()
+            .with_anchor_expected_state(expected_baseline("light-1", 80.0))
+            .with_anchor_expected_end_at_ms(now + 6_000),
+    );
+    let engine = engine_for(&store, &host);
+    let readiness = engine.readiness().expect("anchor readiness");
+    assert!(readiness.is_due());
+    assert!(engine.run_due_job().expect("first poll").is_none());
+    assert_eq!(host.write_call_count(), 0);
+    let observed_requests = host.observed_requests();
+    assert_eq!(observed_requests.len(), 1);
+    assert_eq!(
+        observed_requests[0].0,
+        ["light-1".to_owned(), "light-2".to_owned()]
+    );
+    assert!(observed_requests[0].1 > 0);
+    let readiness = engine.readiness().expect("throttled readiness");
+    assert_eq!(readiness.wait_ms(), Some(ANCHOR_POLL_INTERVAL_MS));
+    assert!(!readiness.is_due());
+
+    host.set_observed("light-1", engine_observed_value(80.0));
+    host.set_now_ms(now + ANCHOR_POLL_INTERVAL_MS);
+    assert!(engine.run_due_job().expect("second poll").is_none());
+    assert_eq!(host.write_call_count(), 0);
+    assert_eq!(host.observed_requests().len(), 2);
+
+    host.set_observed("light-2", engine_observed_value(60.0));
+    host.set_now_ms(now + 2 * ANCHOR_POLL_INTERVAL_MS);
+    let report = engine
+        .run_due_job()
+        .expect("third poll")
+        .expect("anchor report");
+    assert_eq!(report.job_id(), job.job_id());
+    assert_eq!(report.status(), TerminalStatus::Fired);
+    assert_eq!(host.write_call_count(), 1);
+    assert!(report.terminal().targets()[0].drift().is_empty());
+    assert_eq!(
+        store
+            .load()
+            .expect("load anchor store")
+            .job(job.job_id())
+            .expect("anchor job")
+            .status(),
+        JobStatus::Terminal(TerminalStatus::Fired)
+    );
+    assert!(engine.run_due_jobs().expect("no re-fire").is_empty());
+    assert_eq!(host.write_call_count(), 1);
+}
+
+#[test]
+fn engine_after_transition_of_drift_aborts_against_expected_baseline_without_second_write() {
+    let path = store_path("engine_anchor_transition_drift");
+    let store = SchedulerStore::new(&path);
+    let now = 130_000;
+    let host = Arc::new(EngineFakeHost::new(
+        now,
+        observed_map(&[("light-1", engine_observed_value(70.0))]),
+    ));
+    let creation_baseline = baseline_from_observed(&observed_map(&[(
+        "light-1",
+        engine_observed_value(40.0),
+    )]));
+    let job = seed_engine_job(
+        &store,
+        now,
+        "req-anchor-transition-drift",
+        Trigger::AfterTransitionOf {
+            lights: vec!["light-1".to_owned()],
+        },
+        &["light-1"],
+        &creation_baseline,
+        JobOptions::new()
+            .with_anchor_expected_state(expected_baseline("light-1", 80.0))
+            .with_anchor_expected_end_at_ms(now + 1_000),
+    );
+    let engine = engine_for(&store, &host);
+    let report = engine
+        .run_due_job()
+        .expect("drift poll")
+        .expect("drift report");
+    assert_eq!(report.status(), TerminalStatus::AbortedStateDrift);
+    assert_eq!(host.write_call_count(), 0);
+    let target = &report.terminal().targets()[0];
+    assert_eq!(target.status(), TargetResultStatus::DriftAborted);
+    assert_eq!(target.drift().len(), 1);
+    assert_eq!(target.drift()[0].field(), "dimming.brightness");
+    assert_eq!(target.drift()[0].baseline(), &json!(80.0));
+    assert_eq!(target.drift()[0].observed(), &json!(70.0));
+    host.set_now_ms(now + 10_000);
+    assert!(engine.run_due_jobs().expect("no re-fire").is_empty());
+    assert_eq!(host.write_call_count(), 0);
+    assert_eq!(
+        store
+            .load()
+            .expect("load drift store")
+            .job(job.job_id())
+            .expect("drift job")
+            .status(),
+        JobStatus::Terminal(TerminalStatus::AbortedStateDrift)
+    );
+}
+
+#[test]
+fn engine_after_job_waits_for_predecessor_fired_and_transition_end() {
+    let path = store_path("engine_anchor_job_success");
+    let store = SchedulerStore::new(&path);
+    let now = 200_000;
+    let observed = observed_map(&[("light-1", engine_observed_value(40.0))]);
+    let baseline = baseline_from_observed(&observed);
+    let host = Arc::new(EngineFakeHost::new(now, observed));
+    let predecessor = seed_engine_job_with_write_spec(
+        &store,
+        now,
+        "req-predecessor-ramp",
+        Trigger::Delay { delay_ms: 1_000 },
+        write_spec_with_brightness(&["light-1"], 70.0, 5000),
+        &baseline,
+        JobOptions::new(),
+    );
+    let child = seed_engine_job_with_write_spec(
+        &store,
+        now,
+        "req-child-ramp",
+        Trigger::AfterJob {
+            job_id: predecessor.job_id().to_owned(),
+        },
+        write_spec_with_brightness(&["light-1"], 90.0, 5000),
+        &baseline,
+        JobOptions::new(),
+    );
+    let engine = engine_for(&store, &host);
+    host.set_now_ms(now + 1_000);
+    let report = engine
+        .run_due_job()
+        .expect("run predecessor")
+        .expect("predecessor report");
+    assert_eq!(report.job_id(), predecessor.job_id());
+    assert_eq!(report.status(), TerminalStatus::Fired);
+    assert_eq!(host.write_call_count(), 1);
+    assert!(engine.run_due_job().expect("child waits").is_none());
+    assert_eq!(host.write_call_count(), 1);
+    let readiness = engine.readiness().expect("child readiness");
+    assert_eq!(readiness.wait_ms(), Some(5_000));
+
+    host.set_observed("light-1", engine_observed_value(80.0));
+    host.set_now_ms(now + 5_999);
+    assert!(engine.run_due_job().expect("still transitioning").is_none());
+    assert_eq!(host.write_call_count(), 1);
+    host.set_now_ms(now + 6_000);
+    let report = engine
+        .run_due_job()
+        .expect("run child")
+        .expect("child report");
+    assert_eq!(report.job_id(), child.job_id());
+    assert_eq!(report.status(), TerminalStatus::Fired);
+    assert_eq!(host.write_call_count(), 2);
+    let requests = host.write_requests();
+    assert_eq!(requests[0].writes()[0].state().dimming().expect("dimming").brightness(), 70.0);
+    assert_eq!(requests[1].writes()[0].state().dimming().expect("dimming").brightness(), 90.0);
+    assert_eq!(
+        report.terminal().completed_at_ms(),
+        now + 6_000
+    );
+    assert!(engine.run_due_jobs().expect("no re-run").is_empty());
+    assert_eq!(host.write_call_count(), 2);
+}
+
+#[test]
+fn engine_after_job_drift_aborts_against_predecessor_expected_baseline() {
+    let path = store_path("engine_anchor_job_drift");
+    let store = SchedulerStore::new(&path);
+    let now = 210_000;
+    let observed = observed_map(&[("light-1", engine_observed_value(40.0))]);
+    let baseline = baseline_from_observed(&observed);
+    let host = Arc::new(EngineFakeHost::new(now, observed));
+    let predecessor = seed_engine_job(
+        &store,
+        now,
+        "req-predecessor-drift",
+        Trigger::Delay { delay_ms: 1_000 },
+        &["light-1"],
+        &baseline,
+        JobOptions::new(),
+    );
+    let child = seed_engine_job(
+        &store,
+        now,
+        "req-child-drift",
+        Trigger::AfterJob {
+            job_id: predecessor.job_id().to_owned(),
+        },
+        &["light-1"],
+        &baseline,
+        JobOptions::new(),
+    );
+    let engine = engine_for(&store, &host);
+    host.set_now_ms(now + 1_000);
+    assert_eq!(
+        engine.run_due_job().expect("predecessor").expect("report").status(),
+        TerminalStatus::Fired
+    );
+    host.set_observed("light-1", engine_observed_value(60.0));
+    host.set_now_ms(now + 6_000);
+    let report = engine
+        .run_due_job()
+        .expect("run child")
+        .expect("child report");
+    assert_eq!(report.job_id(), child.job_id());
+    assert_eq!(report.status(), TerminalStatus::AbortedStateDrift);
+    assert_eq!(host.write_call_count(), 1);
+    let target = &report.terminal().targets()[0];
+    assert_eq!(target.drift()[0].baseline(), &json!(80.0));
+    assert_eq!(target.drift()[0].observed(), &json!(60.0));
+}
+
+#[test]
+fn engine_after_job_failure_cascades_cancel_recursively_without_dependent_writes() {
+    let path = store_path("engine_anchor_job_failure_cascade");
+    let store = SchedulerStore::new(&path);
+    let now = 220_000;
+    let observed = observed_map(&[("light-1", engine_observed_value(40.0))]);
+    let baseline = baseline_from_observed(&observed);
+    let host = Arc::new(EngineFakeHost::new(now, observed));
+    for index in 0..MAX_WRITE_ATTEMPTS {
+        host.queue_write(FakeWriteResponse::HostError(format!("bridge failure {index}")));
+    }
+    let predecessor = seed_engine_job(
+        &store,
+        now,
+        "req-failing-predecessor",
+        Trigger::Delay { delay_ms: 1_000 },
+        &["light-1"],
+        &baseline,
+        JobOptions::new(),
+    );
+    let child = seed_engine_job(
+        &store,
+        now,
+        "req-failing-child",
+        Trigger::AfterJob {
+            job_id: predecessor.job_id().to_owned(),
+        },
+        &["light-1"],
+        &baseline,
+        JobOptions::new(),
+    );
+    let grandchild = seed_engine_job(
+        &store,
+        now,
+        "req-failing-grandchild",
+        Trigger::AfterJob {
+            job_id: child.job_id().to_owned(),
+        },
+        &["light-1"],
+        &baseline,
+        JobOptions::new(),
+    );
+    let engine = engine_for(&store, &host);
+    host.set_now_ms(now + 1_000);
+    let report = engine
+        .run_due_job()
+        .expect("run failing predecessor")
+        .expect("failure report");
+    assert_eq!(report.status(), TerminalStatus::Failed);
+    assert_eq!(host.write_call_count(), MAX_WRITE_ATTEMPTS);
+    let data = store.load().expect("load cascade store");
+    assert_eq!(
+        data.job(child.job_id()).expect("child").status(),
+        JobStatus::Terminal(TerminalStatus::Cancelled)
+    );
+    assert_eq!(
+        data.job(grandchild.job_id()).expect("grandchild").status(),
+        JobStatus::Terminal(TerminalStatus::Cancelled)
+    );
+    assert_eq!(data.notifications().len(), 3);
+    let cancelled: Vec<&str> = data
+        .notifications()
+        .iter()
+        .filter(|notification| notification.status() == TerminalStatus::Cancelled)
+        .map(|notification| notification.job_id())
+        .collect();
+    assert_eq!(cancelled.len(), 2);
+    assert!(cancelled.contains(&child.job_id()));
+    assert!(cancelled.contains(&grandchild.job_id()));
+    host.set_now_ms(now + 60_000);
+    assert!(engine.run_due_jobs().expect("no dependent writes").is_empty());
+    assert_eq!(host.write_call_count(), MAX_WRITE_ATTEMPTS);
+}
+
+#[test]
+fn engine_after_job_drift_abort_cascades_cancel_without_second_write() {
+    let path = store_path("engine_anchor_job_drift_cascade");
+    let store = SchedulerStore::new(&path);
+    let now = 230_000;
+    let baseline_observed = observed_map(&[("light-1", engine_observed_value(40.0))]);
+    let baseline = baseline_from_observed(&baseline_observed);
+    let host = Arc::new(EngineFakeHost::new(now, baseline_observed));
+    let predecessor = seed_engine_job(
+        &store,
+        now,
+        "req-drift-predecessor",
+        Trigger::Delay { delay_ms: 1_000 },
+        &["light-1"],
+        &baseline,
+        JobOptions::new(),
+    );
+    let child = seed_engine_job(
+        &store,
+        now,
+        "req-drift-child",
+        Trigger::AfterJob {
+            job_id: predecessor.job_id().to_owned(),
+        },
+        &["light-1"],
+        &baseline,
+        JobOptions::new(),
+    );
+    host.set_observed("light-1", engine_observed_value(90.0));
+    let engine = engine_for(&store, &host);
+    host.set_now_ms(now + 1_000);
+    let report = engine
+        .run_due_job()
+        .expect("run drift predecessor")
+        .expect("drift report");
+    assert_eq!(report.status(), TerminalStatus::AbortedStateDrift);
+    assert_eq!(host.write_call_count(), 0);
+    let data = store.load().expect("load drift cascade store");
+    assert_eq!(
+        data.job(child.job_id()).expect("child").status(),
+        JobStatus::Terminal(TerminalStatus::Cancelled)
+    );
+    assert_eq!(data.notifications().len(), 2);
+    host.set_now_ms(now + 60_000);
+    assert!(engine.run_due_jobs().expect("no second write").is_empty());
+    assert_eq!(host.write_call_count(), 0);
+}
+
+#[test]
+fn control_cancel_cascades_terminal_cancellation_and_blocks_later_writes() {
+    let path = store_path("engine_anchor_job_cancel_cascade");
+    let store = SchedulerStore::new(&path);
+    let host = Arc::new(FakeHost::new(240_000));
+    let observed = observed_map(&[("light-1", engine_observed_value(40.0))]);
+    let baseline = baseline_from_observed(&observed);
+    let predecessor = seed_engine_job(
+        &store,
+        240_000,
+        "req-cancel-predecessor",
+        Trigger::Delay { delay_ms: 60_000 },
+        &["light-1"],
+        &baseline,
+        JobOptions::new(),
+    );
+    let child = seed_engine_job(
+        &store,
+        240_000,
+        "req-cancel-child",
+        Trigger::AfterJob {
+            job_id: predecessor.job_id().to_owned(),
+        },
+        &["light-1"],
+        &baseline,
+        JobOptions::new(),
+    );
+    let grandchild = seed_engine_job(
+        &store,
+        240_000,
+        "req-cancel-grandchild",
+        Trigger::AfterJob {
+            job_id: child.job_id().to_owned(),
+        },
+        &["light-1"],
+        &baseline,
+        JobOptions::new(),
+    );
+    let control = control_for(&store, &host);
+    let result = control
+        .cancel(CancelScheduledRequest::new(predecessor.job_id()))
+        .expect("cancel cascade");
+    assert_eq!(
+        result.cancelled_job_ids(),
+        &[
+            predecessor.job_id().to_owned(),
+            child.job_id().to_owned(),
+            grandchild.job_id().to_owned(),
+        ]
+    );
+    let data = store.load().expect("load cancelled store");
+    for job_id in [predecessor.job_id(), child.job_id(), grandchild.job_id()] {
+        assert_eq!(
+            data.job(job_id).expect("cancelled job").status(),
+            JobStatus::Terminal(TerminalStatus::Cancelled)
+        );
+    }
+    assert_eq!(data.notifications().len(), 3);
+    let engine_host = Arc::new(EngineFakeHost::new(300_000, observed));
+    let engine = engine_for(&store, &engine_host);
+    engine_host.set_now_ms(300_000);
+    assert!(engine.run_due_jobs().expect("no cancelled writes").is_empty());
+    assert_eq!(engine_host.write_call_count(), 0);
+}
+
+#[test]
+fn engine_recovery_marks_overdue_anchored_jobs_missed_and_cascades() {
+    let path = store_path("engine_recovery_anchored");
+    let store = SchedulerStore::new(&path);
+    let created_at = 100_000;
+    let restart_at = 200_000;
+    let observed = observed_map(&[("light-1", engine_observed_value(40.0))]);
+    let baseline = baseline_from_observed(&observed);
+    let overdue_anchor = seed_engine_job(
+        &store,
+        created_at,
+        "req-overdue-anchor",
+        Trigger::AfterTransitionOf {
+            lights: vec!["light-1".to_owned()],
+        },
+        &["light-1"],
+        &baseline,
+        JobOptions::new()
+            .with_anchor_expected_state(expected_baseline("light-1", 80.0))
+            .with_anchor_expected_end_at_ms(restart_at - 50_000),
+    );
+    let anchor_child = seed_engine_job(
+        &store,
+        created_at,
+        "req-overdue-anchor-child",
+        Trigger::AfterJob {
+            job_id: overdue_anchor.job_id().to_owned(),
+        },
+        &["light-1"],
+        &baseline,
+        JobOptions::new(),
+    );
+    let future_anchor = seed_engine_job(
+        &store,
+        created_at,
+        "req-future-anchor",
+        Trigger::AfterTransitionOf {
+            lights: vec!["light-1".to_owned()],
+        },
+        &["light-1"],
+        &baseline,
+        JobOptions::new()
+            .with_anchor_expected_state(expected_baseline("light-1", 80.0))
+            .with_anchor_expected_end_at_ms(restart_at + 50_000),
+    );
+    let dispatching_anchor = seed_engine_job(
+        &store,
+        created_at,
+        "req-dispatching-anchor",
+        Trigger::AfterTransitionOf {
+            lights: vec!["light-1".to_owned()],
+        },
+        &["light-1"],
+        &baseline,
+        JobOptions::new()
+            .with_anchor_expected_state(expected_baseline("light-1", 80.0))
+            .with_anchor_expected_end_at_ms(restart_at + 50_000),
+    );
+    let fired_predecessor = seed_engine_job(
+        &store,
+        created_at,
+        "req-fired-predecessor",
+        Trigger::Delay { delay_ms: 1_000 },
+        &["light-1"],
+        &baseline,
+        JobOptions::new(),
+    );
+    store
+        .update(|data| {
+            data.mark_terminal(
+                fired_predecessor.job_id(),
+                TerminalResult::new(TerminalStatus::Fired, created_at + 2_000)
+                    .with_summary("predecessor fired")
+                    .with_targets(vec![TargetResult::new(
+                        "light-1",
+                        TargetResultStatus::AppliedVerified,
+                    )
+                    .with_timing(
+                        Some(created_at + 2_000),
+                        Some(created_at + 4_000),
+                        Some(2_000),
+                        Some(created_at + 4_000),
+                    )]),
+            )?;
+            Ok(())
+        })
+        .expect("mark predecessor fired");
+    let job_child = seed_engine_job(
+        &store,
+        created_at + 5_000,
+        "req-fired-predecessor-child",
+        Trigger::AfterJob {
+            job_id: fired_predecessor.job_id().to_owned(),
+        },
+        &["light-1"],
+        &baseline,
+        JobOptions::new(),
+    );
+    let data = store.load().expect("load seeded anchors");
+    let mut value = serde_json::to_value(&data).expect("encode seeded anchors");
+    let jobs = value["jobs"].as_array_mut().expect("jobs array");
+    let index = jobs
+        .iter()
+        .position(|job| job["job_id"] == json!(dispatching_anchor.job_id()))
+        .expect("dispatching anchor index");
+    jobs[index]["status"] = json!("dispatching");
+    fs::write(
+        &path,
+        serde_json::to_vec_pretty(&value).expect("encode anchors"),
+    )
+    .expect("write anchors");
+
+    let host = Arc::new(EngineFakeHost::new(restart_at, observed));
+    let engine = engine_for(&store, &host);
+    let report = engine.recover().expect("recover anchors");
+    assert!(report.missed_pending().is_empty());
+    assert_eq!(
+        report.missed_dispatching(),
+        [dispatching_anchor.job_id().to_owned()]
+    );
+    let missed_anchored = report.missed_anchored();
+    assert_eq!(missed_anchored.len(), 2);
+    assert!(missed_anchored.contains(&overdue_anchor.job_id().to_owned()));
+    assert!(missed_anchored.contains(&job_child.job_id().to_owned()));
+    assert_eq!(report.missed_count(), 3);
+    assert_eq!(host.write_call_count(), 0);
+    assert_eq!(host.resolve_calls(), 0);
+    assert!(host.observed_requests().is_empty());
+    assert!(host.sleep_calls().is_empty());
+    let recovered = store.load().expect("load recovered anchors");
+    assert_eq!(
+        recovered.job(overdue_anchor.job_id()).expect("overdue anchor").status(),
+        JobStatus::Terminal(TerminalStatus::Missed)
+    );
+    assert_eq!(
+        recovered.job(anchor_child.job_id()).expect("anchor child").status(),
+        JobStatus::Terminal(TerminalStatus::Cancelled)
+    );
+    assert_eq!(
+        recovered.job(job_child.job_id()).expect("job child").status(),
+        JobStatus::Terminal(TerminalStatus::Missed)
+    );
+    assert_eq!(
+        recovered.job(future_anchor.job_id()).expect("future anchor").status(),
+        JobStatus::Pending
+    );
+    assert_eq!(recovered.job(dispatching_anchor.job_id()).expect("dispatching").status(), JobStatus::Terminal(TerminalStatus::Missed));
+    let second = engine.recover().expect("second recovery");
+    assert!(second.is_empty());
 }
 
 #[test]

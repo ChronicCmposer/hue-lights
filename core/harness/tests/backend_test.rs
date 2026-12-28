@@ -8,11 +8,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hue_harness_core::{
     Clock, FileToolMetricsLogger, FixedClock, Harness, HarnessOptions, ListenerStatus,
-    MemoryToolMetricsLogger, SeedStatus, ToolMetricsError, ToolMetricsLogger, ToolMetricsRecord,
+    MemoryToolMetricsLogger, ResourceKey, SeedStatus, ToolMetricsError, ToolMetricsLogger,
+    ToolMetricsRecord,
 };
 use hue_scheduler::{
-    CancelScheduledRequest, ControlError, CreateScheduledRequest, ListScheduledRequest,
-    ScheduledJobView, SchedulerClock, SchedulerSleeper, SchedulerStore,
+    ANCHOR_POLL_INTERVAL_MS, CancelScheduledRequest, ControlError, CreateScheduledRequest,
+    ListScheduledRequest, ScheduledJobView, SchedulerClock, SchedulerSleeper, SchedulerStore,
     TargetKind as SchedulerTargetKind, TargetResultStatus, TargetSpec, TargetWriteSpec,
     TerminalStatus, TriggerSelection, WriteSpec, notification_id_for_job,
 };
@@ -5795,6 +5796,76 @@ impl SchedulerClock for FixedSchedulerClock {
     }
 }
 
+struct ManualSchedulerClock {
+    now_ms: AtomicU64,
+}
+
+impl ManualSchedulerClock {
+    fn new(now_ms: u64) -> Self {
+        Self {
+            now_ms: AtomicU64::new(now_ms),
+        }
+    }
+
+    fn advance_ms(&self, delta_ms: u64) {
+        let _ = self.now_ms.fetch_update(
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+            |current| Some(current.saturating_add(delta_ms)),
+        );
+    }
+}
+
+impl SchedulerClock for ManualSchedulerClock {
+    fn now_ms(&self) -> u64 {
+        self.now_ms.load(Ordering::SeqCst)
+    }
+}
+
+impl SchedulerSleeper for ManualSchedulerClock {
+    fn sleep(&self, duration: Duration) {
+        std::thread::sleep(duration.min(Duration::from_millis(5)));
+    }
+}
+
+fn harness_with_manual_scheduler_clock(
+    server: &TestBridge,
+    store: SchedulerStore,
+    clock: Arc<ManualSchedulerClock>,
+    store_clock_ms: Option<u64>,
+) -> Harness {
+    let mut options = HarnessOptions::new(server.endpoint.clone(), trust_config())
+        .with_client_options(client_options())
+        .with_reconnect(reconnect_policy())
+        .with_write_confirmation_timeout(Duration::from_millis(1000))
+        .with_scheduler_store(store)
+        .with_scheduler_clock(clock.clone())
+        .with_scheduler_sleeper(clock);
+    if let Some(now_ms) = store_clock_ms {
+        options = options.with_clock(Arc::new(FixedClock::new(
+            UNIX_EPOCH + Duration::from_millis(now_ms),
+        )));
+    }
+    Harness::start(options).expect("harness with manual scheduler clock")
+}
+
+fn live_light_json(harness: &Harness, light_id: &str) -> Option<Value> {
+    let id = ResourceId::parse(light_id).ok()?;
+    let key = ResourceKey::new("light", id);
+    harness
+        .store()
+        .select(|state| state.resource(&key).map(|snapshot| snapshot.to_json()))
+}
+
+fn emit_light_update(server: &TestBridge, event_id: &str, light: Value) {
+    server.state.add_resource(light.clone());
+    let resource = server
+        .state
+        .resource_by_type_and_id("light", "light-1")
+        .unwrap_or(light);
+    server.state.emit_update(event_id, vec![resource]);
+}
+
 fn harness_with_scheduler_clock(
     server: &TestBridge,
     store: SchedulerStore,
@@ -6208,6 +6279,588 @@ fn scheduler_transition_anchor_records_scene_recall_expected_state() {
     assert!(
         end > now + 1000 && end <= now + 2500,
         "end={end} now={now}"
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+fn scheduled_state_with_brightness(brightness: f64, duration_ms: u32) -> LightState {
+    LightState::new()
+        .with_on(true)
+        .with_dimming(DimmingState::new(brightness).expect("dimming"))
+        .with_dynamics(DynamicsState::new().with_duration(duration_ms))
+}
+
+fn scheduler_light_request(
+    request_id: &str,
+    trigger: TriggerSelection,
+    brightness: f64,
+    duration_ms: u32,
+) -> CreateScheduledRequest {
+    let light_target =
+        TargetSpec::from_id("light-1", Some(SchedulerTargetKind::Light)).expect("light target");
+    scheduler_request(
+        request_id,
+        trigger,
+        vec![(
+            light_target,
+            scheduled_state_with_brightness(brightness, duration_ms),
+        )],
+    )
+}
+
+fn wait_job_status(store: &SchedulerStore, job_id: &str, status: TerminalStatus) {
+    wait_until("scheduled job terminal status", Duration::from_secs(5), || {
+        store
+            .load()
+            .ok()
+            .and_then(|data| data.job(job_id).map(|job| job.status()))
+            == Some(hue_scheduler::JobStatus::Terminal(status))
+    });
+}
+
+#[test]
+fn scheduler_after_transition_of_anchor_fires_after_observed_transition_ends() {
+    let mut transitioning_light = light_json("light-1", "Desk", true, 70.0);
+    transitioning_light["dynamics"] = json!({"status": "transitioning"});
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        transitioning_light.clone(),
+        room_json(),
+        grouped_light_json(),
+    ]);
+    let path = temp_scheduler_path();
+    let store = SchedulerStore::new(path);
+    let clock = Arc::new(ManualSchedulerClock::new(SCHEDULER_TEST_BRIDGE_MS));
+    let harness = harness_with_manual_scheduler_clock(
+        &server,
+        store.clone(),
+        clock.clone(),
+        Some(SCHEDULER_TEST_BRIDGE_MS),
+    );
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let write_state = scheduled_state_with_brightness(70.0, 5000);
+    let write = backend
+        .set_light_with_verification(&resource_id("light-1"), &write_state, Verification::disabled())
+        .expect("transition setup write");
+    assert_eq!(write.status(), WriteStatus::AppliedUnverified);
+    assert_eq!(
+        live_light_json(&harness, "light-1")
+            .expect("transitioning light")
+            .pointer("/dynamics/status"),
+        Some(&json!("transitioning"))
+    );
+    let setup_puts = server
+        .state
+        .count_requests("PUT", "/clip/v2/resource/light/light-1");
+    assert_eq!(setup_puts, 1);
+    let created = backend
+        .create_scheduled(&anchor_after_transition_request(
+            "req-harness-transition-fire",
+            &["light-1"],
+        ))
+        .expect("create transition anchor");
+    let job_id = created.job().summary().job_id().to_owned();
+    assert_eq!(created.job().summary().status().as_str(), "pending");
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        store
+            .load()
+            .expect("load pending anchor store")
+            .job(&job_id)
+            .expect("pending anchor")
+            .status()
+            .as_str(),
+        "pending"
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        setup_puts
+    );
+    let responder = {
+        let state = server.state.clone();
+        std::thread::spawn(move || {
+            wait_until("scheduled PUT after anchor", Duration::from_secs(5), || {
+                state.count_requests("PUT", "/clip/v2/resource/light/light-1") > setup_puts
+            });
+            state.add_resource(light_json("light-1", "Desk", true, 70.0));
+            if let Some(light) = state.resource_by_type_and_id("light", "light-1") {
+                state.emit_update("evt-anchor-scheduled-light", vec![light]);
+            }
+        })
+    };
+    let mut cleared = transitioning_light.clone();
+    cleared["dynamics"] = json!({"status": "none"});
+    emit_light_update(&server, "evt-anchor-transition-ended", cleared);
+    wait_until("store anchor transition cleared", Duration::from_secs(2), || {
+        live_light_json(&harness, "light-1")
+            .and_then(|light| {
+                light
+                    .pointer("/dynamics/status")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .as_deref()
+            == Some("none")
+    });
+    clock.advance_ms(ANCHOR_POLL_INTERVAL_MS);
+    wait_job_status(&store, &job_id, TerminalStatus::Fired);
+    responder.join().expect("anchor responder");
+    let data = store.load().expect("load fired anchor store");
+    let job = data.job(&job_id).expect("fired anchor");
+    assert_eq!(job.status().as_str(), "fired");
+    assert_eq!(data.notifications().len(), 1);
+    assert_eq!(
+        data.notifications()[0].status(),
+        TerminalStatus::Fired
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        setup_puts + 1
+    );
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        setup_puts + 1
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn scheduler_after_job_anchor_fires_after_predecessor_transition_end() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 20.0),
+        room_json(),
+        grouped_light_json(),
+    ]);
+    let path = temp_scheduler_path();
+    let store = SchedulerStore::new(path);
+    let clock = Arc::new(ManualSchedulerClock::new(SCHEDULER_TEST_BRIDGE_MS));
+    let harness = harness_with_manual_scheduler_clock(
+        &server,
+        store.clone(),
+        clock.clone(),
+        Some(SCHEDULER_TEST_BRIDGE_MS),
+    );
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let predecessor = backend
+        .create_scheduled(&scheduler_light_request(
+            "req-harness-ramp-predecessor",
+            TriggerSelection::new().delay(1_000),
+            70.0,
+            5_000,
+        ))
+        .expect("create predecessor");
+    let predecessor_id = predecessor.job().summary().job_id().to_owned();
+    let child = backend
+        .create_scheduled(&scheduler_light_request(
+            "req-harness-ramp-child",
+            TriggerSelection::new().after_job(&predecessor_id),
+            90.0,
+            1_000,
+        ))
+        .expect("create child");
+    let child_id = child.job().summary().job_id().to_owned();
+    assert_eq!(child.job().summary().status().as_str(), "pending");
+    let responder = {
+        let state = server.state.clone();
+        std::thread::spawn(move || {
+            wait_until("ramp first PUT", Duration::from_secs(5), || {
+                state.count_requests("PUT", "/clip/v2/resource/light/light-1") >= 1
+            });
+            state.add_resource(light_json("light-1", "Desk", true, 70.0));
+            if let Some(light) = state.resource_by_type_and_id("light", "light-1") {
+                state.emit_update("evt-ramp-first", vec![light]);
+            }
+            wait_until("ramp second PUT", Duration::from_secs(5), || {
+                state.count_requests("PUT", "/clip/v2/resource/light/light-1") >= 2
+            });
+            state.add_resource(light_json("light-1", "Desk", true, 90.0));
+            if let Some(light) = state.resource_by_type_and_id("light", "light-1") {
+                state.emit_update("evt-ramp-second", vec![light]);
+            }
+        })
+    };
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        0
+    );
+    clock.advance_ms(1_000);
+    wait_job_status(&store, &predecessor_id, TerminalStatus::Fired);
+    let data = store.load().expect("load predecessor store");
+    let predecessor_terminal = data
+        .job(&predecessor_id)
+        .expect("predecessor")
+        .terminal_result()
+        .expect("predecessor terminal");
+    assert_eq!(
+        predecessor_terminal.targets()[0].transition_ends_at_ms(),
+        Some(SCHEDULER_TEST_BRIDGE_MS + 5_000)
+    );
+    assert_eq!(
+        data.job(&child_id).expect("pending child").status().as_str(),
+        "pending"
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        1
+    );
+    clock.advance_ms(3_999);
+    assert_eq!(
+        store
+            .load()
+            .expect("load pre-end store")
+            .job(&child_id)
+            .expect("child pre-end")
+            .status()
+            .as_str(),
+        "pending"
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        1
+    );
+    clock.advance_ms(1);
+    wait_job_status(&store, &child_id, TerminalStatus::Fired);
+    responder.join().expect("ramp responder");
+    let data = store.load().expect("load ramp store");
+    assert_eq!(data.notifications().len(), 2);
+    let child_terminal = data
+        .job(&child_id)
+        .expect("child")
+        .terminal_result()
+        .expect("child terminal");
+    assert!(
+        child_terminal.completed_at_ms() >= SCHEDULER_TEST_BRIDGE_MS + 5_000,
+        "child completed too early: {}",
+        child_terminal.completed_at_ms()
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        2
+    );
+    wait_until("ramp final light state", Duration::from_secs(2), || {
+        live_light_json(&harness, "light-1")
+            .and_then(|light| {
+                light
+                    .pointer("/dimming/brightness")
+                    .and_then(Value::as_f64)
+            })
+            == Some(90.0)
+    });
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        2
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn scheduler_after_job_drift_aborts_and_cancels_cascade_without_second_write() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 20.0),
+        room_json(),
+        grouped_light_json(),
+    ]);
+    let path = temp_scheduler_path();
+    let store = SchedulerStore::new(path);
+    let clock = Arc::new(ManualSchedulerClock::new(SCHEDULER_TEST_BRIDGE_MS));
+    let harness = harness_with_manual_scheduler_clock(
+        &server,
+        store.clone(),
+        clock.clone(),
+        Some(SCHEDULER_TEST_BRIDGE_MS),
+    );
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let predecessor = backend
+        .create_scheduled(&scheduler_light_request(
+            "req-harness-drift-predecessor",
+            TriggerSelection::new().delay(1_000),
+            70.0,
+            5_000,
+        ))
+        .expect("create drift predecessor");
+    let predecessor_id = predecessor.job().summary().job_id().to_owned();
+    let child = backend
+        .create_scheduled(&scheduler_light_request(
+            "req-harness-drift-child",
+            TriggerSelection::new().after_job(&predecessor_id),
+            90.0,
+            1_000,
+        ))
+        .expect("create drift child");
+    let child_id = child.job().summary().job_id().to_owned();
+    let grandchild = backend
+        .create_scheduled(&scheduler_light_request(
+            "req-harness-drift-grandchild",
+            TriggerSelection::new().after_job(&child_id),
+            95.0,
+            1_000,
+        ))
+        .expect("create drift grandchild");
+    let grandchild_id = grandchild.job().summary().job_id().to_owned();
+    let responder = {
+        let state = server.state.clone();
+        std::thread::spawn(move || {
+            wait_until("drift predecessor PUT", Duration::from_secs(5), || {
+                state.count_requests("PUT", "/clip/v2/resource/light/light-1") >= 1
+            });
+            state.add_resource(light_json("light-1", "Desk", true, 70.0));
+            if let Some(light) = state.resource_by_type_and_id("light", "light-1") {
+                state.emit_update("evt-drift-predecessor", vec![light]);
+            }
+        })
+    };
+    clock.advance_ms(1_000);
+    wait_job_status(&store, &predecessor_id, TerminalStatus::Fired);
+    responder.join().expect("drift predecessor responder");
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        1
+    );
+    emit_light_update(
+        &server,
+        "evt-drift-after-predecessor",
+        light_json("light-1", "Desk", true, 60.0),
+    );
+    wait_until("store drift observed", Duration::from_secs(2), || {
+        live_light_json(&harness, "light-1")
+            .and_then(|light| {
+                light
+                    .pointer("/dimming/brightness")
+                    .and_then(Value::as_f64)
+            })
+            == Some(60.0)
+    });
+    clock.advance_ms(4_000);
+    wait_job_status(&store, &child_id, TerminalStatus::AbortedStateDrift);
+    wait_job_status(&store, &grandchild_id, TerminalStatus::Cancelled);
+    let data = store.load().expect("load drift cascade store");
+    assert_eq!(data.notifications().len(), 3);
+    let aborted = data
+        .job(&child_id)
+        .expect("aborted child")
+        .terminal_result()
+        .expect("child terminal");
+    assert_eq!(aborted.status(), TerminalStatus::AbortedStateDrift);
+    assert_eq!(
+        aborted.targets()[0]
+            .drift()
+            .first()
+            .expect("drift entry")
+            .baseline(),
+        &json!(70.0)
+    );
+    assert_eq!(
+        aborted.targets()[0]
+            .drift()
+            .first()
+            .expect("drift entry")
+            .observed(),
+        &json!(60.0)
+    );
+    clock.advance_ms(30_000);
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        1
+    );
+    assert_eq!(
+        store
+            .load()
+            .expect("load drift store after wait")
+            .job(&grandchild_id)
+            .expect("grandchild cancelled")
+            .status()
+            .as_str(),
+        "cancelled"
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn scheduler_after_job_failure_cancels_cascade_without_second_write() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 20.0),
+        room_json(),
+        grouped_light_json(),
+    ]);
+    let path = temp_scheduler_path();
+    let store = SchedulerStore::new(path);
+    let clock = Arc::new(ManualSchedulerClock::new(SCHEDULER_TEST_BRIDGE_MS));
+    let harness = harness_with_manual_scheduler_clock(
+        &server,
+        store.clone(),
+        clock.clone(),
+        Some(SCHEDULER_TEST_BRIDGE_MS),
+    );
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let predecessor = backend
+        .create_scheduled(&scheduler_light_request(
+            "req-harness-failure-predecessor",
+            TriggerSelection::new().delay(1_000),
+            70.0,
+            5_000,
+        ))
+        .expect("create failure predecessor");
+    let predecessor_id = predecessor.job().summary().job_id().to_owned();
+    let child = backend
+        .create_scheduled(&scheduler_light_request(
+            "req-harness-failure-child",
+            TriggerSelection::new().after_job(&predecessor_id),
+            90.0,
+            1_000,
+        ))
+        .expect("create failure child");
+    let child_id = child.job().summary().job_id().to_owned();
+    let grandchild = backend
+        .create_scheduled(&scheduler_light_request(
+            "req-harness-failure-grandchild",
+            TriggerSelection::new().after_job(&child_id),
+            95.0,
+            1_000,
+        ))
+        .expect("create failure grandchild");
+    let grandchild_id = grandchild.job().summary().job_id().to_owned();
+    server.state.fail_next_puts(3);
+    clock.advance_ms(1_000);
+    wait_job_status(&store, &predecessor_id, TerminalStatus::Failed);
+    wait_job_status(&store, &child_id, TerminalStatus::Cancelled);
+    wait_job_status(&store, &grandchild_id, TerminalStatus::Cancelled);
+    let data = store.load().expect("load failure cascade store");
+    assert_eq!(data.notifications().len(), 3);
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        3
+    );
+    clock.advance_ms(30_000);
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        3
+    );
+    assert_eq!(
+        store
+            .load()
+            .expect("load failure store after wait")
+            .job(&child_id)
+            .expect("child cancelled")
+            .status()
+            .as_str(),
+        "cancelled"
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn scheduler_control_cancel_cascades_after_job_chain_without_later_write() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 20.0),
+        room_json(),
+        grouped_light_json(),
+    ]);
+    let path = temp_scheduler_path();
+    let store = SchedulerStore::new(path);
+    let clock = Arc::new(ManualSchedulerClock::new(SCHEDULER_TEST_BRIDGE_MS));
+    let harness = harness_with_manual_scheduler_clock(
+        &server,
+        store.clone(),
+        clock.clone(),
+        Some(SCHEDULER_TEST_BRIDGE_MS),
+    );
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let predecessor = backend
+        .create_scheduled(&scheduler_light_request(
+            "req-harness-cancel-predecessor",
+            TriggerSelection::new().delay(60_000),
+            70.0,
+            5_000,
+        ))
+        .expect("create cancel predecessor");
+    let predecessor_id = predecessor.job().summary().job_id().to_owned();
+    let child = backend
+        .create_scheduled(&scheduler_light_request(
+            "req-harness-cancel-child",
+            TriggerSelection::new().after_job(&predecessor_id),
+            90.0,
+            1_000,
+        ))
+        .expect("create cancel child");
+    let child_id = child.job().summary().job_id().to_owned();
+    let grandchild = backend
+        .create_scheduled(&scheduler_light_request(
+            "req-harness-cancel-grandchild",
+            TriggerSelection::new().after_job(&child_id),
+            95.0,
+            1_000,
+        ))
+        .expect("create cancel grandchild");
+    let grandchild_id = grandchild.job().summary().job_id().to_owned();
+    let cancelled = backend
+        .cancel_scheduled(&CancelScheduledRequest::new(&predecessor_id))
+        .expect("cancel cascade");
+    assert_eq!(
+        cancelled.cancelled_job_ids(),
+        &[
+            predecessor_id.clone(),
+            child_id.clone(),
+            grandchild_id.clone(),
+        ]
+    );
+    let data = store.load().expect("load cancel cascade store");
+    assert_eq!(data.notifications().len(), 3);
+    for job_id in [&predecessor_id, &child_id, &grandchild_id] {
+        assert_eq!(
+            data.job(job_id).expect("cancelled job").status().as_str(),
+            "cancelled"
+        );
+    }
+    clock.advance_ms(120_000);
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        0
     );
     harness.shutdown().expect("shutdown");
     server.stop();

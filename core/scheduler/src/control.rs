@@ -5,6 +5,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::engine::finalize_terminal_single;
 use crate::host::{
     BridgeTime, BridgeTimeSource, HostError, ResolvedTargets, TargetResolver, TrackedTransition,
     TransitionTracker,
@@ -802,7 +803,7 @@ fn cancel_jobs(
             format!("cancelled scheduled job {job_id} because its predecessor was cancelled")
         };
         let terminal = TerminalResult::new(TerminalStatus::Cancelled, now_ms).with_summary(summary);
-        data.mark_terminal(job_id, terminal)
+        finalize_terminal_single(data, job_id, &terminal)
             .map_err(map_scheduler_error)?;
         entries.push(CancelledJob {
             job_id: job_id.clone(),

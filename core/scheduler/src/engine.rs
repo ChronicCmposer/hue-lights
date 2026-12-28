@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -11,10 +11,10 @@ use crate::host::{
     SchedulerClock, SchedulerSleeper, TargetResolver, WriteVerification,
 };
 use crate::model::{
-    DriftChange, DriftTolerance, MAX_DIAGNOSTIC_BYTES, MAX_DIAGNOSTICS,
+    Baseline, DriftChange, DriftTolerance, JobStatus, MAX_DIAGNOSTIC_BYTES, MAX_DIAGNOSTICS,
     MAX_NOTIFICATION_TEXT_BYTES, MAX_SUMMARY_BYTES, OnDrift, ScheduledJob, SchedulerData,
     SchedulerError, TargetResult, TargetResultStatus, TargetSpec, TerminalResult, TerminalStatus,
-    WriteSpec,
+    Trigger, WriteSpec, fired_transition_end_at_ms,
 };
 use crate::store::SchedulerStore;
 use libhue::LightState;
@@ -22,6 +22,7 @@ use libhue::LightState;
 pub const MAX_WRITE_ATTEMPTS: usize = 3;
 pub const RETRY_WINDOW_MS: u64 = 30_000;
 pub const RETRY_DELAYS_MS: [u64; MAX_WRITE_ATTEMPTS - 1] = [5_000, 15_000];
+pub const ANCHOR_POLL_INTERVAL_MS: u64 = 200;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineError {
@@ -100,6 +101,7 @@ impl EngineReadiness {
 pub struct RecoveryReport {
     missed_pending: Vec<String>,
     missed_dispatching: Vec<String>,
+    missed_anchored: Vec<String>,
 }
 
 impl RecoveryReport {
@@ -111,12 +113,18 @@ impl RecoveryReport {
         &self.missed_dispatching
     }
 
+    pub fn missed_anchored(&self) -> &[String] {
+        &self.missed_anchored
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.missed_pending.is_empty() && self.missed_dispatching.is_empty()
+        self.missed_pending.is_empty()
+            && self.missed_dispatching.is_empty()
+            && self.missed_anchored.is_empty()
     }
 
     pub fn missed_count(&self) -> usize {
-        self.missed_pending.len() + self.missed_dispatching.len()
+        self.missed_pending.len() + self.missed_dispatching.len() + self.missed_anchored.len()
     }
 }
 
@@ -144,11 +152,16 @@ impl JobRunReport {
 pub struct SchedulerEngine {
     store: SchedulerStore,
     host: EngineHost,
+    anchor_poll: Arc<Mutex<Option<u64>>>,
 }
 
 impl SchedulerEngine {
     pub fn new(store: SchedulerStore, host: EngineHost) -> Self {
-        Self { store, host }
+        Self {
+            store,
+            host,
+            anchor_poll: Arc::new(Mutex::new(None)),
+        }
     }
 
     pub fn store(&self) -> &SchedulerStore {
@@ -162,7 +175,30 @@ impl SchedulerEngine {
             .update_optional(|data| {
                 let pending_ids = data.pending_time_due_job_ids(now_ms);
                 let dispatching_ids = data.dispatching_job_ids();
-                if pending_ids.is_empty() && dispatching_ids.is_empty() {
+                let anchored_ids: Vec<String> = data
+                    .pending_anchor_job_ids()
+                    .into_iter()
+                    .filter(|job_id| {
+                        data.anchor_expected_completion_at_ms(job_id)
+                            .is_some_and(|end_at_ms| end_at_ms <= now_ms)
+                    })
+                    .collect();
+                let cascade_roots: Vec<String> = data
+                    .jobs()
+                    .iter()
+                    .filter(|job| job.is_terminal())
+                    .filter(|job| {
+                        job.terminal_result()
+                            .is_some_and(|result| result.status() != TerminalStatus::Fired)
+                    })
+                    .filter(|job| !data.pending_dependent_job_ids(job.job_id()).is_empty())
+                    .map(|job| job.job_id().to_owned())
+                    .collect();
+                if pending_ids.is_empty()
+                    && dispatching_ids.is_empty()
+                    && anchored_ids.is_empty()
+                    && cascade_roots.is_empty()
+                {
                     return Ok(None);
                 }
                 let mut report = RecoveryReport::default();
@@ -189,6 +225,26 @@ impl SchedulerEngine {
                     finalize_terminal(data, &job_id, &terminal)?;
                     report.missed_dispatching.push(job_id);
                 }
+                for job_id in anchored_ids {
+                    if data
+                        .job(&job_id)
+                        .is_none_or(|job| job.status() != JobStatus::Pending)
+                    {
+                        continue;
+                    }
+                    let terminal = TerminalResult::new(TerminalStatus::Missed, now_ms)
+                        .with_summary(
+                            "missed because the anchor expected completion time passed while the scheduler was not running",
+                        )
+                        .with_diagnostics(vec![
+                            "scheduler recovered an overdue anchored job".to_owned(),
+                        ]);
+                    finalize_terminal(data, &job_id, &terminal)?;
+                    report.missed_anchored.push(job_id);
+                }
+                for root in cascade_roots {
+                    cancel_pending_dependents(data, &root, now_ms)?;
+                }
                 Ok(Some(report))
             })
             .map_err(EngineError::Store)?
@@ -200,7 +256,14 @@ impl SchedulerEngine {
         let now_ms = self.host.clock.now_ms();
         let data = self.store.load().map_err(EngineError::Store)?;
         let next_due_at_ms = data.next_pending_time_due_at_ms();
-        let wait_ms = next_due_at_ms.map(|due_at_ms| due_at_ms.saturating_sub(now_ms));
+        let mut waits = Vec::new();
+        if let Some(due_at_ms) = next_due_at_ms {
+            waits.push(due_at_ms.saturating_sub(now_ms));
+        }
+        if let Some(anchor_wait) = anchor_wait_ms(&data, self.last_anchor_poll(), now_ms) {
+            waits.push(anchor_wait);
+        }
+        let wait_ms = waits.into_iter().min();
         Ok(EngineReadiness {
             now_ms,
             next_due_at_ms,
@@ -215,16 +278,10 @@ impl SchedulerEngine {
             .update_optional(|data| data.claim_due_time_job(now_ms))
             .map_err(EngineError::Store)?
             .map_err(EngineError::Store)?;
-        let Some(job) = claimed else {
-            return Ok(None);
-        };
-        let job_id = job.job_id().to_owned();
-        let terminal = self.execute_job(&job);
-        let stored_terminal = terminal.clone();
-        self.store
-            .update(|data| finalize_terminal(data, &job_id, &stored_terminal))
-            .map_err(EngineError::Store)?;
-        Ok(Some(JobRunReport { job_id, terminal }))
+        if let Some(job) = claimed {
+            return Ok(Some(self.execute_claimed_job(job, None)?));
+        }
+        self.run_due_anchor_job()
     }
 
     pub fn run_due_jobs(&self) -> Result<Vec<JobRunReport>, EngineError> {
@@ -235,7 +292,139 @@ impl SchedulerEngine {
         Ok(reports)
     }
 
-    fn execute_job(&self, job: &ScheduledJob) -> TerminalResult {
+    fn execute_claimed_job(
+        &self,
+        job: ScheduledJob,
+        expected_baseline: Option<&Baseline>,
+    ) -> Result<JobRunReport, EngineError> {
+        let job_id = job.job_id().to_owned();
+        let terminal = self.execute_job(&job, expected_baseline);
+        let stored_terminal = terminal.clone();
+        self.store
+            .update(|data| finalize_terminal(data, &job_id, &stored_terminal))
+            .map_err(EngineError::Store)?;
+        Ok(JobRunReport { job_id, terminal })
+    }
+
+    fn run_due_anchor_job(&self) -> Result<Option<JobRunReport>, EngineError> {
+        let now_ms = self.host.clock.now_ms();
+        let data = self.store.load().map_err(EngineError::Store)?;
+        let pending_ids = data.pending_anchor_job_ids();
+        if pending_ids.is_empty() {
+            return Ok(None);
+        }
+        self.record_anchor_poll(now_ms);
+        for job_id in pending_ids {
+            let Some(job) = data.job(&job_id).cloned() else {
+                continue;
+            };
+            match self.evaluate_anchor(&data, &job, now_ms) {
+                AnchorEvaluation::NotReady => continue,
+                AnchorEvaluation::CancelSelf { summary } => {
+                    let terminal = TerminalResult::new(TerminalStatus::Cancelled, now_ms)
+                        .with_summary(summary)
+                        .with_diagnostics(vec![
+                            "anchored job cannot be awaited because its anchor is unavailable"
+                                .to_owned(),
+                        ]);
+                    let cancelled = terminal.clone();
+                    self.store
+                        .update(|data| finalize_terminal(data, &job_id, &cancelled))
+                        .map_err(EngineError::Store)?;
+                    return Ok(Some(JobRunReport { job_id, terminal }));
+                }
+                AnchorEvaluation::CascadeFrom { predecessor_id } => {
+                    self.store
+                        .update(|data| {
+                            cancel_pending_dependents(data, &predecessor_id, now_ms)?;
+                            Ok(())
+                        })
+                        .map_err(EngineError::Store)?;
+                    return Ok(None);
+                }
+                AnchorEvaluation::Ready { expected_baseline } => {
+                    let claimed = self
+                        .store
+                        .update_optional(|data| {
+                            Ok::<_, SchedulerError>(data.claim_pending_job(&job_id)?)
+                        })
+                        .map_err(EngineError::Store)?
+                        .map_err(EngineError::Store)?;
+                    let Some(claimed_job) = claimed else {
+                        continue;
+                    };
+                    return Ok(Some(
+                        self.execute_claimed_job(claimed_job, expected_baseline.as_ref())?,
+                    ));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn evaluate_anchor(
+        &self,
+        data: &SchedulerData,
+        job: &ScheduledJob,
+        now_ms: u64,
+    ) -> AnchorEvaluation {
+        match job.trigger() {
+            Trigger::AfterTransitionOf { lights } => {
+                self.evaluate_transition_anchor(job, lights)
+            }
+            Trigger::AfterJob { job_id } => {
+                evaluate_job_anchor(data, job, job_id, now_ms)
+            }
+            _ => AnchorEvaluation::NotReady,
+        }
+    }
+
+    fn evaluate_transition_anchor(
+        &self,
+        job: &ScheduledJob,
+        lights: &[String],
+    ) -> AnchorEvaluation {
+        let request = ObservedStateRequest::new(lights.to_vec());
+        let Ok(observed) = self
+            .host
+            .observed_reader
+            .read_observed_state_bounded(&request)
+        else {
+            return AnchorEvaluation::NotReady;
+        };
+        for light_id in lights {
+            let Some(value) = observed.get(light_id) else {
+                return AnchorEvaluation::NotReady;
+            };
+            if light_is_transitioning(value) {
+                return AnchorEvaluation::NotReady;
+            }
+        }
+        AnchorEvaluation::Ready {
+            expected_baseline: job.anchor_expected_state().cloned(),
+        }
+    }
+
+    fn record_anchor_poll(&self, now_ms: u64) {
+        let mut guard = self
+            .anchor_poll
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(now_ms);
+    }
+
+    fn last_anchor_poll(&self) -> Option<u64> {
+        *self
+            .anchor_poll
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn execute_job(
+        &self,
+        job: &ScheduledJob,
+        expected_baseline: Option<&Baseline>,
+    ) -> TerminalResult {
         let specs: Vec<TargetSpec> = job
             .write_spec()
             .targets()
@@ -273,8 +462,11 @@ impl SchedulerEngine {
         };
         let mut drift_by_light: BTreeMap<String, Vec<DriftChange>> = BTreeMap::new();
         for light_id in &light_ids {
+            let baseline_value = expected_baseline
+                .and_then(|baseline| baseline.get(light_id))
+                .or_else(|| job.baseline().get(light_id));
             let changes = diff_light_state(
-                job.baseline().get(light_id),
+                baseline_value,
                 observed.get(light_id),
                 job.drift_tolerance(),
             );
@@ -465,7 +657,7 @@ impl SchedulerEngine {
             result = result.with_drift(drift.clone());
             if drift.is_empty() {
                 result = result.with_diagnostics(vec![
-                    "write aborted because another target drifted from its creation baseline"
+                    "write aborted because another target drifted from the baseline"
                         .to_owned(),
                 ]);
             } else {
@@ -477,14 +669,139 @@ impl SchedulerEngine {
             targets.push(result);
         }
         TerminalResult::new(TerminalStatus::AbortedStateDrift, self.host.clock.now_ms())
-            .with_summary("aborted due to state drift from the creation baseline")
+            .with_summary("aborted due to state drift from the baseline")
             .with_diagnostics(bounded_diagnostics(diagnostics))
             .with_targets(targets)
             .with_attempts(0)
     }
 }
 
+enum AnchorEvaluation {
+    NotReady,
+    Ready { expected_baseline: Option<Baseline> },
+    CancelSelf { summary: String },
+    CascadeFrom { predecessor_id: String },
+}
+
+fn anchor_wait_ms(
+    data: &SchedulerData,
+    last_poll_ms: Option<u64>,
+    now_ms: u64,
+) -> Option<u64> {
+    let pending_ids = data.pending_anchor_job_ids();
+    if pending_ids.is_empty() {
+        return None;
+    }
+    let mut waits = Vec::new();
+    let mut needs_poll = false;
+    for job_id in &pending_ids {
+        let Some(job) = data.job(job_id) else {
+            continue;
+        };
+        match job.trigger() {
+            Trigger::AfterJob { job_id: predecessor_id } => {
+                let Some(predecessor) = data.job(predecessor_id) else {
+                    waits.push(0);
+                    continue;
+                };
+                if let Some(end_at_ms) = fired_transition_end_at_ms(predecessor) {
+                    waits.push(end_at_ms.saturating_sub(now_ms));
+                } else if predecessor.is_terminal() {
+                    waits.push(0);
+                } else {
+                    needs_poll = true;
+                }
+            }
+            Trigger::AfterTransitionOf { .. } => needs_poll = true,
+            _ => {}
+        }
+    }
+    if needs_poll {
+        let poll_wait = match last_poll_ms {
+            None => 0,
+            Some(last) => last
+                .saturating_add(ANCHOR_POLL_INTERVAL_MS)
+                .saturating_sub(now_ms),
+        };
+        waits.push(poll_wait);
+    }
+    waits.into_iter().min()
+}
+
+fn evaluate_job_anchor(
+    data: &SchedulerData,
+    job: &ScheduledJob,
+    predecessor_id: &str,
+    now_ms: u64,
+) -> AnchorEvaluation {
+    let Some(predecessor) = data.job(predecessor_id) else {
+        return AnchorEvaluation::CancelSelf {
+            summary: format!(
+                "cancelled scheduled job {} because its predecessor job {predecessor_id} was not found",
+                job.job_id()
+            ),
+        };
+    };
+    match predecessor.status() {
+        JobStatus::Pending | JobStatus::Dispatching => AnchorEvaluation::NotReady,
+        JobStatus::Terminal(status) => {
+            if status != TerminalStatus::Fired {
+                return AnchorEvaluation::CascadeFrom {
+                    predecessor_id: predecessor_id.to_owned(),
+                };
+            }
+            let Some(end_at_ms) = fired_transition_end_at_ms(predecessor) else {
+                return AnchorEvaluation::NotReady;
+            };
+            if now_ms < end_at_ms {
+                return AnchorEvaluation::NotReady;
+            }
+            let mut lights = BTreeMap::new();
+            if let Some(baseline) = job.anchor_expected_state() {
+                for (light_id, value) in baseline.lights() {
+                    lights.insert(light_id.clone(), value.clone());
+                }
+            }
+            if let Some(terminal) = predecessor.terminal_result() {
+                for target in terminal.targets() {
+                    if let Some(post_state) = target.post_state() {
+                        lights
+                            .entry(target.light_id().to_owned())
+                            .or_insert_with(|| post_state.clone());
+                    }
+                }
+            }
+            let expected_baseline = if lights.is_empty() {
+                None
+            } else {
+                Baseline::new(lights).ok()
+            };
+            AnchorEvaluation::Ready { expected_baseline }
+        }
+    }
+}
+
+fn light_is_transitioning(value: &Value) -> bool {
+    value
+        .get("dynamics")
+        .and_then(|dynamics| dynamics.get("status"))
+        .and_then(Value::as_str)
+        == Some("transitioning")
+}
+
 fn finalize_terminal(
+    data: &mut SchedulerData,
+    job_id: &str,
+    terminal: &TerminalResult,
+) -> Result<(), SchedulerError> {
+    finalize_terminal_single(data, job_id, terminal)?;
+    if terminal.status() != TerminalStatus::Fired {
+        cancel_pending_dependents(data, job_id, terminal.completed_at_ms())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn finalize_terminal_single(
     data: &mut SchedulerData,
     job_id: &str,
     terminal: &TerminalResult,
@@ -499,6 +816,30 @@ fn finalize_terminal(
         metadata,
     )?;
     Ok(())
+}
+
+fn cancel_pending_dependents(
+    data: &mut SchedulerData,
+    root_job_id: &str,
+    now_ms: u64,
+) -> Result<Vec<String>, SchedulerError> {
+    let mut cancelled = Vec::new();
+    let mut queue = VecDeque::from([root_job_id.to_owned()]);
+    while let Some(predecessor_id) = queue.pop_front() {
+        for job_id in data.pending_dependent_job_ids(&predecessor_id) {
+            let terminal = TerminalResult::new(TerminalStatus::Cancelled, now_ms)
+                .with_summary(format!(
+                    "cancelled scheduled job {job_id} because predecessor job {predecessor_id} did not fire"
+                ))
+                .with_diagnostics(vec![format!(
+                    "predecessor job {predecessor_id} ended in a terminal state that cannot be awaited"
+                )]);
+            finalize_terminal_single(data, &job_id, &terminal)?;
+            queue.push_back(job_id.clone());
+            cancelled.push(job_id);
+        }
+    }
+    Ok(cancelled)
 }
 
 fn notification_payload(job_id: &str, terminal: &TerminalResult) -> (String, Map<String, Value>) {

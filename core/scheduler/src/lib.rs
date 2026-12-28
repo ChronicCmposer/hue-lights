@@ -11,8 +11,8 @@ pub use control::{
     ScheduledJobDetail, ScheduledJobSummary, ScheduledJobView, SchedulerControl,
 };
 pub use engine::{
-    EngineError, EngineHost, EngineReadiness, JobRunReport, MAX_WRITE_ATTEMPTS, RecoveryReport,
-    RETRY_DELAYS_MS, RETRY_WINDOW_MS, SchedulerEngine,
+    ANCHOR_POLL_INTERVAL_MS, EngineError, EngineHost, EngineReadiness, JobRunReport,
+    MAX_WRITE_ATTEMPTS, RecoveryReport, RETRY_DELAYS_MS, RETRY_WINDOW_MS, SchedulerEngine,
 };
 pub use host::{
     BridgeTime, BridgeTimeSource, DEFAULT_OBSERVED_MAX_AGE_MS, DEFAULT_WRITE_VERIFY_MS, HostError,
