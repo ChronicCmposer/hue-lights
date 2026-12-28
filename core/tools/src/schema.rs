@@ -1,4 +1,4 @@
-use libhue::{MAX_RESOURCE_ID_LEN, MAX_TRANSITION_DURATION_MS};
+use libhue::{DiagnosticResourceType, MAX_RESOURCE_ID_LEN, MAX_TRANSITION_DURATION_MS};
 use libhue::state::{
     AlertAction, BRIGHTNESS_MAX, BRIGHTNESS_MIN, DeltaAction, Effect, GRADIENT_POINTS_MAX,
     GRADIENT_POINTS_MIN, GradientMode, MIREK_MAX, MIREK_MIN, RecallAction, SIGNALING_COLORS_MAX,
@@ -19,6 +19,14 @@ pub const HUE_SET_TOOL: &str = "hue_set";
 pub const HUE_ADJUST_TOOL: &str = "hue_adjust";
 pub const LIST_SCENES_TOOL: &str = "hue_list_scenes";
 pub const RECALL_SCENE_TOOL: &str = "hue_recall_scene";
+pub const LIST_SMART_SCENES_TOOL: &str = "hue_list_smart_scenes";
+pub const GET_SMART_SCENE_TOOL: &str = "hue_get_smart_scene";
+pub const LIST_BEHAVIOR_SCRIPTS_TOOL: &str = "hue_list_behavior_scripts";
+pub const GET_BEHAVIOR_SCRIPT_TOOL: &str = "hue_get_behavior_script";
+pub const LIST_BEHAVIOR_INSTANCES_TOOL: &str = "hue_list_behavior_instances";
+pub const GET_BEHAVIOR_INSTANCE_TOOL: &str = "hue_get_behavior_instance";
+pub const LIST_RESOURCES_TOOL: &str = "hue_list_resources";
+pub const GET_RESOURCE_TOOL: &str = "hue_get_resource";
 pub const MAX_SET_TARGETS: usize = 32;
 
 pub(crate) const TARGET_KIND_VARIANTS: &[(&str, TargetKind)] = &[
@@ -225,6 +233,69 @@ fn freshness_arguments_schema(description: &str) -> Value {
             },
         },
         "required": ["id"],
+        "additionalProperties": false,
+    })
+}
+
+fn diagnostic_type_names() -> Vec<&'static str> {
+    DiagnosticResourceType::ALL
+        .iter()
+        .map(|resource_type| resource_type.as_str())
+        .collect()
+}
+
+fn diagnostic_type_property() -> Value {
+    json!({
+        "type": "string",
+        "description": "Diagnostic resource type.",
+        "enum": diagnostic_type_names(),
+    })
+}
+
+fn list_resources_arguments_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "type": diagnostic_type_property(),
+            "detail": {
+                "type": "boolean",
+                "description": "Return full diagnostic resources instead of compact rows.",
+            },
+            "ids": ids_property("Return only resources whose resource ID is in this list."),
+            "fresh": {
+                "type": "boolean",
+                "description": "Force a live read instead of serving cached state.",
+            },
+            "max_age_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": u32::MAX,
+                "description": "Allow cached state at most this old; older or missing snapshots trigger a live read.",
+            },
+        },
+        "required": ["type"],
+        "additionalProperties": false,
+    })
+}
+
+fn get_resource_arguments_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "type": diagnostic_type_property(),
+            "id": id_property("The Hue diagnostic resource ID."),
+            "fresh": {
+                "type": "boolean",
+                "description": "Force a live read instead of serving cached state.",
+            },
+            "max_age_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": u32::MAX,
+                "description": "Allow cached state at most this old; older or missing snapshots trigger a live read.",
+            },
+        },
+        "required": ["type", "id"],
         "additionalProperties": false,
     })
 }
@@ -740,6 +811,52 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 scene_recall_schema(),
                 false,
             ),
+        ),
+        ToolDefinition::new(
+            LIST_SMART_SCENES_TOOL,
+            "List Hue smart scenes as compact rows (id, name, group_id, state, transition_duration, active_timeslot); set detail true for full smart scene resources including week_timeslots; optional ids filter; fresh/max_age_ms force or bound a live read.",
+            list_detail_arguments_schema(
+                "Return full smart scene resources instead of compact rows.",
+            ),
+        ),
+        ToolDefinition::new(
+            GET_SMART_SCENE_TOOL,
+            "Get one Hue smart scene by resource ID including its week_timeslots and active timeslot. Set fresh true or max_age_ms to force or bound a live read.",
+            freshness_arguments_schema("The Hue smart scene resource ID."),
+        ),
+        ToolDefinition::new(
+            LIST_BEHAVIOR_SCRIPTS_TOOL,
+            "List Hue behavior scripts as compact rows (id, name, category, version, description); set detail true for full resources including configuration_schema; optional ids filter; fresh/max_age_ms force or bound a live read.",
+            list_detail_arguments_schema(
+                "Return full behavior script resources instead of compact rows.",
+            ),
+        ),
+        ToolDefinition::new(
+            GET_BEHAVIOR_SCRIPT_TOOL,
+            "Get one Hue behavior script by resource ID including its configuration_schema. Set fresh true or max_age_ms to force or bound a live read.",
+            freshness_arguments_schema("The Hue behavior script resource ID."),
+        ),
+        ToolDefinition::new(
+            LIST_BEHAVIOR_INSTANCES_TOOL,
+            "List Hue behavior instances as compact rows (id, name, script_id, enabled, status); set detail true for full resources including configuration; optional ids filter; fresh/max_age_ms force or bound a live read.",
+            list_detail_arguments_schema(
+                "Return full behavior instance resources instead of compact rows.",
+            ),
+        ),
+        ToolDefinition::new(
+            GET_BEHAVIOR_INSTANCE_TOOL,
+            "Get one Hue behavior instance by resource ID including its configuration and state. Set fresh true or max_age_ms to force or bound a live read.",
+            freshness_arguments_schema("The Hue behavior instance resource ID."),
+        ),
+        ToolDefinition::new(
+            LIST_RESOURCES_TOOL,
+            "List read-only diagnostic Hue resources of an allowed type (device, zigbee_connectivity, device_power, device_software_update) as compact rows (id, type, name, owner_id); set detail true for full resources; optional ids filter; fresh/max_age_ms force or bound a live read.",
+            list_resources_arguments_schema(),
+        ),
+        ToolDefinition::new(
+            GET_RESOURCE_TOOL,
+            "Get one read-only diagnostic Hue resource by allowed type (device, zigbee_connectivity, device_power, device_software_update) and resource ID. Set fresh true or max_age_ms to force or bound a live read.",
+            get_resource_arguments_schema(),
         ),
         ToolDefinition::new(
             HUE_SET_TOOL,

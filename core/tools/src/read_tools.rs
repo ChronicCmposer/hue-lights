@@ -2,8 +2,9 @@ pub use crate::execute::{execute_tool, execute_tool_json};
 pub use crate::outcome::ToolOutcome;
 
 use libhue::{
-    BridgeResource, GroupView, LightResource, MAX_TRANSITION_DURATION_MS, ResourceId,
-    SceneResource,
+    BehaviorInstanceResource, BehaviorScriptResource, BridgeResource, DiagnosticResourceType,
+    EventResource, GroupView, LightResource, MAX_TRANSITION_DURATION_MS, ResourceId,
+    SceneResource, SmartSceneResource, SmartSceneState, Weekday,
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -11,12 +12,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::arguments::{
     as_array, as_string, as_u32, id_field, object, optional_bool_field, reject_unknown_fields,
+    required_field,
 };
 use crate::backend::{Freshness, HueBackend, HueReadSource, TransitionTiming};
 use crate::outcome::{ToolFailure, serialize_payload};
 use crate::schema::{
-    BRIDGE_INFO_TOOL, GET_GROUP_TOOL, GET_LIGHT_TOOL, LIST_GROUPS_TOOL, LIST_LIGHTS_TOOL,
-    LIST_SCENES_TOOL,
+    BRIDGE_INFO_TOOL, GET_BEHAVIOR_INSTANCE_TOOL, GET_BEHAVIOR_SCRIPT_TOOL, GET_GROUP_TOOL,
+    GET_LIGHT_TOOL, GET_RESOURCE_TOOL, GET_SMART_SCENE_TOOL, LIST_BEHAVIOR_INSTANCES_TOOL,
+    LIST_BEHAVIOR_SCRIPTS_TOOL, LIST_GROUPS_TOOL, LIST_LIGHTS_TOOL, LIST_RESOURCES_TOOL,
+    LIST_SCENES_TOOL, LIST_SMART_SCENES_TOOL,
 };
 
 #[derive(Serialize)]
@@ -84,6 +88,90 @@ struct ScenesPayload<'a> {
 #[derive(Serialize)]
 struct CompactScenesPayload<'a> {
     scenes: Vec<CompactScene>,
+    source: HueReadSource,
+    as_of: &'a str,
+}
+
+#[derive(Serialize)]
+struct SmartScenesPayload<'a> {
+    smart_scenes: &'a [SmartSceneResource],
+    source: HueReadSource,
+    as_of: &'a str,
+}
+
+#[derive(Serialize)]
+struct CompactSmartScenesPayload {
+    smart_scenes: Vec<CompactSmartScene>,
+    source: HueReadSource,
+    as_of: String,
+}
+
+#[derive(Serialize)]
+struct SmartScenePayload<'a> {
+    smart_scene: &'a SmartSceneResource,
+    source: HueReadSource,
+    as_of: &'a str,
+}
+
+#[derive(Serialize)]
+struct BehaviorScriptsPayload<'a> {
+    behavior_scripts: &'a [BehaviorScriptResource],
+    source: HueReadSource,
+    as_of: &'a str,
+}
+
+#[derive(Serialize)]
+struct CompactBehaviorScriptsPayload {
+    behavior_scripts: Vec<CompactBehaviorScript>,
+    source: HueReadSource,
+    as_of: String,
+}
+
+#[derive(Serialize)]
+struct BehaviorScriptPayload<'a> {
+    behavior_script: &'a BehaviorScriptResource,
+    source: HueReadSource,
+    as_of: &'a str,
+}
+
+#[derive(Serialize)]
+struct BehaviorInstancesPayload<'a> {
+    behavior_instances: &'a [BehaviorInstanceResource],
+    source: HueReadSource,
+    as_of: &'a str,
+}
+
+#[derive(Serialize)]
+struct CompactBehaviorInstancesPayload {
+    behavior_instances: Vec<CompactBehaviorInstance>,
+    source: HueReadSource,
+    as_of: String,
+}
+
+#[derive(Serialize)]
+struct BehaviorInstancePayload<'a> {
+    behavior_instance: &'a BehaviorInstanceResource,
+    source: HueReadSource,
+    as_of: &'a str,
+}
+
+#[derive(Serialize)]
+struct ResourcesPayload<'a> {
+    resources: &'a [EventResource],
+    source: HueReadSource,
+    as_of: &'a str,
+}
+
+#[derive(Serialize)]
+struct CompactResourcesPayload {
+    resources: Vec<CompactResource>,
+    source: HueReadSource,
+    as_of: String,
+}
+
+#[derive(Serialize)]
+struct ResourcePayload<'a> {
+    resource: &'a EventResource,
     source: HueReadSource,
     as_of: &'a str,
 }
@@ -167,6 +255,61 @@ struct CompactScene {
     group_id: String,
 }
 
+#[derive(Serialize)]
+struct CompactActiveTimeslot {
+    timeslot_id: u32,
+    weekday: Weekday,
+}
+
+#[derive(Serialize)]
+struct CompactSmartScene {
+    id: String,
+    name: String,
+    group_id: String,
+    state: SmartSceneState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transition_duration: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_timeslot: Option<CompactActiveTimeslot>,
+}
+
+#[derive(Serialize)]
+struct CompactBehaviorScript {
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    category: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+}
+
+#[derive(Serialize)]
+struct CompactBehaviorInstance {
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    script_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+}
+
+#[derive(Serialize)]
+struct CompactResource {
+    id: String,
+    #[serde(rename = "type")]
+    resource_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_id: Option<String>,
+}
+
 pub(crate) fn dispatch(
     backend: &dyn HueBackend,
     name: &str,
@@ -179,6 +322,14 @@ pub(crate) fn dispatch(
         LIST_GROUPS_TOOL => Some(list_groups(backend, arguments)),
         GET_GROUP_TOOL => Some(get_group(backend, arguments)),
         LIST_SCENES_TOOL => Some(list_scenes(backend, arguments)),
+        LIST_SMART_SCENES_TOOL => Some(list_smart_scenes(backend, arguments)),
+        GET_SMART_SCENE_TOOL => Some(get_smart_scene(backend, arguments)),
+        LIST_BEHAVIOR_SCRIPTS_TOOL => Some(list_behavior_scripts(backend, arguments)),
+        GET_BEHAVIOR_SCRIPT_TOOL => Some(get_behavior_script(backend, arguments)),
+        LIST_BEHAVIOR_INSTANCES_TOOL => Some(list_behavior_instances(backend, arguments)),
+        GET_BEHAVIOR_INSTANCE_TOOL => Some(get_behavior_instance(backend, arguments)),
+        LIST_RESOURCES_TOOL => Some(list_resources(backend, arguments)),
+        GET_RESOURCE_TOOL => Some(get_resource(backend, arguments)),
         _ => None,
     }
 }
@@ -466,6 +617,278 @@ fn compact_scene(scene: &SceneResource) -> CompactScene {
         name: scene.metadata().name().to_owned(),
         group_id: scene.group().rid().as_str().to_owned(),
     }
+}
+
+fn list_smart_scenes(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
+    let map = object(arguments)?;
+    reject_unknown_fields(map, &["detail", "ids", "fresh", "max_age_ms"], "")?;
+    let detail = optional_bool_field(map, "detail")?.unwrap_or(false);
+    let ids = optional_ids(map)?;
+    let fresh = optional_bool_field(map, "fresh")?.unwrap_or(false);
+    let max_age_ms = optional_max_age_ms(map)?;
+    let (scenes, source, as_of, freshness, _transitions) = backend
+        .list_smart_scenes_fresh(fresh, max_age_ms)
+        .map_err(ToolFailure::hue)?
+        .into_parts();
+    let scenes = filter_by_ids(scenes, ids.as_deref(), |scene| scene.id().as_str())?;
+    if detail {
+        let body = serialize_payload(&SmartScenesPayload {
+            smart_scenes: &scenes,
+            source,
+            as_of: &as_of,
+        })?;
+        return Ok(attach_row_freshness(body, "smart_scenes", &freshness));
+    }
+    let rows = scenes.iter().map(compact_smart_scene).collect();
+    let body = serialize_payload(&CompactSmartScenesPayload {
+        smart_scenes: rows,
+        source,
+        as_of,
+    })?;
+    Ok(attach_row_freshness(body, "smart_scenes", &freshness))
+}
+
+fn compact_smart_scene(scene: &SmartSceneResource) -> CompactSmartScene {
+    CompactSmartScene {
+        id: scene.id().as_str().to_owned(),
+        name: scene.metadata().name().to_owned(),
+        group_id: scene.group().rid().as_str().to_owned(),
+        state: scene.state(),
+        transition_duration: scene.transition_duration(),
+        active_timeslot: scene.active_timeslot().map(|active| CompactActiveTimeslot {
+            timeslot_id: active.timeslot_id(),
+            weekday: active.weekday(),
+        }),
+    }
+}
+
+fn get_smart_scene(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
+    let map = object(arguments)?;
+    reject_unknown_fields(map, &["id", "fresh", "max_age_ms"], "")?;
+    let id = id_field(map)?;
+    let fresh = optional_bool_field(map, "fresh")?.unwrap_or(false);
+    let max_age_ms = optional_max_age_ms(map)?;
+    let (scene, source, as_of, freshness, _transitions) = backend
+        .get_smart_scene_fresh(&id, fresh, max_age_ms)
+        .map_err(ToolFailure::hue)?
+        .into_parts();
+    let body = serialize_payload(&SmartScenePayload {
+        smart_scene: &scene,
+        source,
+        as_of: &as_of,
+    })?;
+    Ok(attach_single_freshness(body, "smart_scene", &freshness))
+}
+
+fn list_behavior_scripts(
+    backend: &dyn HueBackend,
+    arguments: &Value,
+) -> Result<Value, ToolFailure> {
+    let map = object(arguments)?;
+    reject_unknown_fields(map, &["detail", "ids", "fresh", "max_age_ms"], "")?;
+    let detail = optional_bool_field(map, "detail")?.unwrap_or(false);
+    let ids = optional_ids(map)?;
+    let fresh = optional_bool_field(map, "fresh")?.unwrap_or(false);
+    let max_age_ms = optional_max_age_ms(map)?;
+    let (scripts, source, as_of, freshness, _transitions) = backend
+        .list_behavior_scripts_fresh(fresh, max_age_ms)
+        .map_err(ToolFailure::hue)?
+        .into_parts();
+    let scripts = filter_by_ids(scripts, ids.as_deref(), |script| script.id().as_str())?;
+    if detail {
+        let body = serialize_payload(&BehaviorScriptsPayload {
+            behavior_scripts: &scripts,
+            source,
+            as_of: &as_of,
+        })?;
+        return Ok(attach_row_freshness(body, "behavior_scripts", &freshness));
+    }
+    let rows = scripts.iter().map(compact_behavior_script).collect();
+    let body = serialize_payload(&CompactBehaviorScriptsPayload {
+        behavior_scripts: rows,
+        source,
+        as_of,
+    })?;
+    Ok(attach_row_freshness(body, "behavior_scripts", &freshness))
+}
+
+fn compact_behavior_script(script: &BehaviorScriptResource) -> CompactBehaviorScript {
+    CompactBehaviorScript {
+        id: script.id().as_str().to_owned(),
+        name: script.metadata().and_then(|metadata| metadata.name()).map(str::to_owned),
+        category: script
+            .metadata()
+            .and_then(|metadata| metadata.category())
+            .map(str::to_owned),
+        version: script.version().map(str::to_owned),
+        description: script.description().map(str::to_owned),
+    }
+}
+
+fn get_behavior_script(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
+    let map = object(arguments)?;
+    reject_unknown_fields(map, &["id", "fresh", "max_age_ms"], "")?;
+    let id = id_field(map)?;
+    let fresh = optional_bool_field(map, "fresh")?.unwrap_or(false);
+    let max_age_ms = optional_max_age_ms(map)?;
+    let (script, source, as_of, freshness, _transitions) = backend
+        .get_behavior_script_fresh(&id, fresh, max_age_ms)
+        .map_err(ToolFailure::hue)?
+        .into_parts();
+    let body = serialize_payload(&BehaviorScriptPayload {
+        behavior_script: &script,
+        source,
+        as_of: &as_of,
+    })?;
+    Ok(attach_single_freshness(body, "behavior_script", &freshness))
+}
+
+fn list_behavior_instances(
+    backend: &dyn HueBackend,
+    arguments: &Value,
+) -> Result<Value, ToolFailure> {
+    let map = object(arguments)?;
+    reject_unknown_fields(map, &["detail", "ids", "fresh", "max_age_ms"], "")?;
+    let detail = optional_bool_field(map, "detail")?.unwrap_or(false);
+    let ids = optional_ids(map)?;
+    let fresh = optional_bool_field(map, "fresh")?.unwrap_or(false);
+    let max_age_ms = optional_max_age_ms(map)?;
+    let (instances, source, as_of, freshness, _transitions) = backend
+        .list_behavior_instances_fresh(fresh, max_age_ms)
+        .map_err(ToolFailure::hue)?
+        .into_parts();
+    let instances = filter_by_ids(instances, ids.as_deref(), |instance| instance.id().as_str())?;
+    if detail {
+        let body = serialize_payload(&BehaviorInstancesPayload {
+            behavior_instances: &instances,
+            source,
+            as_of: &as_of,
+        })?;
+        return Ok(attach_row_freshness(body, "behavior_instances", &freshness));
+    }
+    let rows = instances.iter().map(compact_behavior_instance).collect();
+    let body = serialize_payload(&CompactBehaviorInstancesPayload {
+        behavior_instances: rows,
+        source,
+        as_of,
+    })?;
+    Ok(attach_row_freshness(body, "behavior_instances", &freshness))
+}
+
+fn compact_behavior_instance(instance: &BehaviorInstanceResource) -> CompactBehaviorInstance {
+    CompactBehaviorInstance {
+        id: instance.id().as_str().to_owned(),
+        name: instance
+            .metadata()
+            .and_then(|metadata| metadata.name())
+            .map(str::to_owned),
+        script_id: instance.script_id().map(|id| id.as_str().to_owned()),
+        enabled: instance.enabled(),
+        status: instance.status().map(str::to_owned),
+    }
+}
+
+fn get_behavior_instance(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
+    let map = object(arguments)?;
+    reject_unknown_fields(map, &["id", "fresh", "max_age_ms"], "")?;
+    let id = id_field(map)?;
+    let fresh = optional_bool_field(map, "fresh")?.unwrap_or(false);
+    let max_age_ms = optional_max_age_ms(map)?;
+    let (instance, source, as_of, freshness, _transitions) = backend
+        .get_behavior_instance_fresh(&id, fresh, max_age_ms)
+        .map_err(ToolFailure::hue)?
+        .into_parts();
+    let body = serialize_payload(&BehaviorInstancePayload {
+        behavior_instance: &instance,
+        source,
+        as_of: &as_of,
+    })?;
+    Ok(attach_single_freshness(body, "behavior_instance", &freshness))
+}
+
+fn required_diagnostic_type(
+    map: &Map<String, Value>,
+) -> Result<DiagnosticResourceType, ToolFailure> {
+    let value = required_field(map, "type", "")?;
+    let text = as_string(value, "type")?;
+    DiagnosticResourceType::parse(text).map_err(|error| {
+        ToolFailure::validation(format!("invalid argument type: {}", error.context()))
+    })
+}
+
+fn list_resources(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
+    let map = object(arguments)?;
+    reject_unknown_fields(
+        map,
+        &["type", "detail", "ids", "fresh", "max_age_ms"],
+        "",
+    )?;
+    let resource_type = required_diagnostic_type(map)?;
+    let detail = optional_bool_field(map, "detail")?.unwrap_or(false);
+    let ids = optional_ids(map)?;
+    let fresh = optional_bool_field(map, "fresh")?.unwrap_or(false);
+    let max_age_ms = optional_max_age_ms(map)?;
+    let (resources, source, as_of, freshness, _transitions) = backend
+        .list_resources_fresh(resource_type, fresh, max_age_ms)
+        .map_err(ToolFailure::hue)?
+        .into_parts();
+    let resources =
+        filter_by_ids(resources, ids.as_deref(), |resource| resource.id().as_str())?;
+    if detail {
+        let body = serialize_payload(&ResourcesPayload {
+            resources: &resources,
+            source,
+            as_of: &as_of,
+        })?;
+        return Ok(attach_row_freshness(body, "resources", &freshness));
+    }
+    let rows = resources.iter().map(compact_resource).collect();
+    let body = serialize_payload(&CompactResourcesPayload {
+        resources: rows,
+        source,
+        as_of,
+    })?;
+    Ok(attach_row_freshness(body, "resources", &freshness))
+}
+
+fn compact_resource(resource: &EventResource) -> CompactResource {
+    let name = resource
+        .field("metadata")
+        .and_then(Value::as_object)
+        .and_then(|metadata| metadata.get("name"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let owner_id = resource
+        .field("owner")
+        .and_then(Value::as_object)
+        .and_then(|owner| owner.get("rid"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    CompactResource {
+        id: resource.id().as_str().to_owned(),
+        resource_type: resource.resource_type().to_owned(),
+        name,
+        owner_id,
+    }
+}
+
+fn get_resource(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
+    let map = object(arguments)?;
+    reject_unknown_fields(map, &["type", "id", "fresh", "max_age_ms"], "")?;
+    let resource_type = required_diagnostic_type(map)?;
+    let id = id_field(map)?;
+    let fresh = optional_bool_field(map, "fresh")?.unwrap_or(false);
+    let max_age_ms = optional_max_age_ms(map)?;
+    let (resource, source, as_of, freshness, _transitions) = backend
+        .get_resource_fresh(resource_type, &id, fresh, max_age_ms)
+        .map_err(ToolFailure::hue)?
+        .into_parts();
+    let body = serialize_payload(&ResourcePayload {
+        resource: &resource,
+        source,
+        as_of: &as_of,
+    })?;
+    Ok(attach_single_freshness(body, "resource", &freshness))
 }
 
 fn derive_color_mode_from_value(value: &Value) -> Option<&'static str> {

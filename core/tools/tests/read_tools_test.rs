@@ -2,16 +2,19 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use hue_tools::{
-    BRIDGE_INFO_TOOL, GET_GROUP_TOOL, GET_LIGHT_TOOL, LIST_GROUPS_TOOL, LIST_LIGHTS_TOOL,
-    LIST_SCENES_TOOL, BrightnessAdjustment, Freshness, HueBackend, HueReadResult, HueReadSource,
-    HueResult,
-    HueWriteResult, SceneRecallResult, TargetSelector, TargetWrite, TargetWriteResult,
-    ToolDefinition, ToolOutcome, TransitionTiming, execute_tool, execute_tool_json,
-    tool_definitions,
+    BRIDGE_INFO_TOOL, GET_BEHAVIOR_INSTANCE_TOOL, GET_BEHAVIOR_SCRIPT_TOOL, GET_GROUP_TOOL,
+    GET_LIGHT_TOOL, GET_RESOURCE_TOOL, GET_SMART_SCENE_TOOL, LIST_BEHAVIOR_INSTANCES_TOOL,
+    LIST_BEHAVIOR_SCRIPTS_TOOL, LIST_GROUPS_TOOL, LIST_LIGHTS_TOOL, LIST_RESOURCES_TOOL,
+    LIST_SCENES_TOOL, LIST_SMART_SCENES_TOOL, BrightnessAdjustment, Freshness, HueBackend,
+    HueReadResult, HueReadSource, HueResult, HueWriteResult, SceneRecallResult, TargetSelector,
+    TargetWrite, TargetWriteResult, ToolDefinition, ToolOutcome, TransitionTiming, execute_tool,
+    execute_tool_json, tool_definitions,
 };
 use libhue::{
-    BridgeResource, GroupView, GroupedLightState, HueError, LightResource, LightState,
+    BehaviorInstanceResource, BehaviorScriptResource, BridgeResource, DiagnosticResourceType,
+    EventResource, GroupView, GroupedLightState, HueError, LightResource, LightState,
     MAX_RESOURCE_ID_LEN, MAX_TRANSITION_DURATION_MS, ResourceId, SceneRecall, SceneResource,
+    SmartSceneResource,
 };
 use serde_json::{Value, json};
 
@@ -24,6 +27,14 @@ struct FakeBackend {
     groups: HueResult<Vec<GroupView>>,
     group: HueResult<GroupView>,
     scenes: HueResult<Vec<SceneResource>>,
+    smart_scenes: HueResult<Vec<SmartSceneResource>>,
+    smart_scene: HueResult<SmartSceneResource>,
+    behavior_scripts: HueResult<Vec<BehaviorScriptResource>>,
+    behavior_script: HueResult<BehaviorScriptResource>,
+    behavior_instances: HueResult<Vec<BehaviorInstanceResource>>,
+    behavior_instance: HueResult<BehaviorInstanceResource>,
+    resources: HueResult<Vec<EventResource>>,
+    resource: HueResult<EventResource>,
     source: HueReadSource,
     as_of: String,
     freshness: BTreeMap<String, Freshness>,
@@ -41,6 +52,17 @@ impl FakeBackend {
             groups: Ok(vec![sample_group("room-1", "room")]),
             group: Ok(sample_group("room-1", "room")),
             scenes: Ok(vec![sample_scene("scene-1")]),
+            smart_scenes: Ok(vec![sample_smart_scene("smart-1")]),
+            smart_scene: Ok(sample_smart_scene("smart-1")),
+            behavior_scripts: Ok(vec![sample_behavior_script("script-1")]),
+            behavior_script: Ok(sample_behavior_script("script-1")),
+            behavior_instances: Ok(vec![sample_behavior_instance("instance-1")]),
+            behavior_instance: Ok(sample_behavior_instance("instance-1")),
+            resources: Ok(vec![
+                sample_device("device-1"),
+                sample_device_power("power-1"),
+            ]),
+            resource: Ok(sample_device("device-1")),
             source: HueReadSource::Cache,
             as_of: DEFAULT_AS_OF.to_owned(),
             freshness: BTreeMap::new(),
@@ -152,6 +174,156 @@ impl HueBackend for FakeBackend {
     fn list_scenes(&self) -> HueResult<HueReadResult<Vec<SceneResource>>> {
         self.record("list_scenes");
         self.read(self.scenes.clone())
+    }
+
+    fn list_smart_scenes(&self) -> HueResult<HueReadResult<Vec<SmartSceneResource>>> {
+        self.record("list_smart_scenes");
+        self.read(self.smart_scenes.clone())
+    }
+
+    fn list_smart_scenes_fresh(
+        &self,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<Vec<SmartSceneResource>>> {
+        *self.last_fresh.lock().expect("fresh lock") = Some((fresh, max_age_ms));
+        self.list_smart_scenes()
+    }
+
+    fn get_smart_scene(
+        &self,
+        id: &ResourceId,
+    ) -> HueResult<HueReadResult<SmartSceneResource>> {
+        self.record(format!("get_smart_scene:{}", id.as_str()));
+        self.read(self.smart_scene.clone())
+    }
+
+    fn get_smart_scene_fresh(
+        &self,
+        id: &ResourceId,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<SmartSceneResource>> {
+        *self.last_fresh.lock().expect("fresh lock") = Some((fresh, max_age_ms));
+        self.get_smart_scene(id)
+    }
+
+    fn list_behavior_scripts(
+        &self,
+    ) -> HueResult<HueReadResult<Vec<BehaviorScriptResource>>> {
+        self.record("list_behavior_scripts");
+        self.read(self.behavior_scripts.clone())
+    }
+
+    fn list_behavior_scripts_fresh(
+        &self,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<Vec<BehaviorScriptResource>>> {
+        *self.last_fresh.lock().expect("fresh lock") = Some((fresh, max_age_ms));
+        self.list_behavior_scripts()
+    }
+
+    fn get_behavior_script(
+        &self,
+        id: &ResourceId,
+    ) -> HueResult<HueReadResult<BehaviorScriptResource>> {
+        self.record(format!("get_behavior_script:{}", id.as_str()));
+        self.read(self.behavior_script.clone())
+    }
+
+    fn get_behavior_script_fresh(
+        &self,
+        id: &ResourceId,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<BehaviorScriptResource>> {
+        *self.last_fresh.lock().expect("fresh lock") = Some((fresh, max_age_ms));
+        self.get_behavior_script(id)
+    }
+
+    fn list_behavior_instances(
+        &self,
+    ) -> HueResult<HueReadResult<Vec<BehaviorInstanceResource>>> {
+        self.record("list_behavior_instances");
+        self.read(self.behavior_instances.clone())
+    }
+
+    fn list_behavior_instances_fresh(
+        &self,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<Vec<BehaviorInstanceResource>>> {
+        *self.last_fresh.lock().expect("fresh lock") = Some((fresh, max_age_ms));
+        self.list_behavior_instances()
+    }
+
+    fn get_behavior_instance(
+        &self,
+        id: &ResourceId,
+    ) -> HueResult<HueReadResult<BehaviorInstanceResource>> {
+        self.record(format!("get_behavior_instance:{}", id.as_str()));
+        self.read(self.behavior_instance.clone())
+    }
+
+    fn get_behavior_instance_fresh(
+        &self,
+        id: &ResourceId,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<BehaviorInstanceResource>> {
+        *self.last_fresh.lock().expect("fresh lock") = Some((fresh, max_age_ms));
+        self.get_behavior_instance(id)
+    }
+
+    fn list_resources(
+        &self,
+        resource_type: DiagnosticResourceType,
+    ) -> HueResult<HueReadResult<Vec<EventResource>>> {
+        self.record(format!("list_resources:{}", resource_type.as_str()));
+        let value = match &self.resources {
+            Ok(resources) => Ok(resources
+                .iter()
+                .filter(|resource| resource.resource_type() == resource_type.as_str())
+                .cloned()
+                .collect()),
+            Err(error) => Err(error.clone()),
+        };
+        self.read(value)
+    }
+
+    fn list_resources_fresh(
+        &self,
+        resource_type: DiagnosticResourceType,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<Vec<EventResource>>> {
+        *self.last_fresh.lock().expect("fresh lock") = Some((fresh, max_age_ms));
+        self.list_resources(resource_type)
+    }
+
+    fn get_resource(
+        &self,
+        resource_type: DiagnosticResourceType,
+        id: &ResourceId,
+    ) -> HueResult<HueReadResult<EventResource>> {
+        self.record(format!(
+            "get_resource:{}:{}",
+            resource_type.as_str(),
+            id.as_str()
+        ));
+        self.read(self.resource.clone())
+    }
+
+    fn get_resource_fresh(
+        &self,
+        resource_type: DiagnosticResourceType,
+        id: &ResourceId,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<EventResource>> {
+        *self.last_fresh.lock().expect("fresh lock") = Some((fresh, max_age_ms));
+        self.get_resource(resource_type, id)
     }
 
     fn set_light(
@@ -306,13 +478,105 @@ fn sample_scene(id: &str) -> SceneResource {
     .expect("scene fixture")
 }
 
-const READ_TOOL_NAMES: [&str; 6] = [
+fn sample_smart_scene(id: &str) -> SmartSceneResource {
+    serde_json::from_value(json!({
+        "id": id,
+        "type": "smart_scene",
+        "id_v1": "/smart_scenes/1",
+        "metadata": {"name": format!("Smart {id}")},
+        "group": {"rid": "room-1", "rtype": "room"},
+        "week_timeslots": [{
+            "recurrence": ["monday"],
+            "timeslots": [{
+                "start_time": {"kind": "time", "time": {"hour": 7, "minute": 30}},
+                "target": {"rid": "scene-1", "rtype": "scene"}
+            }]
+        }],
+        "transition_duration": 300000,
+        "state": "active",
+        "active_timeslot": {"timeslot_id": 1, "weekday": "monday"}
+    }))
+    .expect("smart scene fixture")
+}
+
+fn sample_behavior_script(id: &str) -> BehaviorScriptResource {
+    serde_json::from_value(json!({
+        "id": id,
+        "type": "behavior_script",
+        "id_v1": "/behavior_scripts/1",
+        "metadata": {"name": "Slow ramp", "category": "automation"},
+        "description": "Fades lights slowly",
+        "version": "1.0.0",
+        "configuration_schema": {
+            "type": "object",
+            "properties": {"duration": {"type": "integer"}},
+            "required": ["duration"],
+            "additionalProperties": false
+        },
+        "state_schema": {"type": "object"},
+        "trigger_schema": {"type": "object"}
+    }))
+    .expect("behavior script fixture")
+}
+
+fn sample_behavior_instance(id: &str) -> BehaviorInstanceResource {
+    serde_json::from_value(json!({
+        "id": id,
+        "type": "behavior_instance",
+        "id_v1": "/behavior_instances/1",
+        "script_id": "script-1",
+        "enabled": true,
+        "configuration": {"duration": 60000},
+        "metadata": {"name": "Ramp instance"},
+        "state": {"status": "running"},
+        "status": "running",
+        "dependees": [{"rid": "light-1", "rtype": "light"}]
+    }))
+    .expect("behavior instance fixture")
+}
+
+fn sample_device(id: &str) -> EventResource {
+    serde_json::from_value(json!({
+        "id": id,
+        "type": "device",
+        "id_v1": "/devices/1",
+        "metadata": {"name": "Desk Lamp", "archetype": "desk_lamp"},
+        "product_data": {
+            "model_id": "LCT001",
+            "product_name": "Hue color lamp",
+            "manufacturer_name": "Signify"
+        },
+        "owner": {"rid": "bridge-1", "rtype": "bridge"}
+    }))
+    .expect("device fixture")
+}
+
+fn sample_device_power(id: &str) -> EventResource {
+    serde_json::from_value(json!({
+        "id": id,
+        "type": "device_power",
+        "id_v1": "/devices/1/power",
+        "owner": {"rid": "device-1", "rtype": "device"},
+        "power_state": {"battery_level": 87.0, "battery_state": "normal"}
+    }))
+    .expect("device power fixture")
+}
+
+const READ_TOOL_NAMES: [&str; 14] = [
     BRIDGE_INFO_TOOL,
     LIST_LIGHTS_TOOL,
     GET_LIGHT_TOOL,
     LIST_GROUPS_TOOL,
     GET_GROUP_TOOL,
     LIST_SCENES_TOOL,
+    LIST_SMART_SCENES_TOOL,
+    GET_SMART_SCENE_TOOL,
+    LIST_BEHAVIOR_SCRIPTS_TOOL,
+    GET_BEHAVIOR_SCRIPT_TOOL,
+    LIST_BEHAVIOR_INSTANCES_TOOL,
+    GET_BEHAVIOR_INSTANCE_TOOL,
+    LIST_RESOURCES_TOOL,
+    GET_RESOURCE_TOOL,
 ];
 
 fn read_tool_definitions() -> Vec<ToolDefinition> {
@@ -394,7 +658,7 @@ fn compact_light_json(id: &str) -> Value {
 }
 
 #[test]
-fn tool_definitions_expose_six_read_tool_contracts() {
+fn tool_definitions_expose_fourteen_read_tool_contracts() {
     let definitions = read_tool_definitions();
     let names: Vec<&str> = definitions.iter().map(ToolDefinition::name).collect();
     assert_eq!(
@@ -406,6 +670,14 @@ fn tool_definitions_expose_six_read_tool_contracts() {
             LIST_GROUPS_TOOL,
             GET_GROUP_TOOL,
             LIST_SCENES_TOOL,
+            LIST_SMART_SCENES_TOOL,
+            GET_SMART_SCENE_TOOL,
+            LIST_BEHAVIOR_SCRIPTS_TOOL,
+            GET_BEHAVIOR_SCRIPT_TOOL,
+            LIST_BEHAVIOR_INSTANCES_TOOL,
+            GET_BEHAVIOR_INSTANCE_TOOL,
+            LIST_RESOURCES_TOOL,
+            GET_RESOURCE_TOOL,
         ]
     );
     for definition in &definitions {
@@ -450,7 +722,11 @@ fn tool_definitions_match_argument_requirements() {
                 assert_eq!(properties["max_age_ms"]["type"], "integer");
                 assert!(parameters.get("required").is_none());
             }
-            LIST_GROUPS_TOOL | LIST_SCENES_TOOL => {
+            LIST_GROUPS_TOOL
+            | LIST_SCENES_TOOL
+            | LIST_SMART_SCENES_TOOL
+            | LIST_BEHAVIOR_SCRIPTS_TOOL
+            | LIST_BEHAVIOR_INSTANCES_TOOL => {
                 assert_eq!(properties.len(), 4);
                 assert_eq!(properties["detail"]["type"], "boolean");
                 assert_eq!(properties["ids"]["type"], "array");
@@ -458,7 +734,11 @@ fn tool_definitions_match_argument_requirements() {
                 assert_eq!(properties["max_age_ms"]["type"], "integer");
                 assert!(parameters.get("required").is_none());
             }
-            GET_LIGHT_TOOL | GET_GROUP_TOOL => {
+            GET_LIGHT_TOOL
+            | GET_GROUP_TOOL
+            | GET_SMART_SCENE_TOOL
+            | GET_BEHAVIOR_SCRIPT_TOOL
+            | GET_BEHAVIOR_INSTANCE_TOOL => {
                 assert_eq!(properties.len(), 3);
                 let id = &properties["id"];
                 assert_eq!(id["type"], "string");
@@ -470,6 +750,43 @@ fn tool_definitions_match_argument_requirements() {
                 assert_eq!(properties["max_age_ms"]["minimum"], json!(0));
                 assert_eq!(properties["max_age_ms"]["maximum"], json!(u32::MAX));
                 assert_eq!(parameters["required"], json!(["id"]));
+            }
+            LIST_RESOURCES_TOOL => {
+                assert_eq!(properties.len(), 5);
+                assert_eq!(
+                    properties["type"]["enum"],
+                    json!([
+                        "device",
+                        "zigbee_connectivity",
+                        "device_power",
+                        "device_software_update",
+                    ])
+                );
+                assert_eq!(properties["detail"]["type"], "boolean");
+                assert_eq!(properties["ids"]["type"], "array");
+                assert_eq!(properties["fresh"]["type"], "boolean");
+                assert_eq!(properties["max_age_ms"]["type"], "integer");
+                assert_eq!(parameters["required"], json!(["type"]));
+            }
+            GET_RESOURCE_TOOL => {
+                assert_eq!(properties.len(), 4);
+                assert_eq!(
+                    properties["type"]["enum"],
+                    json!([
+                        "device",
+                        "zigbee_connectivity",
+                        "device_power",
+                        "device_software_update",
+                    ])
+                );
+                let id = &properties["id"];
+                assert_eq!(id["type"], "string");
+                assert_eq!(id["minLength"], 1);
+                assert_eq!(id["maxLength"], MAX_RESOURCE_ID_LEN);
+                assert_eq!(id["pattern"], "^[A-Za-z0-9_-]+$");
+                assert_eq!(properties["fresh"]["type"], "boolean");
+                assert_eq!(properties["max_age_ms"]["type"], "integer");
+                assert_eq!(parameters["required"], json!(["type", "id"]));
             }
             other => panic!("unexpected read tool: {other}"),
         }
@@ -1108,6 +1425,10 @@ fn list_tools_return_empty_arrays_with_freshness_metadata() {
     backend.lights = Ok(Vec::new());
     backend.groups = Ok(Vec::new());
     backend.scenes = Ok(Vec::new());
+    backend.smart_scenes = Ok(Vec::new());
+    backend.behavior_scripts = Ok(Vec::new());
+    backend.behavior_instances = Ok(Vec::new());
+    backend.resources = Ok(Vec::new());
     assert_eq!(
         outcome_json(&execute_tool(&backend, LIST_LIGHTS_TOOL, &json!({}))),
         cache_result(json!({"lights": []}))
@@ -1119,6 +1440,26 @@ fn list_tools_return_empty_arrays_with_freshness_metadata() {
     assert_eq!(
         outcome_json(&execute_tool(&backend, LIST_SCENES_TOOL, &json!({}))),
         cache_result(json!({"scenes": []}))
+    );
+    assert_eq!(
+        outcome_json(&execute_tool(&backend, LIST_SMART_SCENES_TOOL, &json!({}))),
+        cache_result(json!({"smart_scenes": []}))
+    );
+    assert_eq!(
+        outcome_json(&execute_tool(&backend, LIST_BEHAVIOR_SCRIPTS_TOOL, &json!({}))),
+        cache_result(json!({"behavior_scripts": []}))
+    );
+    assert_eq!(
+        outcome_json(&execute_tool(&backend, LIST_BEHAVIOR_INSTANCES_TOOL, &json!({}))),
+        cache_result(json!({"behavior_instances": []}))
+    );
+    assert_eq!(
+        outcome_json(&execute_tool(
+            &backend,
+            LIST_RESOURCES_TOOL,
+            &json!({"type": "device"}),
+        )),
+        cache_result(json!({"resources": []}))
     );
 }
 
@@ -1166,6 +1507,46 @@ fn get_read_tools_forward_freshness_controls_and_reject_unknown_ones() {
             json!({"fresh": false}),
             (false, None),
         ),
+        (
+            LIST_SMART_SCENES_TOOL,
+            json!({"fresh": true}),
+            (true, None),
+        ),
+        (
+            GET_SMART_SCENE_TOOL,
+            json!({"id": "smart-1", "max_age_ms": 750}),
+            (false, Some(750)),
+        ),
+        (
+            LIST_BEHAVIOR_SCRIPTS_TOOL,
+            json!({"fresh": true, "max_age_ms": 100}),
+            (true, Some(100)),
+        ),
+        (
+            GET_BEHAVIOR_SCRIPT_TOOL,
+            json!({"id": "script-1", "fresh": false}),
+            (false, None),
+        ),
+        (
+            LIST_BEHAVIOR_INSTANCES_TOOL,
+            json!({"max_age_ms": 0}),
+            (false, Some(0)),
+        ),
+        (
+            GET_BEHAVIOR_INSTANCE_TOOL,
+            json!({"id": "instance-1", "fresh": true}),
+            (true, None),
+        ),
+        (
+            LIST_RESOURCES_TOOL,
+            json!({"type": "device", "fresh": true, "max_age_ms": 250}),
+            (true, Some(250)),
+        ),
+        (
+            GET_RESOURCE_TOOL,
+            json!({"type": "device", "id": "device-1", "fresh": false}),
+            (false, None),
+        ),
     ] {
         let outcome = execute_tool(&backend, tool, &args);
         assert_success(&outcome);
@@ -1194,6 +1575,17 @@ fn read_tools_report_live_source_and_as_of_metadata() {
         (LIST_GROUPS_TOOL, json!({})),
         (GET_GROUP_TOOL, json!({"id": "room-1"})),
         (LIST_SCENES_TOOL, json!({})),
+        (LIST_SMART_SCENES_TOOL, json!({})),
+        (GET_SMART_SCENE_TOOL, json!({"id": "smart-1"})),
+        (LIST_BEHAVIOR_SCRIPTS_TOOL, json!({})),
+        (GET_BEHAVIOR_SCRIPT_TOOL, json!({"id": "script-1"})),
+        (LIST_BEHAVIOR_INSTANCES_TOOL, json!({})),
+        (GET_BEHAVIOR_INSTANCE_TOOL, json!({"id": "instance-1"})),
+        (LIST_RESOURCES_TOOL, json!({"type": "device"})),
+        (
+            GET_RESOURCE_TOOL,
+            json!({"type": "device", "id": "device-1"}),
+        ),
     ] {
         let value = assert_success(&execute_tool(&backend, tool, &arguments));
         assert_eq!(value["result"]["source"], "live", "{tool}");
@@ -1273,6 +1665,18 @@ fn read_tools_map_backend_errors_to_stable_envelopes() {
     backend.groups = Err(HueError::tls("certificate fingerprint mismatch"));
     backend.group = Err(HueError::protocol("unexpected response"));
     backend.scenes = Err(HueError::http("bridge rejected the request"));
+    backend.smart_scenes = Err(HueError::http("smart scenes rejected"));
+    backend.smart_scene = Err(HueError::not_found("smart scene smart-1 was not found"));
+    backend.behavior_scripts = Err(HueError::http("scripts rejected"));
+    backend.behavior_script = Err(HueError::not_found(
+        "behavior script script-1 was not found",
+    ));
+    backend.behavior_instances = Err(HueError::http("instances rejected"));
+    backend.behavior_instance = Err(HueError::not_found(
+        "behavior instance instance-1 was not found",
+    ));
+    backend.resources = Err(HueError::http("resources rejected"));
+    backend.resource = Err(HueError::not_found("device device-1 was not found"));
     assert_error(
         &execute_tool(&backend, BRIDGE_INFO_TOOL, &json!({})),
         "not_found",
@@ -1302,6 +1706,58 @@ fn read_tools_map_backend_errors_to_stable_envelopes() {
         &execute_tool(&backend, LIST_SCENES_TOOL, &json!({})),
         "http",
         "bridge rejected the request",
+    );
+    assert_error(
+        &execute_tool(&backend, LIST_SMART_SCENES_TOOL, &json!({})),
+        "http",
+        "smart scenes rejected",
+    );
+    assert_error(
+        &execute_tool(&backend, GET_SMART_SCENE_TOOL, &json!({"id": "smart-1"})),
+        "not_found",
+        "smart scene smart-1 was not found",
+    );
+    assert_error(
+        &execute_tool(&backend, LIST_BEHAVIOR_SCRIPTS_TOOL, &json!({})),
+        "http",
+        "scripts rejected",
+    );
+    assert_error(
+        &execute_tool(&backend, GET_BEHAVIOR_SCRIPT_TOOL, &json!({"id": "script-1"})),
+        "not_found",
+        "behavior script script-1 was not found",
+    );
+    assert_error(
+        &execute_tool(&backend, LIST_BEHAVIOR_INSTANCES_TOOL, &json!({})),
+        "http",
+        "instances rejected",
+    );
+    assert_error(
+        &execute_tool(
+            &backend,
+            GET_BEHAVIOR_INSTANCE_TOOL,
+            &json!({"id": "instance-1"}),
+        ),
+        "not_found",
+        "behavior instance instance-1 was not found",
+    );
+    assert_error(
+        &execute_tool(
+            &backend,
+            LIST_RESOURCES_TOOL,
+            &json!({"type": "device"}),
+        ),
+        "http",
+        "resources rejected",
+    );
+    assert_error(
+        &execute_tool(
+            &backend,
+            GET_RESOURCE_TOOL,
+            &json!({"type": "device", "id": "device-1"}),
+        ),
+        "not_found",
+        "device device-1 was not found",
     );
 }
 
@@ -1385,4 +1841,438 @@ fn malformed_values_produce_error_envelopes_without_panicking() {
         assert!(outcome_json(&outcome).is_object());
     }
     assert!(backend.calls().is_empty());
+}
+
+#[test]
+fn list_smart_scenes_returns_compact_rows_and_detail_resources() {
+    let backend = FakeBackend::new();
+    let compact = assert_success(&execute_tool(
+        &backend,
+        LIST_SMART_SCENES_TOOL,
+        &json!({}),
+    ));
+    assert_eq!(
+        compact,
+        cache_result(json!({
+            "smart_scenes": [{
+                "id": "smart-1",
+                "name": "Smart smart-1",
+                "group_id": "room-1",
+                "state": "active",
+                "transition_duration": 300000,
+                "active_timeslot": {"timeslot_id": 1, "weekday": "monday"}
+            }]
+        }))
+    );
+    assert_no_nulls(&compact);
+    let detail = assert_success(&execute_tool(
+        &backend,
+        LIST_SMART_SCENES_TOOL,
+        &json!({"detail": true, "ids": ["smart-1"]}),
+    ));
+    assert_eq!(
+        detail,
+        cache_result(json!({
+            "smart_scenes": [serde_json::to_value(sample_smart_scene("smart-1")).expect("smart scene json")],
+        }))
+    );
+    assert_eq!(
+        detail["result"]["smart_scenes"][0]["week_timeslots"][0]["timeslots"][0]["start_time"]["kind"],
+        "time"
+    );
+    let single = assert_success(&execute_tool(
+        &backend,
+        GET_SMART_SCENE_TOOL,
+        &json!({"id": "smart-1"}),
+    ));
+    assert_eq!(
+        single,
+        cache_result(json!({
+            "smart_scene": serde_json::to_value(sample_smart_scene("smart-1")).expect("smart scene json"),
+        }))
+    );
+    assert_eq!(backend.calls(), vec!["list_smart_scenes", "list_smart_scenes", "get_smart_scene:smart-1"]);
+}
+
+#[test]
+fn list_behavior_scripts_returns_compact_rows_and_detail_resources() {
+    let backend = FakeBackend::new();
+    let compact = assert_success(&execute_tool(
+        &backend,
+        LIST_BEHAVIOR_SCRIPTS_TOOL,
+        &json!({}),
+    ));
+    assert_eq!(
+        compact,
+        cache_result(json!({
+            "behavior_scripts": [{
+                "id": "script-1",
+                "name": "Slow ramp",
+                "category": "automation",
+                "version": "1.0.0",
+                "description": "Fades lights slowly"
+            }]
+        }))
+    );
+    let detail = assert_success(&execute_tool(
+        &backend,
+        LIST_BEHAVIOR_SCRIPTS_TOOL,
+        &json!({"detail": true}),
+    ));
+    assert_eq!(
+        detail,
+        cache_result(json!({
+            "behavior_scripts": [serde_json::to_value(sample_behavior_script("script-1")).expect("script json")],
+        }))
+    );
+    assert_eq!(
+        detail["result"]["behavior_scripts"][0]["configuration_schema"]["required"],
+        json!(["duration"])
+    );
+    let single = assert_success(&execute_tool(
+        &backend,
+        GET_BEHAVIOR_SCRIPT_TOOL,
+        &json!({"id": "script-1"}),
+    ));
+    assert_eq!(
+        single,
+        cache_result(json!({
+            "behavior_script": serde_json::to_value(sample_behavior_script("script-1")).expect("script json"),
+        }))
+    );
+}
+
+#[test]
+fn list_behavior_instances_returns_compact_rows_and_detail_resources() {
+    let backend = FakeBackend::new();
+    let compact = assert_success(&execute_tool(
+        &backend,
+        LIST_BEHAVIOR_INSTANCES_TOOL,
+        &json!({}),
+    ));
+    assert_eq!(
+        compact,
+        cache_result(json!({
+            "behavior_instances": [{
+                "id": "instance-1",
+                "name": "Ramp instance",
+                "script_id": "script-1",
+                "enabled": true,
+                "status": "running"
+            }]
+        }))
+    );
+    assert_no_nulls(&compact);
+    let detail = assert_success(&execute_tool(
+        &backend,
+        LIST_BEHAVIOR_INSTANCES_TOOL,
+        &json!({"detail": true}),
+    ));
+    assert_eq!(
+        detail,
+        cache_result(json!({
+            "behavior_instances": [serde_json::to_value(sample_behavior_instance("instance-1")).expect("instance json")],
+        }))
+    );
+    assert_eq!(
+        detail["result"]["behavior_instances"][0]["configuration"]["duration"],
+        60000
+    );
+    let single = assert_success(&execute_tool(
+        &backend,
+        GET_BEHAVIOR_INSTANCE_TOOL,
+        &json!({"id": "instance-1"}),
+    ));
+    assert_eq!(
+        single,
+        cache_result(json!({
+            "behavior_instance": serde_json::to_value(sample_behavior_instance("instance-1")).expect("instance json"),
+        }))
+    );
+}
+
+#[test]
+fn list_and_get_resources_filter_allowlisted_type_and_support_detail() {
+    let backend = FakeBackend::new();
+    let devices = assert_success(&execute_tool(
+        &backend,
+        LIST_RESOURCES_TOOL,
+        &json!({"type": "device"}),
+    ));
+    assert_eq!(
+        devices,
+        cache_result(json!({
+            "resources": [{
+                "id": "device-1",
+                "type": "device",
+                "name": "Desk Lamp",
+                "owner_id": "bridge-1"
+            }]
+        }))
+    );
+    let power = assert_success(&execute_tool(
+        &backend,
+        LIST_RESOURCES_TOOL,
+        &json!({"type": "device_power"}),
+    ));
+    assert_eq!(
+        power,
+        cache_result(json!({
+            "resources": [{
+                "id": "power-1",
+                "type": "device_power",
+                "owner_id": "device-1"
+            }]
+        }))
+    );
+    assert_no_nulls(&power);
+    let detail = assert_success(&execute_tool(
+        &backend,
+        LIST_RESOURCES_TOOL,
+        &json!({"type": "device", "detail": true, "ids": ["device-1"]}),
+    ));
+    assert_eq!(
+        detail,
+        cache_result(json!({
+            "resources": [serde_json::to_value(sample_device("device-1")).expect("device json")],
+        }))
+    );
+    assert_eq!(
+        detail["result"]["resources"][0]["product_data"]["product_name"],
+        "Hue color lamp"
+    );
+    let single = assert_success(&execute_tool(
+        &backend,
+        GET_RESOURCE_TOOL,
+        &json!({"type": "device", "id": "device-1"}),
+    ));
+    assert_eq!(
+        single,
+        cache_result(json!({
+            "resource": serde_json::to_value(sample_device("device-1")).expect("device json"),
+        }))
+    );
+    assert_eq!(
+        backend.calls(),
+        vec![
+            "list_resources:device",
+            "list_resources:device_power",
+            "list_resources:device",
+            "get_resource:device:device-1"
+        ]
+    );
+}
+
+#[test]
+fn new_list_tools_validate_ids_and_filter_rows() {
+    let backend = FakeBackend::new();
+    for (tool, arguments) in [
+        (LIST_SMART_SCENES_TOOL, json!({"ids": ["smart-1"]})),
+        (LIST_BEHAVIOR_SCRIPTS_TOOL, json!({"ids": ["script-1"]})),
+        (LIST_BEHAVIOR_INSTANCES_TOOL, json!({"ids": ["instance-1"]})),
+        (
+            LIST_RESOURCES_TOOL,
+            json!({"type": "device", "ids": ["device-1"]}),
+        ),
+    ] {
+        assert_success(&execute_tool(&backend, tool, &arguments));
+    }
+    for (tool, arguments, forbidden) in [
+        (
+            LIST_SMART_SCENES_TOOL,
+            json!({"ids": ["smart-missing"]}),
+            "smart-missing",
+        ),
+        (
+            LIST_BEHAVIOR_SCRIPTS_TOOL,
+            json!({"ids": ["script-missing"]}),
+            "script-missing",
+        ),
+        (
+            LIST_BEHAVIOR_INSTANCES_TOOL,
+            json!({"ids": ["instance-missing"]}),
+            "instance-missing",
+        ),
+        (
+            LIST_RESOURCES_TOOL,
+            json!({"type": "device", "ids": ["device-missing"]}),
+            "device-missing",
+        ),
+        (
+            LIST_BEHAVIOR_INSTANCES_TOOL,
+            json!({"ids": ["instance-1", "instance-1"]}),
+            "instance-1",
+        ),
+    ] {
+        let outcome = execute_tool(&backend, tool, &arguments);
+        assert_eq!(outcome.error_category(), Some("validation"));
+        assert!(!outcome.content().contains(forbidden));
+    }
+    assert_error(
+        &execute_tool(&backend, LIST_SMART_SCENES_TOOL, &json!({"ids": []})),
+        "validation",
+        "argument ids must not be empty",
+    );
+}
+
+#[test]
+fn resource_tools_reject_types_outside_allowlist_without_echoing_values() {
+    let allowed = "diagnostic resource type must be one of device, zigbee_connectivity, device_power, device_software_update";
+    for tool in [LIST_RESOURCES_TOOL, GET_RESOURCE_TOOL] {
+        let mut missing_type_cases = vec![json!({})];
+        if tool == GET_RESOURCE_TOOL {
+            missing_type_cases.push(json!({"id": "device-1"}));
+        }
+        for arguments in missing_type_cases {
+            let backend = FakeBackend::new();
+            let outcome = execute_tool(&backend, tool, &arguments);
+            assert_error(
+                &outcome,
+                "validation",
+                "missing required argument: type",
+            );
+            assert!(backend.calls().is_empty());
+        }
+        for bad_type in [json!("light"), json!("bridge"), json!("secret-device-type")] {
+            let backend = FakeBackend::new();
+            let mut arguments = json!({"type": bad_type});
+            if tool == GET_RESOURCE_TOOL {
+                arguments["id"] = json!("device-1");
+            }
+            let outcome = execute_tool(&backend, tool, &arguments);
+            assert_error(
+                &outcome,
+                "validation",
+                &format!("invalid argument type: {allowed}"),
+            );
+            assert!(!outcome.content().contains("secret-device-type"));
+            assert!(backend.calls().is_empty());
+        }
+        let backend = FakeBackend::new();
+        let mut arguments = json!({"type": 7});
+        if tool == GET_RESOURCE_TOOL {
+            arguments["id"] = json!("device-1");
+        }
+        let outcome = execute_tool(&backend, tool, &arguments);
+        assert_error(&outcome, "validation", "argument type must be a string");
+        assert!(backend.calls().is_empty());
+    }
+    let backend = FakeBackend::new();
+    let outcome = execute_tool(
+        &backend,
+        GET_RESOURCE_TOOL,
+        &json!({"type": "device"}),
+    );
+    assert_error(&outcome, "validation", "missing required argument: id");
+    assert!(backend.calls().is_empty());
+    let outcome = execute_tool(
+        &backend,
+        GET_RESOURCE_TOOL,
+        &json!({"type": "device", "id": "secret id with spaces"}),
+    );
+    assert_eq!(outcome.error_category(), Some("validation"));
+    assert!(!outcome.content().contains("secret id with spaces"));
+    assert!(backend.calls().is_empty());
+}
+
+#[test]
+fn new_read_rows_and_singles_carry_freshness_metadata() {
+    let mut backend = FakeBackend::new();
+    backend.freshness.insert(
+        "smart-1".to_owned(),
+        Freshness::new(HueReadSource::Cache, "2026-12-27T01:00:00.000Z", false),
+    );
+    backend.freshness.insert(
+        "script-1".to_owned(),
+        Freshness::new(HueReadSource::Cache, "2026-12-27T01:00:01.000Z", true),
+    );
+    backend.freshness.insert(
+        "instance-1".to_owned(),
+        Freshness::new(HueReadSource::Cache, "2026-12-27T01:00:02.000Z", false),
+    );
+    backend.freshness.insert(
+        "device-1".to_owned(),
+        Freshness::new(HueReadSource::Cache, "2026-12-27T01:00:03.000Z", true),
+    );
+    for (tool, arguments, key, stale, as_of) in [
+        (
+            LIST_SMART_SCENES_TOOL,
+            json!({}),
+            "smart_scenes",
+            false,
+            "2026-12-27T01:00:00.000Z",
+        ),
+        (
+            LIST_BEHAVIOR_SCRIPTS_TOOL,
+            json!({}),
+            "behavior_scripts",
+            true,
+            "2026-12-27T01:00:01.000Z",
+        ),
+        (
+            LIST_BEHAVIOR_INSTANCES_TOOL,
+            json!({}),
+            "behavior_instances",
+            false,
+            "2026-12-27T01:00:02.000Z",
+        ),
+        (
+            LIST_RESOURCES_TOOL,
+            json!({"type": "device"}),
+            "resources",
+            true,
+            "2026-12-27T01:00:03.000Z",
+        ),
+    ] {
+        let value = assert_success(&execute_tool(&backend, tool, &arguments));
+        let row = &value["result"][key][0];
+        assert_eq!(row["source"], "cache", "{tool}");
+        assert_eq!(row["as_of"], as_of, "{tool}");
+        assert_eq!(row["stale"], stale, "{tool}");
+    }
+    for (tool, arguments, key, id, stale, as_of) in [
+        (
+            GET_SMART_SCENE_TOOL,
+            json!({"id": "smart-1"}),
+            "smart_scene",
+            "smart-1",
+            false,
+            "2026-12-27T01:00:00.000Z",
+        ),
+        (
+            GET_BEHAVIOR_SCRIPT_TOOL,
+            json!({"id": "script-1"}),
+            "behavior_script",
+            "script-1",
+            true,
+            "2026-12-27T01:00:01.000Z",
+        ),
+        (
+            GET_BEHAVIOR_INSTANCE_TOOL,
+            json!({"id": "instance-1"}),
+            "behavior_instance",
+            "instance-1",
+            false,
+            "2026-12-27T01:00:02.000Z",
+        ),
+        (
+            GET_RESOURCE_TOOL,
+            json!({"type": "device", "id": "device-1"}),
+            "resource",
+            "device-1",
+            true,
+            "2026-12-27T01:00:03.000Z",
+        ),
+    ] {
+        let mut single = FakeBackend::new();
+        single.freshness.clear();
+        single.freshness.insert(
+            id.to_owned(),
+            Freshness::new(HueReadSource::Cache, as_of, stale),
+        );
+        let value = assert_success(&execute_tool(&single, tool, &arguments));
+        assert_eq!(value["result"][key]["source"], "cache", "{tool}");
+        assert_eq!(value["result"][key]["as_of"], as_of, "{tool}");
+        assert_eq!(value["result"][key]["stale"], stale, "{tool}");
+    }
 }

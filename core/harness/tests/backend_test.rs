@@ -21,8 +21,8 @@ use libhue::state::{
     XyColor,
 };
 use libhue::{
-    BridgeEndpoint, BridgeTrustConfig, ErrorCategory, GroupedLightState, HueClientOptions,
-    HttpTimeouts, LightState, ResourceId, ResourceType, RetryPolicy, SceneRecall,
+    BridgeEndpoint, BridgeTrustConfig, DiagnosticResourceType, ErrorCategory, GroupedLightState,
+    HueClientOptions, HttpTimeouts, LightState, ResourceId, ResourceType, RetryPolicy, SceneRecall,
 };
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -563,6 +563,100 @@ fn scene_json() -> Value {
         "group": {"rid": "room-1", "rtype": "room"},
         "metadata": {"name": "Relax", "archetype": "relax"}
     })
+}
+
+fn smart_scene_json(id: &str, name: &str, state: &str) -> Value {
+    json!({
+        "id": id,
+        "type": "smart_scene",
+        "id_v1": "/smart_scenes/1",
+        "metadata": {"name": name},
+        "group": {"rid": "room-1", "rtype": "room"},
+        "week_timeslots": [{
+            "recurrence": ["monday"],
+            "timeslots": [{
+                "start_time": {"kind": "time", "time": {"hour": 7, "minute": 30}},
+                "target": {"rid": "scene-1", "rtype": "scene"}
+            }]
+        }],
+        "transition_duration": 300000,
+        "state": state,
+        "active_timeslot": {"timeslot_id": 1, "weekday": "monday"}
+    })
+}
+
+fn behavior_script_json(id: &str) -> Value {
+    json!({
+        "id": id,
+        "type": "behavior_script",
+        "id_v1": "/behavior_scripts/1",
+        "metadata": {"name": "Slow ramp", "category": "automation"},
+        "description": "Fades lights slowly",
+        "version": "1.0.0",
+        "configuration_schema": {
+            "type": "object",
+            "properties": {"duration": {"type": "integer"}},
+            "required": ["duration"],
+            "additionalProperties": false
+        },
+        "state_schema": {"type": "object"},
+        "trigger_schema": {"type": "object"}
+    })
+}
+
+fn behavior_instance_json(id: &str, status: &str) -> Value {
+    json!({
+        "id": id,
+        "type": "behavior_instance",
+        "id_v1": "/behavior_instances/1",
+        "script_id": "script-1",
+        "enabled": true,
+        "configuration": {"duration": 60000},
+        "metadata": {"name": "Ramp instance"},
+        "state": {"status": status},
+        "status": status,
+        "dependees": [{"rid": "light-1", "rtype": "light"}]
+    })
+}
+
+fn device_json(id: &str, name: &str) -> Value {
+    json!({
+        "id": id,
+        "type": "device",
+        "id_v1": "/devices/1",
+        "metadata": {"name": name, "archetype": "desk_lamp"},
+        "product_data": {
+            "model_id": "LCT001",
+            "product_name": "Hue color lamp",
+            "manufacturer_name": "Signify"
+        },
+        "owner": {"rid": "bridge-1", "rtype": "bridge"}
+    })
+}
+
+fn device_power_json() -> Value {
+    json!({
+        "id": "power-1",
+        "type": "device_power",
+        "id_v1": "/devices/1/power",
+        "owner": {"rid": "device-1", "rtype": "device"},
+        "power_state": {"battery_level": 87.0, "battery_state": "normal"}
+    })
+}
+
+fn scheduling_resources(device_name: &str, smart_state: &str, instance_status: &str) -> Vec<Value> {
+    vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+        room_json(),
+        grouped_light_json(),
+        scene_json(),
+        smart_scene_json("smart-1", "Wake", smart_state),
+        behavior_script_json("script-1"),
+        behavior_instance_json("instance-1", instance_status),
+        device_json("device-1", device_name),
+        device_power_json(),
+    ]
 }
 
 fn scene_action_json(light_id: &str, action: Value) -> Value {
@@ -4425,6 +4519,301 @@ fn over_cap_duration_fails_before_request_with_zero_put_metric() {
         .get_light(&resource_id("light-1"))
         .expect("light read");
     assert!(read.transitions().is_empty());
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn scheduling_and_diagnostic_reads_use_cache_and_report_freshness() {
+    let server = TestBridge::start(scheduling_resources("Desk Lamp", "active", "running"));
+    let clock = Arc::new(FixedClock::new(
+        UNIX_EPOCH + Duration::from_millis(1_577_882_096_789),
+    ));
+    let harness = server.harness_with_clock(clock);
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let timestamp = "2020-01-01T12:34:56.789Z";
+
+    let smart_scenes = backend.list_smart_scenes().expect("cached smart scenes");
+    assert_eq!(smart_scenes.source(), HueReadSource::Cache);
+    assert_eq!(smart_scenes.as_of(), timestamp);
+    assert_eq!(smart_scenes.value().len(), 1);
+    assert_eq!(smart_scenes.value()[0].metadata().name(), "Wake");
+    assert_eq!(
+        smart_scenes
+            .freshness()
+            .get("smart-1")
+            .map(|freshness| freshness.stale()),
+        Some(false)
+    );
+    let smart_scene = backend
+        .get_smart_scene(&resource_id("smart-1"))
+        .expect("cached smart scene");
+    assert_eq!(smart_scene.source(), HueReadSource::Cache);
+    assert_eq!(smart_scene.as_of(), timestamp);
+    assert_eq!(smart_scene.value().week_timeslots().len(), 1);
+    assert_eq!(
+        smart_scene
+            .freshness()
+            .get("smart-1")
+            .map(|freshness| freshness.source()),
+        Some(HueReadSource::Cache)
+    );
+
+    let scripts = backend.list_behavior_scripts().expect("cached scripts");
+    assert_eq!(scripts.source(), HueReadSource::Cache);
+    assert_eq!(scripts.value().len(), 1);
+    assert_eq!(
+        scripts.value()[0]
+            .configuration_schema()
+            .and_then(|schema| schema.get("required")),
+        Some(&json!(["duration"]))
+    );
+    let script = backend
+        .get_behavior_script(&resource_id("script-1"))
+        .expect("cached script");
+    assert_eq!(script.source(), HueReadSource::Cache);
+    assert_eq!(script.value().description(), Some("Fades lights slowly"));
+
+    let instances = backend
+        .list_behavior_instances()
+        .expect("cached instances");
+    assert_eq!(instances.source(), HueReadSource::Cache);
+    assert_eq!(instances.value().len(), 1);
+    assert_eq!(instances.value()[0].enabled(), Some(true));
+    let instance = backend
+        .get_behavior_instance(&resource_id("instance-1"))
+        .expect("cached instance");
+    assert_eq!(instance.source(), HueReadSource::Cache);
+    assert_eq!(instance.value().status(), Some("running"));
+    assert_eq!(
+        instance
+            .value()
+            .configuration()
+            .and_then(|configuration| configuration.get("duration")),
+        Some(&json!(60000))
+    );
+
+    let devices = backend
+        .list_resources(DiagnosticResourceType::Device)
+        .expect("cached devices");
+    assert_eq!(devices.source(), HueReadSource::Cache);
+    assert_eq!(devices.value().len(), 1);
+    assert_eq!(devices.value()[0].id(), &resource_id("device-1"));
+    assert_eq!(devices.value()[0].resource_type(), "device");
+    let power = backend
+        .get_resource(
+            DiagnosticResourceType::DevicePower,
+            &resource_id("power-1"),
+        )
+        .expect("cached device power");
+    assert_eq!(power.source(), HueReadSource::Cache);
+    assert_eq!(
+        power
+            .value()
+            .field("power_state")
+            .and_then(|state| state.get("battery_level")),
+        Some(&json!(87.0))
+    );
+    assert_eq!(
+        server.state.count_requests("GET", "/clip/v2/resource"),
+        1
+    );
+
+    server.state.emit_update(
+        "evt-smart-state",
+        vec![json!({
+            "id": "smart-1",
+            "type": "smart_scene",
+            "state": "inactive"
+        })],
+    );
+    wait_until("smart scene event update", Duration::from_secs(2), || {
+        backend
+            .get_smart_scene(&resource_id("smart-1"))
+            .map(|scene| scene.value().state().as_str() == "inactive")
+            .unwrap_or(false)
+    });
+    assert_eq!(
+        server.state.count_requests("GET", "/clip/v2/resource"),
+        1
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn new_reads_refresh_live_when_disconnected_or_fresh_is_requested() {
+    let server = TestBridge::start(scheduling_resources("Desk Lamp", "active", "running"));
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    assert_eq!(
+        backend
+            .get_resource(DiagnosticResourceType::Device, &resource_id("device-1"))
+            .expect("cached device")
+            .source(),
+        HueReadSource::Cache
+    );
+    server.state.close_streams();
+    wait_disconnected(&harness);
+    server.state.set_resources(scheduling_resources(
+        "Renamed Lamp",
+        "inactive",
+        "stopped",
+    ));
+    let live_scenes = backend.list_smart_scenes().expect("live smart scenes");
+    assert_eq!(live_scenes.source(), HueReadSource::Live);
+    assert_eq!(
+        live_scenes.value()[0].state().as_str(),
+        "inactive"
+    );
+    let live_instance = backend
+        .get_behavior_instance(&resource_id("instance-1"))
+        .expect("live behavior instance");
+    assert_eq!(live_instance.source(), HueReadSource::Live);
+    assert_eq!(live_instance.value().status(), Some("stopped"));
+    let live_devices = backend
+        .list_resources(DiagnosticResourceType::Device)
+        .expect("live devices");
+    assert_eq!(live_devices.source(), HueReadSource::Live);
+    assert_eq!(
+        live_devices.value()[0]
+            .field("metadata")
+            .and_then(|metadata| metadata.get("name")),
+        Some(&json!("Renamed Lamp"))
+    );
+    let live_script = backend
+        .get_behavior_script(&resource_id("script-1"))
+        .expect("live script");
+    assert_eq!(live_script.source(), HueReadSource::Live);
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn new_reads_honor_fresh_and_max_age_controls_with_live_refresh() {
+    let server = TestBridge::start(scheduling_resources("Desk Lamp", "active", "running"));
+    let clock = Arc::new(StepClock::new(10_000_000));
+    let harness = server.harness_with_clock(clock);
+    wait_connected(&harness);
+    let backend = harness.backend();
+
+    let young = backend
+        .list_smart_scenes_fresh(false, Some(5_000_000))
+        .expect("young cache");
+    assert_eq!(young.source(), HueReadSource::Cache);
+    assert_eq!(
+        server.state.count_requests("GET", "/clip/v2/resource"),
+        1
+    );
+    let expired = backend
+        .get_smart_scene_fresh(&resource_id("smart-1"), false, Some(0))
+        .expect("expired cache");
+    assert_eq!(expired.source(), HueReadSource::Live);
+    assert_eq!(
+        server.state.count_requests("GET", "/clip/v2/resource"),
+        2
+    );
+    let forced = backend
+        .list_behavior_instances_fresh(true, None)
+        .expect("forced live instances");
+    assert_eq!(forced.source(), HueReadSource::Live);
+    assert_eq!(
+        server.state.count_requests("GET", "/clip/v2/resource"),
+        3
+    );
+    let resource = backend
+        .get_resource_fresh(
+            DiagnosticResourceType::Device,
+            &resource_id("device-1"),
+            true,
+            None,
+        )
+        .expect("forced live device");
+    assert_eq!(resource.source(), HueReadSource::Live);
+    assert_eq!(
+        server.state.count_requests("GET", "/clip/v2/resource"),
+        4
+    );
+    let young_script = backend
+        .get_behavior_script_fresh(&resource_id("script-1"), false, Some(5_000_000))
+        .expect("young script cache");
+    assert_eq!(young_script.source(), HueReadSource::Cache);
+    assert_eq!(
+        server.state.count_requests("GET", "/clip/v2/resource"),
+        4
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn new_list_rows_report_mixed_age_freshness_and_stale_flags() {
+    let mut resources = scheduling_resources("Desk Lamp", "active", "running");
+    resources.push(smart_scene_json("smart-2", "Sleep", "inactive"));
+    let server = TestBridge::start(resources);
+    let clock = Arc::new(StepClock::new(2_000_000));
+    let harness = server.harness_with_clock(clock);
+    wait_connected(&harness);
+    let backend = harness.backend();
+    server.state.emit_update(
+        "evt-smart-1-change",
+        vec![json!({
+            "id": "smart-1",
+            "type": "smart_scene",
+            "state": "inactive"
+        })],
+    );
+    wait_until("smart scene update reflected", Duration::from_secs(2), || {
+        backend
+            .get_smart_scene(&resource_id("smart-1"))
+            .map(|scene| scene.value().state().as_str() == "inactive")
+            .unwrap_or(false)
+    });
+    let scenes = backend.list_smart_scenes().expect("smart scenes");
+    let freshness = scenes.freshness();
+    let fresh = freshness.get("smart-1").expect("smart-1 freshness");
+    let stale = freshness.get("smart-2").expect("smart-2 freshness");
+    assert_eq!(fresh.source(), HueReadSource::Cache);
+    assert_eq!(stale.source(), HueReadSource::Cache);
+    assert!(!fresh.stale());
+    assert!(stale.stale());
+    assert!(fresh.as_of() > stale.as_of());
+    assert_eq!(scenes.as_of(), fresh.as_of());
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn scheduling_and_diagnostic_missing_ids_return_not_found() {
+    let server = TestBridge::start(scheduling_resources("Desk Lamp", "active", "running"));
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    for error in [
+        backend
+            .get_smart_scene(&resource_id("missing-smart"))
+            .expect_err("missing smart scene"),
+        backend
+            .get_behavior_script(&resource_id("missing-script"))
+            .expect_err("missing behavior script"),
+        backend
+            .get_behavior_instance(&resource_id("missing-instance"))
+            .expect_err("missing behavior instance"),
+        backend
+            .get_resource(
+                DiagnosticResourceType::Device,
+                &resource_id("missing-device"),
+            )
+            .expect_err("missing device"),
+    ] {
+        assert_eq!(error.category(), ErrorCategory::NotFound);
+    }
+    let update_resources = backend
+        .list_resources(DiagnosticResourceType::DeviceSoftwareUpdate)
+        .expect("empty diagnostic type");
+    assert!(update_resources.value().is_empty());
     harness.shutdown().expect("shutdown");
     server.stop();
 }

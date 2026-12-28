@@ -226,24 +226,24 @@ Settled by design grilling on 2026-12-28 (Q1-Q18), then confirmed by the user.
 
 ### Phase P5: Tools read surface and harness read implementations
 
-- [ ] P5.1 Extend the `HueBackend` trait in `core/tools/src/backend.rs` with read methods for smart
+- [x] P5.1 Extend the `HueBackend` trait in `core/tools/src/backend.rs` with read methods for smart
   scenes, behavior scripts, behavior instances, and generic allowlisted resources, accepting
   `fresh`/`max_age_ms` and returning `HueReadResult` with freshness. Implement them in
   `core/harness/src/backend.rs` from the generic store snapshots with live fallback, matching
   existing read methods.
-- [ ] P5.2 Add schemas and tool definitions in `core/tools/src/schema.rs` and read tools in
+- [x] P5.2 Add schemas and tool definitions in `core/tools/src/schema.rs` and read tools in
   `core/tools/src/read_tools.rs` for `hue_list_smart_scenes`, `hue_get_smart_scene`,
   `hue_list_behavior_scripts`, `hue_get_behavior_script`, `hue_list_behavior_instances`,
   `hue_get_behavior_instance`, `hue_list_resources`, and `hue_get_resource`. Use compact row plus
   `detail: true` style consistent with existing list tools, freshness arguments on all reads, and
   closed diagnostic-type allowlist with validation error listing allowed types.
-- [ ] P5.3 Add tests in `core/tools/tests/read_tools_test.rs` and
+- [x] P5.3 Add tests in `core/tools/tests/read_tools_test.rs` and
   `core/harness/tests/backend_test.rs` (as needed for new store read methods): definitions,
   compact/detail shapes, freshness/stale/`fresh`/`max_age_ms`, allowlist rejection, missing ids,
   and secret redaction.
-- [ ] P5.4 Verify: `bazel build //core/tools/tools //core/harness:harness_lib --jobs=1` and
+- [x] P5.4 Verify: `bazel build //core/tools:tools //core/harness:harness_lib --jobs=1` and
   `bazel test //core/tools:read_tools_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P5.5 Review and log defects; commit locally.
+- [x] P5.5 Review and log defects; commit locally.
 
 ### Phase P6: Write tools and harness write implementations for scheduling resources and scenes
 
@@ -307,3 +307,5 @@ Settled by design grilling on 2026-12-28 (Q1-Q18), then confirmed by the user.
 - 2026-12-28: Phase P3 complete (P3.1-P3.7). Verification: `bazel build //core/harness:harness_lib --jobs=1` passed; `bazel test //core/harness:backend_test //core/harness:store_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 4/4. Review found no code defects; obsolete advisory-success tests were updated to the rejected-write contract. No open Critical or High defect; Phase P4 may proceed.
 
 - 2026-12-28: Phase P4 complete (P4.1-P4.7). Verification: `bazel build //core/libhue:libhue --jobs=1` passed; `bazel test //core/libhue:models_test //core/libhue:resource_test //core/libhue:mutation_test //core/libhue:state_test //core/libhue:event_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 7/7; `bazel test //core/libhue/... --jobs=1 --nocache_test_results --test_output=errors` passed 10/10; compatibility `bazel build //core/... //tools/... --jobs=1` passed 50 targets. Review found no code defects; defect P4-01 fixed the Phase P4.6 build target typo. No open Critical or High defect; Phase P5 may proceed.
+
+- 2026-12-28: Phase P5 complete (P5.1-P5.5). Verification: `bazel build //core/tools:tools //core/harness:harness_lib --jobs=1` passed; `bazel test //core/tools:read_tools_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 4/4; `bazel test //core/tools:mutation_tools_test //core/harness:store_test --jobs=1 --nocache_test_results --test_output=errors` passed 2/2; compatibility `bazel build //core/... //tools/... --jobs=1` passed 50 targets. Review found no code defects; defect P5-01 fixed the Phase P5.4 build target typo. No open Critical or High defect; Phase P6 may proceed.

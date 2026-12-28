@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 
 use libhue::{
-    BridgeResource, EventResource, GroupView, GroupedLightResource, HueError, LightResource,
-    ResourceId, ResourceType, RoomResource, SceneResource, ZoneResource, build_group_views,
+    BehaviorInstanceResource, BehaviorScriptResource, BridgeResource, EventResource, GroupView,
+    GroupedLightResource, HueError, LightResource, ResourceId, ResourceType, RoomResource,
+    SceneResource, SmartSceneResource, ZoneResource, build_group_views,
 };
 use serde::de::DeserializeOwned;
 use serde::ser::{Serialize, SerializeStruct, Serializer};
@@ -375,5 +376,61 @@ impl StoreState {
 
     pub fn scenes(&self) -> Result<Vec<SceneResource>, HueError> {
         self.resources_of_type(ResourceType::Scene.as_str())
+    }
+
+    fn resource_of_type<T: DeserializeOwned>(
+        &self,
+        resource_type: &str,
+        id: &ResourceId,
+        label: &str,
+    ) -> Result<T, HueError> {
+        let key = ResourceKey::new(resource_type, id.clone());
+        self.resources
+            .get(&key)
+            .ok_or_else(|| HueError::not_found(format!("{label} {id} was not found")))?
+            .decode()
+    }
+
+    pub fn smart_scenes(&self) -> Result<Vec<SmartSceneResource>, HueError> {
+        self.resources_of_type(ResourceType::SmartScene.as_str())
+    }
+
+    pub fn smart_scene(&self, id: &ResourceId) -> Result<SmartSceneResource, HueError> {
+        self.resource_of_type(ResourceType::SmartScene.as_str(), id, "smart scene")
+    }
+
+    pub fn behavior_scripts(&self) -> Result<Vec<BehaviorScriptResource>, HueError> {
+        self.resources_of_type(ResourceType::BehaviorScript.as_str())
+    }
+
+    pub fn behavior_script(&self, id: &ResourceId) -> Result<BehaviorScriptResource, HueError> {
+        self.resource_of_type(ResourceType::BehaviorScript.as_str(), id, "behavior script")
+    }
+
+    pub fn behavior_instances(&self) -> Result<Vec<BehaviorInstanceResource>, HueError> {
+        self.resources_of_type(ResourceType::BehaviorInstance.as_str())
+    }
+
+    pub fn behavior_instance(
+        &self,
+        id: &ResourceId,
+    ) -> Result<BehaviorInstanceResource, HueError> {
+        self.resource_of_type(ResourceType::BehaviorInstance.as_str(), id, "behavior instance")
+    }
+
+    pub fn event_resources(&self, resource_type: &str) -> Result<Vec<EventResource>, HueError> {
+        self.resources
+            .values()
+            .filter(|snapshot| snapshot.key().resource_type() == resource_type)
+            .map(ResourceSnapshot::decode)
+            .collect()
+    }
+
+    pub fn event_resource(
+        &self,
+        resource_type: &str,
+        id: &ResourceId,
+    ) -> Result<EventResource, HueError> {
+        self.resource_of_type(resource_type, id, resource_type)
     }
 }

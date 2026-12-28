@@ -15,9 +15,10 @@ use libhue::state::{
     SIGNALING_DURATION_MAX_MS, SPEED_MAX, SPEED_MIN, XY_MAX, XY_MIN,
 };
 use libhue::{
-    BridgeResource, GroupView, GroupedLightState, HueError, LightResource, LightState,
+    BehaviorInstanceResource, BehaviorScriptResource, BridgeResource, DiagnosticResourceType,
+    EventResource, GroupView, GroupedLightState, HueError, LightResource, LightState,
     MAX_RESOURCE_ID_LEN, MAX_TRANSITION_DURATION_MS, ResourceId, ResourceType, SceneRecall,
-    SceneResource,
+    SceneResource, SmartSceneResource,
 };
 use serde_json::{Map, Value, json};
 
@@ -136,6 +137,55 @@ impl HueBackend for FakeBackend {
     }
 
     fn list_scenes(&self) -> HueResult<HueReadResult<Vec<SceneResource>>> {
+        Err(HueError::validation("read tools are not used in mutation tests"))
+    }
+
+    fn list_smart_scenes(&self) -> HueResult<HueReadResult<Vec<SmartSceneResource>>> {
+        Err(HueError::validation("read tools are not used in mutation tests"))
+    }
+
+    fn get_smart_scene(&self, _id: &ResourceId) -> HueResult<HueReadResult<SmartSceneResource>> {
+        Err(HueError::validation("read tools are not used in mutation tests"))
+    }
+
+    fn list_behavior_scripts(
+        &self,
+    ) -> HueResult<HueReadResult<Vec<BehaviorScriptResource>>> {
+        Err(HueError::validation("read tools are not used in mutation tests"))
+    }
+
+    fn get_behavior_script(
+        &self,
+        _id: &ResourceId,
+    ) -> HueResult<HueReadResult<BehaviorScriptResource>> {
+        Err(HueError::validation("read tools are not used in mutation tests"))
+    }
+
+    fn list_behavior_instances(
+        &self,
+    ) -> HueResult<HueReadResult<Vec<BehaviorInstanceResource>>> {
+        Err(HueError::validation("read tools are not used in mutation tests"))
+    }
+
+    fn get_behavior_instance(
+        &self,
+        _id: &ResourceId,
+    ) -> HueResult<HueReadResult<BehaviorInstanceResource>> {
+        Err(HueError::validation("read tools are not used in mutation tests"))
+    }
+
+    fn list_resources(
+        &self,
+        _resource_type: DiagnosticResourceType,
+    ) -> HueResult<HueReadResult<Vec<EventResource>>> {
+        Err(HueError::validation("read tools are not used in mutation tests"))
+    }
+
+    fn get_resource(
+        &self,
+        _resource_type: DiagnosticResourceType,
+        _id: &ResourceId,
+    ) -> HueResult<HueReadResult<EventResource>> {
         Err(HueError::validation("read tools are not used in mutation tests"))
     }
 
@@ -405,7 +455,7 @@ fn assert_dimming_schema(schema: &Value, context: &str) {
 }
 
 #[test]
-fn tool_definitions_expose_eleven_tools_in_resource_order() {
+fn tool_definitions_expose_nineteen_tools_in_resource_order() {
     let definitions = tool_definitions();
     let names: Vec<&str> = definitions.iter().map(ToolDefinition::name).collect();
     assert_eq!(
@@ -420,6 +470,14 @@ fn tool_definitions_expose_eleven_tools_in_resource_order() {
             SET_GROUP_TOOL,
             LIST_SCENES_TOOL,
             RECALL_SCENE_TOOL,
+            hue_tools::LIST_SMART_SCENES_TOOL,
+            hue_tools::GET_SMART_SCENE_TOOL,
+            hue_tools::LIST_BEHAVIOR_SCRIPTS_TOOL,
+            hue_tools::GET_BEHAVIOR_SCRIPT_TOOL,
+            hue_tools::LIST_BEHAVIOR_INSTANCES_TOOL,
+            hue_tools::GET_BEHAVIOR_INSTANCE_TOOL,
+            hue_tools::LIST_RESOURCES_TOOL,
+            hue_tools::GET_RESOURCE_TOOL,
             HUE_SET_TOOL,
             HUE_ADJUST_TOOL,
         ]

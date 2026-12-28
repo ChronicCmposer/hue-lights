@@ -682,3 +682,14 @@ Checked: Phase P3 diff (`core/harness/src/backend.rs`, `core/harness/tests/backe
 - Evidence: Running the Phase P4.6 command `bazel build //core/libhue/libhue --jobs=1` failed with `no such package 'core/libhue/libhue': BUILD file not found`; the repository package target is `//core/libhue:libhue`, which built successfully.
 - Description: The Phase P4.6 verification command named a non-existent Bazel package path for the libhue library target.
 - Resolution or next step: Corrected P4.6 in both synchronized plan copies to `bazel build //core/libhue:libhue --jobs=1` and ran the canonical target plus the required P4.6 tests successfully. No code defects were found in the Phase P4 review; no open Critical or High defect remains.
+
+
+## Phase P5 — Tools read surface and harness read implementations — 2026-12-28
+
+### P5-01
+- Severity: Low
+- Category: Plan / verification command
+- Status: fixed
+- Evidence: Running the Phase P5.4 command `bazel build //core/tools/tools //core/harness:harness_lib --jobs=1` failed with `no such package 'core/tools/tools': BUILD file not found`; the repository package target is `//core/tools:tools`, and `bazel build //core/tools:tools //core/harness:harness_lib --jobs=1` built successfully.
+- Description: The Phase P5.4 verification command named a non-existent Bazel package path for the tools library target.
+- Resolution or next step: Corrected P5.4 in both synchronized plan copies to `bazel build //core/tools:tools //core/harness:harness_lib --jobs=1` and ran the canonical target, the required tests, extra mutation/store tests, and the compatibility build successfully. No code defects were found in the Phase P5 review; no open Critical or High defect remains.

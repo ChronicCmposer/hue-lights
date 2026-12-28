@@ -11,9 +11,10 @@ use hue_tools::{
 };
 use libhue::state::{BRIGHTNESS_MAX, BRIGHTNESS_MIN, DimmingState, DynamicsState};
 use libhue::{
-    BridgeResource, ErrorCategory, GroupKind, GroupView, GroupedLightState, HueError,
+    BehaviorInstanceResource, BehaviorScriptResource, BridgeResource, DiagnosticResourceType,
+    ErrorCategory, EventResource, GroupKind, GroupView, GroupedLightState, HueError,
     LightResource, LightState, ResourceId, ResourceType, SceneActionState, SceneRecall,
-    SceneResource,
+    SceneResource, SmartSceneResource,
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -773,6 +774,58 @@ impl HueStoreBackend {
             connected,
         );
         Ok(HueReadResult::new(value, source, as_of).with_freshness(freshness))
+    }
+
+    fn read_single_with_freshness<T>(
+        &self,
+        key: &ResourceKey,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+        selector: impl Fn(&crate::state::StoreState) -> Result<T, HueError>,
+    ) -> HueResult<HueReadResult<T>> {
+        let listener_connected = self.connected();
+        let cache_allowed = !fresh
+            && max_age_ms
+                .map(|max_age| self.resource_cache_is_fresh(key, max_age))
+                .unwrap_or(true);
+        let cutoff = max_age_ms.map(|max_age| self.max_age_threshold(max_age));
+        if listener_connected && cache_allowed {
+            let cached = self.store.select(|state| {
+                selector(state).map(|value| {
+                    (
+                        value,
+                        state
+                            .resource(key)
+                            .map(|snapshot| snapshot.updated_at().to_owned()),
+                    )
+                })
+            });
+            if let Ok((value, updated_at)) = cached {
+                let as_of = updated_at
+                    .filter(|updated_at| !updated_at.is_empty())
+                    .unwrap_or_else(|| self.store.now_timestamp());
+                let freshness = self.build_freshness(
+                    std::slice::from_ref(key),
+                    HueReadSource::Cache,
+                    &as_of,
+                    cutoff.as_deref(),
+                    listener_connected,
+                );
+                return Ok(HueReadResult::new(value, HueReadSource::Cache, as_of)
+                    .with_freshness(freshness));
+            }
+        }
+        self.refresh_all()?;
+        let value = self.store.select(&selector)?;
+        let as_of = self.snapshot_timestamp(key);
+        let freshness = self.build_freshness(
+            std::slice::from_ref(key),
+            HueReadSource::Live,
+            &as_of,
+            cutoff.as_deref(),
+            listener_connected,
+        );
+        Ok(HueReadResult::new(value, HueReadSource::Live, as_of).with_freshness(freshness))
     }
 
     fn build_freshness(
@@ -1611,7 +1664,7 @@ impl HueStoreBackend {
         crate::state_log::format_timestamp(cutoff)
     }
 
-    fn light_cache_is_fresh(&self, key: &ResourceKey, max_age_ms: u64) -> bool {
+    fn resource_cache_is_fresh(&self, key: &ResourceKey, max_age_ms: u64) -> bool {
         let threshold = self.max_age_threshold(max_age_ms);
         self.store.select(|state| {
             state
@@ -1727,6 +1780,142 @@ impl HueStoreBackend {
         )
     }
 
+    fn list_smart_scenes_with(
+        &self,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<Vec<SmartSceneResource>>> {
+        self.read_list_with_freshness(
+            &[ResourceType::SmartScene.as_str()],
+            fresh,
+            max_age_ms,
+            |state| {
+                let scenes = state.smart_scenes()?;
+                let keys = scenes
+                    .iter()
+                    .map(|scene| {
+                        ResourceKey::new(ResourceType::SmartScene.as_str(), scene.id().clone())
+                    })
+                    .collect();
+                Ok((scenes, keys))
+            },
+        )
+    }
+
+    fn read_smart_scene(
+        &self,
+        id: &ResourceId,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<SmartSceneResource>> {
+        let key = ResourceKey::new(ResourceType::SmartScene.as_str(), id.clone());
+        self.read_single_with_freshness(&key, fresh, max_age_ms, |state| state.smart_scene(id))
+    }
+
+    fn list_behavior_scripts_with(
+        &self,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<Vec<BehaviorScriptResource>>> {
+        self.read_list_with_freshness(
+            &[ResourceType::BehaviorScript.as_str()],
+            fresh,
+            max_age_ms,
+            |state| {
+                let scripts = state.behavior_scripts()?;
+                let keys = scripts
+                    .iter()
+                    .map(|script| {
+                        ResourceKey::new(
+                            ResourceType::BehaviorScript.as_str(),
+                            script.id().clone(),
+                        )
+                    })
+                    .collect();
+                Ok((scripts, keys))
+            },
+        )
+    }
+
+    fn read_behavior_script(
+        &self,
+        id: &ResourceId,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<BehaviorScriptResource>> {
+        let key = ResourceKey::new(ResourceType::BehaviorScript.as_str(), id.clone());
+        self.read_single_with_freshness(&key, fresh, max_age_ms, |state| {
+            state.behavior_script(id)
+        })
+    }
+
+    fn list_behavior_instances_with(
+        &self,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<Vec<BehaviorInstanceResource>>> {
+        self.read_list_with_freshness(
+            &[ResourceType::BehaviorInstance.as_str()],
+            fresh,
+            max_age_ms,
+            |state| {
+                let instances = state.behavior_instances()?;
+                let keys = instances
+                    .iter()
+                    .map(|instance| {
+                        ResourceKey::new(
+                            ResourceType::BehaviorInstance.as_str(),
+                            instance.id().clone(),
+                        )
+                    })
+                    .collect();
+                Ok((instances, keys))
+            },
+        )
+    }
+
+    fn read_behavior_instance(
+        &self,
+        id: &ResourceId,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<BehaviorInstanceResource>> {
+        let key = ResourceKey::new(ResourceType::BehaviorInstance.as_str(), id.clone());
+        self.read_single_with_freshness(&key, fresh, max_age_ms, |state| {
+            state.behavior_instance(id)
+        })
+    }
+
+    fn list_resources_with(
+        &self,
+        resource_type: DiagnosticResourceType,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<Vec<EventResource>>> {
+        let type_name = resource_type.as_str();
+        self.read_list_with_freshness(&[type_name], fresh, max_age_ms, |state| {
+            let resources = state.event_resources(type_name)?;
+            let keys = resources
+                .iter()
+                .map(|resource| ResourceKey::new(type_name, resource.id().clone()))
+                .collect();
+            Ok((resources, keys))
+        })
+    }
+
+    fn read_resource(
+        &self,
+        resource_type: DiagnosticResourceType,
+        id: &ResourceId,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<EventResource>> {
+        let key = ResourceKey::new(resource_type.as_str(), id.clone());
+        self.read_single_with_freshness(&key, fresh, max_age_ms, |state| {
+            state.event_resource(resource_type.as_str(), id)
+        })
+    }
+
     fn bridge_info_with(
         &self,
         fresh: bool,
@@ -1798,7 +1987,7 @@ impl HueStoreBackend {
         let listener_connected = self.connected();
         let cache_allowed = !fresh
             && max_age_ms
-                .map(|max_age| self.light_cache_is_fresh(&key, max_age))
+                .map(|max_age| self.resource_cache_is_fresh(&key, max_age))
                 .unwrap_or(true);
         let cutoff = max_age_ms.map(|max_age| self.max_age_threshold(max_age));
         if listener_connected && cache_allowed {
@@ -2195,6 +2384,128 @@ impl HueBackend for HueStoreBackend {
         max_age_ms: Option<u64>,
     ) -> HueResult<HueReadResult<Vec<SceneResource>>> {
         self.list_scenes_with(fresh, max_age_ms)
+    }
+
+    fn list_smart_scenes(&self) -> HueResult<HueReadResult<Vec<SmartSceneResource>>> {
+        self.list_smart_scenes_with(false, None)
+    }
+
+    fn list_smart_scenes_fresh(
+        &self,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<Vec<SmartSceneResource>>> {
+        self.list_smart_scenes_with(fresh, max_age_ms)
+    }
+
+    fn get_smart_scene(
+        &self,
+        id: &ResourceId,
+    ) -> HueResult<HueReadResult<SmartSceneResource>> {
+        self.read_smart_scene(id, false, None)
+    }
+
+    fn get_smart_scene_fresh(
+        &self,
+        id: &ResourceId,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<SmartSceneResource>> {
+        self.read_smart_scene(id, fresh, max_age_ms)
+    }
+
+    fn list_behavior_scripts(
+        &self,
+    ) -> HueResult<HueReadResult<Vec<BehaviorScriptResource>>> {
+        self.list_behavior_scripts_with(false, None)
+    }
+
+    fn list_behavior_scripts_fresh(
+        &self,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<Vec<BehaviorScriptResource>>> {
+        self.list_behavior_scripts_with(fresh, max_age_ms)
+    }
+
+    fn get_behavior_script(
+        &self,
+        id: &ResourceId,
+    ) -> HueResult<HueReadResult<BehaviorScriptResource>> {
+        self.read_behavior_script(id, false, None)
+    }
+
+    fn get_behavior_script_fresh(
+        &self,
+        id: &ResourceId,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<BehaviorScriptResource>> {
+        self.read_behavior_script(id, fresh, max_age_ms)
+    }
+
+    fn list_behavior_instances(
+        &self,
+    ) -> HueResult<HueReadResult<Vec<BehaviorInstanceResource>>> {
+        self.list_behavior_instances_with(false, None)
+    }
+
+    fn list_behavior_instances_fresh(
+        &self,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<Vec<BehaviorInstanceResource>>> {
+        self.list_behavior_instances_with(fresh, max_age_ms)
+    }
+
+    fn get_behavior_instance(
+        &self,
+        id: &ResourceId,
+    ) -> HueResult<HueReadResult<BehaviorInstanceResource>> {
+        self.read_behavior_instance(id, false, None)
+    }
+
+    fn get_behavior_instance_fresh(
+        &self,
+        id: &ResourceId,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<BehaviorInstanceResource>> {
+        self.read_behavior_instance(id, fresh, max_age_ms)
+    }
+
+    fn list_resources(
+        &self,
+        resource_type: DiagnosticResourceType,
+    ) -> HueResult<HueReadResult<Vec<EventResource>>> {
+        self.list_resources_with(resource_type, false, None)
+    }
+
+    fn list_resources_fresh(
+        &self,
+        resource_type: DiagnosticResourceType,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<Vec<EventResource>>> {
+        self.list_resources_with(resource_type, fresh, max_age_ms)
+    }
+
+    fn get_resource(
+        &self,
+        resource_type: DiagnosticResourceType,
+        id: &ResourceId,
+    ) -> HueResult<HueReadResult<EventResource>> {
+        self.read_resource(resource_type, id, false, None)
+    }
+
+    fn get_resource_fresh(
+        &self,
+        resource_type: DiagnosticResourceType,
+        id: &ResourceId,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<EventResource>> {
+        self.read_resource(resource_type, id, fresh, max_age_ms)
     }
 
     fn set_light(

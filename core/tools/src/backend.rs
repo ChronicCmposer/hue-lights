@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use libhue::{
-    BridgeResource, ErrorCategory, GroupView, GroupedLightState, HueError, LightResource,
-    LightState, ResourceId, ResourceType, SceneRecall, SceneResource,
+    BehaviorInstanceResource, BehaviorScriptResource, BridgeResource, DiagnosticResourceType,
+    ErrorCategory, EventResource, GroupView, GroupedLightState, HueError, LightResource,
+    LightState, ResourceId, ResourceType, SceneRecall, SceneResource, SmartSceneResource,
 };
 use serde::{Serialize, Serializer};
 use serde_json::Value;
@@ -989,6 +990,116 @@ pub trait HueBackend: Send + Sync {
     ) -> HueResult<HueReadResult<Vec<SceneResource>>> {
         let _ = (fresh, max_age_ms);
         self.list_scenes()
+    }
+
+    fn list_smart_scenes(&self) -> HueResult<HueReadResult<Vec<SmartSceneResource>>>;
+
+    fn list_smart_scenes_fresh(
+        &self,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<Vec<SmartSceneResource>>> {
+        let _ = (fresh, max_age_ms);
+        self.list_smart_scenes()
+    }
+
+    fn get_smart_scene(&self, id: &ResourceId)
+        -> HueResult<HueReadResult<SmartSceneResource>>;
+
+    fn get_smart_scene_fresh(
+        &self,
+        id: &ResourceId,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<SmartSceneResource>> {
+        let _ = (fresh, max_age_ms);
+        self.get_smart_scene(id)
+    }
+
+    fn list_behavior_scripts(&self) -> HueResult<HueReadResult<Vec<BehaviorScriptResource>>>;
+
+    fn list_behavior_scripts_fresh(
+        &self,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<Vec<BehaviorScriptResource>>> {
+        let _ = (fresh, max_age_ms);
+        self.list_behavior_scripts()
+    }
+
+    fn get_behavior_script(
+        &self,
+        id: &ResourceId,
+    ) -> HueResult<HueReadResult<BehaviorScriptResource>>;
+
+    fn get_behavior_script_fresh(
+        &self,
+        id: &ResourceId,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<BehaviorScriptResource>> {
+        let _ = (fresh, max_age_ms);
+        self.get_behavior_script(id)
+    }
+
+    fn list_behavior_instances(
+        &self,
+    ) -> HueResult<HueReadResult<Vec<BehaviorInstanceResource>>>;
+
+    fn list_behavior_instances_fresh(
+        &self,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<Vec<BehaviorInstanceResource>>> {
+        let _ = (fresh, max_age_ms);
+        self.list_behavior_instances()
+    }
+
+    fn get_behavior_instance(
+        &self,
+        id: &ResourceId,
+    ) -> HueResult<HueReadResult<BehaviorInstanceResource>>;
+
+    fn get_behavior_instance_fresh(
+        &self,
+        id: &ResourceId,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<BehaviorInstanceResource>> {
+        let _ = (fresh, max_age_ms);
+        self.get_behavior_instance(id)
+    }
+
+    fn list_resources(
+        &self,
+        resource_type: DiagnosticResourceType,
+    ) -> HueResult<HueReadResult<Vec<EventResource>>>;
+
+    fn list_resources_fresh(
+        &self,
+        resource_type: DiagnosticResourceType,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<Vec<EventResource>>> {
+        let _ = (fresh, max_age_ms);
+        self.list_resources(resource_type)
+    }
+
+    fn get_resource(
+        &self,
+        resource_type: DiagnosticResourceType,
+        id: &ResourceId,
+    ) -> HueResult<HueReadResult<EventResource>>;
+
+    fn get_resource_fresh(
+        &self,
+        resource_type: DiagnosticResourceType,
+        id: &ResourceId,
+        fresh: bool,
+        max_age_ms: Option<u64>,
+    ) -> HueResult<HueReadResult<EventResource>> {
+        let _ = (fresh, max_age_ms);
+        self.get_resource(resource_type, id)
     }
 
     fn set_light(
