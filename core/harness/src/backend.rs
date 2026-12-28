@@ -7,11 +7,13 @@ use hue_tools::{
     HueWriteResult, TransitionTiming,
     SceneLightResult, SceneRecallResult, TargetKind, TargetSelector, TargetState, TargetWrite,
     TargetWriteResult, Verification, VerificationAttempt, WritePath, WriteReason, WriteStatus,
+    error_write_status_reason,
 };
 use libhue::state::{BRIGHTNESS_MAX, BRIGHTNESS_MIN, DimmingState, DynamicsState};
 use libhue::{
-    BridgeResource, GroupKind, GroupView, GroupedLightState, HueError, LightResource, LightState,
-    ResourceId, ResourceType, SceneActionState, SceneRecall, SceneResource,
+    BridgeResource, ErrorCategory, GroupKind, GroupView, GroupedLightState, HueError,
+    LightResource, LightState, ResourceId, ResourceType, SceneActionState, SceneRecall,
+    SceneResource,
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -182,13 +184,6 @@ fn changed_fields(pre: &Value, post: &Value, expected: &Value) -> Vec<String> {
         })
         .cloned()
         .collect()
-}
-
-fn error_status_reason(error: &HueError) -> (WriteStatus, WriteReason) {
-    match error.category().as_str() {
-        "http" => (WriteStatus::Rejected, WriteReason::HttpError),
-        _ => (WriteStatus::TransportError, WriteReason::TransportError),
-    }
 }
 
 fn verified_status_reason(verified: bool) -> (WriteStatus, WriteReason) {
@@ -855,6 +850,22 @@ impl HueStoreBackend {
         Ok((verified, Value::Object(observed)))
     }
 
+    fn observe_after_write(&self, key: &ResourceKey) -> Map<String, Value> {
+        match fetch_snapshot(&self.service, key) {
+            Ok(snapshot) => {
+                let observed = observed_state(&snapshot);
+                let _ = self.store_resources(false, vec![snapshot]);
+                observed
+            }
+            Err(_) => self.current_observed_map(key).unwrap_or_default(),
+        }
+    }
+
+    fn refresh_result_observed(&self, result: &mut WorkingResult) {
+        let key = ResourceKey::new(result.resource_type.as_str(), result.resource_id.clone());
+        result.observed = Value::Object(self.observe_after_write(&key));
+    }
+
     fn confirm_write(
         &self,
         key: &ResourceKey,
@@ -862,7 +873,8 @@ impl HueStoreBackend {
         verification: Verification,
     ) -> HueResult<(bool, Value, Vec<VerificationAttempt>)> {
         if !verification.is_enabled() {
-            return Ok((false, self.current_observed(key), Vec::new()));
+            let observed = Value::Object(self.observe_after_write(key));
+            return Ok((false, observed, Vec::new()));
         }
         let base_ms = u64::try_from(self.confirmation_timeout.as_millis()).unwrap_or(u64::MAX);
         let max = Duration::from_millis(verification.max_ms(base_ms));
@@ -899,6 +911,12 @@ impl HueStoreBackend {
                 "targets must contain at least one target",
             ));
         }
+        for (index, write) in writes.iter().enumerate() {
+            write
+                .state()
+                .validate()
+                .map_err(|error| with_target_index(index, error))?;
+        }
         if !self.connected() {
             self.refresh_all()?;
         }
@@ -922,9 +940,6 @@ impl HueStoreBackend {
             let state = write.state();
             match target {
                 ResolvedTarget::Light(light) => {
-                    state
-                        .validate()
-                        .map_err(|error| with_target_index(index, error))?;
                     let id = light.id().clone();
                     let key = ResourceKey::new(ResourceType::Light.as_str(), id.clone());
                     if !written_keys.insert(key) {
@@ -1019,6 +1034,7 @@ impl HueStoreBackend {
                 "targets must contain at least one target",
             ));
         }
+        DynamicsState::new().with_duration(duration).validate()?;
         if !self.connected() {
             self.refresh_all()?;
         }
@@ -1152,6 +1168,12 @@ impl HueStoreBackend {
                 }
                 let remaining_time = self.confirmation_timeout.saturating_sub(elapsed);
                 self.sleep(remaining_time.min(CONFIRMATION_POLL_INTERVAL));
+            }
+        }
+        for result in &mut results {
+            if !result.verified && result.error.is_none() {
+                let key = ResourceKey::new(ResourceType::Light.as_str(), result.id.clone());
+                result.observed = Value::Object(self.observe_after_write(&key));
             }
         }
         results
@@ -1295,7 +1317,8 @@ impl HueStoreBackend {
                         }
                         Err(error) => {
                             let observed = self.current_observed(&key);
-                            let (status, reason) = error_status_reason(&error);
+                            let diagnostics = error.diagnostics().to_vec();
+                            let (status, reason) = error_write_status_reason(&error);
                             let diff = changed_fields(&pre_state, &observed, &expected);
                             results.push(WorkingResult {
                                 resource_id: id,
@@ -1305,7 +1328,7 @@ impl HueStoreBackend {
                                 verified: false,
                                 observed: observed.clone(),
                                 error: Some(error),
-                                diagnostics: Vec::new(),
+                                diagnostics,
                                 skipped: false,
                                 status,
                                 reason,
@@ -1390,7 +1413,8 @@ impl HueStoreBackend {
                         }
                         Err(error) => {
                             let observed = self.current_observed(&key);
-                            let (status, reason) = error_status_reason(&error);
+                            let diagnostics = error.diagnostics().to_vec();
+                            let (status, reason) = error_write_status_reason(&error);
                             let diff = changed_fields(&pre_state, &observed, &expected);
                             results.push(WorkingResult {
                                 resource_id: grouped_light_id,
@@ -1400,7 +1424,7 @@ impl HueStoreBackend {
                                 verified: false,
                                 observed: observed.clone(),
                                 error: Some(error),
-                                diagnostics: Vec::new(),
+                                diagnostics,
                                 skipped: false,
                                 status,
                                 reason,
@@ -1522,11 +1546,17 @@ impl HueStoreBackend {
             .map(|mut result| {
                 let skipped = result.skipped;
                 if !skipped {
+                    if !result.verified {
+                        self.refresh_result_observed(&mut result);
+                    }
                     result.post_state = result.observed.clone();
                     result.changed_fields =
                         changed_fields(&result.pre_state, &result.post_state, &result.expected);
                     if let Some(error) = &result.error {
-                        let (status, reason) = error_status_reason(error);
+                        let (mut status, reason) = error_write_status_reason(error);
+                        if status == WriteStatus::Rejected && !result.changed_fields.is_empty() {
+                            status = WriteStatus::Partial;
+                        }
                         result.status = status;
                         result.reason = reason;
                     } else if result.verification_disabled {
@@ -1895,6 +1925,7 @@ impl HueStoreBackend {
         state: &LightState,
         verification: Verification,
     ) -> HueResult<HueWriteResult<LightState>> {
+        state.validate()?;
         let key = ResourceKey::new(ResourceType::Light.as_str(), id.clone());
         let pre_write = self.current_observed_map(&key);
         let pre_state = value_from_map(pre_write.as_ref());
@@ -1905,7 +1936,34 @@ impl HueStoreBackend {
         let accepted_at = self.store.now();
         let written_at = crate::state_log::format_timestamp(accepted_at);
         self.call_metrics.mark_accept(accepted_at);
-        let result = result?;
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                if error.category() != ErrorCategory::Rejected {
+                    return Err(error);
+                }
+                let (mut status, reason) = error_write_status_reason(&error);
+                let diagnostics = error.diagnostics().to_vec();
+                let observed = Value::Object(self.observe_after_write(&key));
+                let changed = changed_fields(&pre_state, &observed, &expected);
+                if !changed.is_empty() {
+                    status = WriteStatus::Partial;
+                }
+                return Ok(HueWriteResult::new(
+                    id.clone(),
+                    ResourceType::Light,
+                    state.clone(),
+                    false,
+                    observed.clone(),
+                    diagnostics,
+                )
+                .with_status_reason(status, reason)
+                .with_states(pre_state, expected, observed, changed)
+                .with_light_ids(vec![id.as_str().to_owned()], Vec::new())
+                .with_written_at(written_at)
+                .with_verification(Vec::new(), None));
+            }
+        };
         self.record_transition(
             &[key.clone()],
             accepted_at,
@@ -1914,7 +1972,11 @@ impl HueStoreBackend {
                 .and_then(DynamicsState::duration_ms)
                 .unwrap_or(0),
         );
-        let (verified, observed, attempts) = self.confirm_write(&key, &requested, verification)?;
+        let (verified, mut observed, attempts) =
+            self.confirm_write(&key, &requested, verification)?;
+        if !verified && verification.is_enabled() {
+            observed = Value::Object(self.observe_after_write(&key));
+        }
         let mut confirmed_at = None;
         if verification.is_enabled() {
             let event_at = self.store.now();
@@ -1957,6 +2019,7 @@ impl HueStoreBackend {
         state: &GroupedLightState,
         verification: Verification,
     ) -> HueResult<HueWriteResult<GroupedLightState>> {
+        state.validate()?;
         let key = ResourceKey::new(
             ResourceType::GroupedLight.as_str(),
             grouped_light_id.clone(),
@@ -1972,7 +2035,35 @@ impl HueStoreBackend {
         let accepted_at = self.store.now();
         let written_at = crate::state_log::format_timestamp(accepted_at);
         self.call_metrics.mark_accept(accepted_at);
-        let result = result?;
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                if error.category() != ErrorCategory::Rejected {
+                    return Err(error);
+                }
+                let (mut status, reason) = error_write_status_reason(&error);
+                let diagnostics = error.diagnostics().to_vec();
+                let observed = Value::Object(self.observe_after_write(&key));
+                let changed = changed_fields(&pre_state, &observed, &expected);
+                if !changed.is_empty() {
+                    status = WriteStatus::Partial;
+                }
+                let (affected, skipped) = self.grouped_light_members(grouped_light_id);
+                return Ok(HueWriteResult::new(
+                    grouped_light_id.clone(),
+                    ResourceType::GroupedLight,
+                    state.clone(),
+                    false,
+                    observed.clone(),
+                    diagnostics,
+                )
+                .with_status_reason(status, reason)
+                .with_states(pre_state, expected, observed, changed)
+                .with_light_ids(affected, skipped)
+                .with_written_at(written_at)
+                .with_verification(Vec::new(), None));
+            }
+        };
         let (affected, skipped) = self.grouped_light_members(grouped_light_id);
         let mut transition_keys = vec![key.clone()];
         transition_keys.extend(affected.iter().map(|member| {
@@ -1989,7 +2080,11 @@ impl HueStoreBackend {
                 .and_then(DynamicsState::duration_ms)
                 .unwrap_or(0),
         );
-        let (verified, observed, attempts) = self.confirm_write(&key, &requested, verification)?;
+        let (verified, mut observed, attempts) =
+            self.confirm_write(&key, &requested, verification)?;
+        if !verified && verification.is_enabled() {
+            observed = Value::Object(self.observe_after_write(&key));
+        }
         let mut confirmed_at = None;
         if verification.is_enabled() {
             let event_at = self.store.now();
@@ -2183,6 +2278,7 @@ impl HueBackend for HueStoreBackend {
         scene_id: &ResourceId,
         recall: &SceneRecall,
     ) -> HueResult<SceneRecallResult> {
+        recall.validate()?;
         if !self.connected() {
             self.refresh_all()?;
         }
@@ -2194,6 +2290,13 @@ impl HueBackend for HueStoreBackend {
                 .ok_or_else(|| HueError::not_found(format!("scene {scene_id} was not found")))
         })?;
         let expected = expected_scene_lights(&scene, recall);
+        let pre_observed: BTreeMap<ResourceId, Map<String, Value>> = expected
+            .keys()
+            .map(|id| {
+                let key = ResourceKey::new(ResourceType::Light.as_str(), id.clone());
+                (id.clone(), self.current_observed_map(&key).unwrap_or_default())
+            })
+            .collect();
         let transition_keys: Vec<ResourceKey> = expected
             .keys()
             .map(|id| ResourceKey::new(ResourceType::Light.as_str(), id.clone()))
@@ -2203,7 +2306,49 @@ impl HueBackend for HueStoreBackend {
         let result = self.service.recall_scene(scene_id.clone(), *recall);
         let accepted_at = self.store.now();
         self.call_metrics.mark_accept(accepted_at);
-        let result = result?;
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                if error.category() != ErrorCategory::Rejected || expected.is_empty() {
+                    return Err(error);
+                }
+                let (base_status, reason) = error_write_status_reason(&error);
+                let diagnostics = error.diagnostics().to_vec();
+                let mut lights = Vec::with_capacity(expected.len());
+                for (id, expected_fields) in &expected {
+                    let key = ResourceKey::new(ResourceType::Light.as_str(), id.clone());
+                    let post = Value::Object(self.observe_after_write(&key));
+                    let pre = pre_observed
+                        .get(id)
+                        .map(|fields| Value::Object(fields.clone()))
+                        .unwrap_or(Value::Null);
+                    let expected_value = Value::Object(expected_fields.clone());
+                    let changed = changed_fields(&pre, &post, &expected_value);
+                    let status = if changed.is_empty() {
+                        base_status
+                    } else {
+                        WriteStatus::Partial
+                    };
+                    lights.push(
+                        SceneLightResult::new(
+                            id.clone(),
+                            false,
+                            post,
+                            Some(error.clone()),
+                        )
+                        .with_status_reason(status, reason),
+                    );
+                }
+                return Ok(SceneRecallResult::new(
+                    scene_id.clone(),
+                    ResourceType::Scene,
+                    *recall,
+                    false,
+                    lights,
+                    diagnostics,
+                ));
+            }
+        };
         self.record_transition(&transition_keys, accepted_at, transition_duration);
         let diagnostics = result.diagnostics().to_vec();
         let resource_id = result.resource_id().clone();

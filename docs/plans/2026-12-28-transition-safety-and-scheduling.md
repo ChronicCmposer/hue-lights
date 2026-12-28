@@ -1,6 +1,6 @@
 ---
 status: in-progress
-phase: 2
+phase: 3
 updated: 2026-12-28
 ---
 
@@ -177,25 +177,25 @@ Settled by design grilling on 2026-12-28 (Q1-Q18), then confirmed by the user.
 
 ### Phase P3: Harness write rejection, transition recording, and observed refresh
 
-- [ ] P3.1 In `core/harness/src/backend.rs`, stop recording transition timing for rejected writes:
+- [x] P3.1 In `core/harness/src/backend.rs`, stop recording transition timing for rejected writes:
   only accepted writes push pending transitions and call `record_transition`. Rejected envelope
   errors surface as target failures, never as `applied_unverified`.
-- [ ] P3.2 Classify rejected writes: `rejected` when no requested field changed, `partial` when at
+- [x] P3.2 Classify rejected writes: `rejected` when no requested field changed, `partial` when at
   least one requested field changed in the post-write live state. Preserve bridge diagnostics and
   never auto-rollback.
-- [ ] P3.3 Add a bounded post-write observed refresh used after every write attempt including
+- [x] P3.3 Add a bounded post-write observed refresh used after every write attempt including
   rejected writes and `verify: false`: settle through the existing confirmation loop when possible
   or perform one live read, then set `observed`, `post_state`, and `changed_fields` from that
   snapshot. Keep the injectable clock and mock service deterministic; do not break sequence-clock
   tests.
-- [ ] P3.4 Ensure out-of-cap durations fail before any bridge request (zero PUT metric) and leave
+- [x] P3.4 Ensure out-of-cap durations fail before any bridge request (zero PUT metric) and leave
   state untouched; ensure rejected durations never appear in later `dynamics`/transition reads.
-- [ ] P3.5 Add tests in `core/harness/tests/backend_test.rs` covering acceptance tests 2, 4, 5, and
+- [x] P3.5 Add tests in `core/harness/tests/backend_test.rs` covering acceptance tests 2, 4, 5, and
   7, accepted 6,000,000 transition timing, and `verify: false`/omitted write observed accuracy and
   timing.
-- [ ] P3.6 Verify: `bazel build //core/harness:harness_lib --jobs=1` and
+- [x] P3.6 Verify: `bazel build //core/harness:harness_lib --jobs=1` and
   `bazel test //core/harness:backend_test //core/harness:store_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P3.7 Review and log defects; commit locally.
+- [x] P3.7 Review and log defects; commit locally.
 
 ### Phase P4: libhue scheduling and diagnostic resource APIs with validation
 
@@ -303,3 +303,5 @@ Settled by design grilling on 2026-12-28 (Q1-Q18), then confirmed by the user.
 - 2026-12-28: Phase P1 complete (P1.1-P1.7). Verification: `bazel build //core/libhue:libhue --jobs=1` passed; `bazel test //core/libhue:state_test //core/libhue:mutation_test //core/libhue:client_test //core/libhue:resource_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 6/6; `bazel build //core/... //tools/... --jobs=1` passed 50 targets. Review found no code defect; defect P1-01 fixed the Phase P1.6 build target typo. No open Critical or High defect; Phase P2 may proceed.
 
 - 2026-12-28: Phase P2 complete (P2.1-P2.7). Verification: `bazel build //core/tools/tools --jobs=1` passed; `bazel test //core/tools:read_tools_test //core/tools:mutation_tools_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 4/4; compatibility check `bazel build //core/... //tools/... --jobs=1` passed 50 targets. Review found no defects; no open Critical or High defect. Phase P3 may proceed.
+
+- 2026-12-28: Phase P3 complete (P3.1-P3.7). Verification: `bazel build //core/harness:harness_lib --jobs=1` passed; `bazel test //core/harness:backend_test //core/harness:store_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 4/4. Review found no code defects; obsolete advisory-success tests were updated to the rejected-write contract. No open Critical or High defect; Phase P4 may proceed.
