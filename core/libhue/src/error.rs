@@ -34,6 +34,7 @@ pub enum ErrorCategory {
     Protocol,
     NotFound,
     Validation,
+    Rejected,
 }
 
 impl ErrorCategory {
@@ -48,6 +49,7 @@ impl ErrorCategory {
             Self::Protocol => "protocol",
             Self::NotFound => "not_found",
             Self::Validation => "validation",
+            Self::Rejected => "rejected",
         }
     }
 }
@@ -63,6 +65,7 @@ pub struct HueError {
     category: ErrorCategory,
     context: String,
     status_code: Option<u16>,
+    diagnostics: Vec<String>,
 }
 
 impl HueError {
@@ -71,6 +74,7 @@ impl HueError {
             category,
             context: context.into(),
             status_code: None,
+            diagnostics: Vec::new(),
         }
     }
 
@@ -99,6 +103,7 @@ impl HueError {
             category: ErrorCategory::Http,
             context: context.into(),
             status_code: Some(status_code),
+            diagnostics: Vec::new(),
         }
     }
 
@@ -118,6 +123,20 @@ impl HueError {
         Self::new(ErrorCategory::Validation, context)
     }
 
+    pub fn rejected(context: impl Into<String>, diagnostics: Vec<String>) -> Self {
+        Self {
+            category: ErrorCategory::Rejected,
+            context: context.into(),
+            status_code: None,
+            diagnostics,
+        }
+    }
+
+    pub fn with_diagnostics(mut self, diagnostics: Vec<String>) -> Self {
+        self.diagnostics = diagnostics;
+        self
+    }
+
     pub fn category(&self) -> ErrorCategory {
         self.category
     }
@@ -128,6 +147,10 @@ impl HueError {
 
     pub fn status_code(&self) -> Option<u16> {
         self.status_code
+    }
+
+    pub fn diagnostics(&self) -> &[String] {
+        &self.diagnostics
     }
 }
 

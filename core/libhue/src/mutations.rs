@@ -64,13 +64,12 @@ impl HueClient {
         state.validate()?;
         let path = format!("/clip/v2/resource/light/{}", id.as_str());
         let what = format!("light {id}");
-        let diagnostics = send_mutation(self, &path, &what, id, "light", state).await?;
-        Ok(MutationResult {
-            resource_id: id.clone(),
-            resource_type: ResourceType::Light,
-            state: state.clone(),
-            diagnostics,
-        })
+        send_mutation(self, &path, &what, id, "light", state).await?;
+        Ok(MutationResult::new(
+            id.clone(),
+            ResourceType::Light,
+            state.clone(),
+        ))
     }
 
     pub async fn set_group(
@@ -84,7 +83,7 @@ impl HueClient {
             grouped_light_id.as_str()
         );
         let what = format!("grouped light {grouped_light_id}");
-        let diagnostics = send_mutation(
+        send_mutation(
             self,
             &path,
             &what,
@@ -93,12 +92,11 @@ impl HueClient {
             state,
         )
         .await?;
-        Ok(MutationResult {
-            resource_id: grouped_light_id.clone(),
-            resource_type: ResourceType::GroupedLight,
-            state: state.clone(),
-            diagnostics,
-        })
+        Ok(MutationResult::new(
+            grouped_light_id.clone(),
+            ResourceType::GroupedLight,
+            state.clone(),
+        ))
     }
 
     pub async fn recall_scene(
@@ -110,13 +108,12 @@ impl HueClient {
         let body = SceneRecallBody { recall };
         let path = format!("/clip/v2/resource/scene/{}", scene_id.as_str());
         let what = format!("scene {scene_id}");
-        let diagnostics = send_mutation(self, &path, &what, scene_id, "scene", &body).await?;
-        Ok(MutationResult {
-            resource_id: scene_id.clone(),
-            resource_type: ResourceType::Scene,
-            state: *recall,
-            diagnostics,
-        })
+        send_mutation(self, &path, &what, scene_id, "scene", &body).await?;
+        Ok(MutationResult::new(
+            scene_id.clone(),
+            ResourceType::Scene,
+            *recall,
+        ))
     }
 }
 
@@ -127,7 +124,7 @@ async fn send_mutation<B: Serialize>(
     target_id: &ResourceId,
     target_type: &str,
     body: &B,
-) -> Result<Vec<String>, HueError> {
+) -> Result<(), HueError> {
     let what = client.redact(what);
     let encoded = serde_json::to_string(body).map_err(|error| {
         HueError::validation(client.redact(&format!("failed to encode {what}: {error}")))
@@ -143,16 +140,23 @@ async fn send_mutation<B: Serialize>(
         .iter()
         .map(|error| client.redact(error.description()))
         .collect();
-    if diagnostics.is_empty() {
-        let confirmed = envelope
-            .data()
-            .iter()
-            .any(|identifier| identifier.rid() == target_id && identifier.rtype() == target_type);
-        if !confirmed {
-            return Err(HueError::protocol(client.redact(&format!(
-                "{what} command response did not confirm the target resource"
-            ))));
-        }
+    if !diagnostics.is_empty() {
+        return Err(HueError::rejected(
+            client.redact(&format!(
+                "{what} command was rejected by the bridge: {}",
+                diagnostics.join("; ")
+            )),
+            diagnostics,
+        ));
     }
-    Ok(diagnostics)
+    let confirmed = envelope
+        .data()
+        .iter()
+        .any(|identifier| identifier.rid() == target_id && identifier.rtype() == target_type);
+    if !confirmed {
+        return Err(HueError::protocol(client.redact(&format!(
+            "{what} command response did not confirm the target resource"
+        ))));
+    }
+    Ok(())
 }

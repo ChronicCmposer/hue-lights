@@ -605,6 +605,7 @@ fn unauthorized_and_bridge_error_responses_are_stable_and_secret_free() {
             assert_eq!(error.category(), ErrorCategory::Http);
             assert_eq!(error.status_code(), Some(status));
             assert!(error.context().contains("HTTP"));
+            assert_eq!(error.diagnostics(), &["[REDACTED]".to_owned()]);
             let rendered = format!("{error} {error:?}");
             assert!(!rendered.contains(APP_KEY));
             assert_eq!(server.requests().len(), 1);
@@ -625,9 +626,39 @@ fn unauthorized_and_bridge_error_responses_are_stable_and_secret_free() {
                 .context()
                 .contains("bridge reported error 400 for light list")
         );
+        assert_eq!(error.diagnostics(), &["[REDACTED]".to_owned()]);
         let rendered = format!("{error} {error:?}");
         assert!(!rendered.contains(APP_KEY));
         assert_eq!(server.requests().len(), 1);
+        server.stop().await;
+    });
+}
+
+#[test]
+fn bridge_error_envelopes_carry_all_redacted_diagnostics() {
+    runtime().block_on(async {
+        let body = serde_json::to_string(&json!({
+            "errors": [
+                {"description": "first failure", "type": 400},
+                {"description": APP_KEY, "type": 400}
+            ],
+            "data": []
+        }))
+        .expect("error body");
+        let server = MockBridge::start(vec![(
+            "/clip/v2/resource/light",
+            MockResponse::ok(body),
+        )])
+        .await;
+        let client = client_for(&server);
+        let error = client.list_lights().await.expect_err("rejected envelope");
+        assert_eq!(error.category(), ErrorCategory::Http);
+        assert_eq!(error.status_code(), Some(400));
+        assert_eq!(
+            error.diagnostics(),
+            &["first failure".to_owned(), "[REDACTED]".to_owned()]
+        );
+        assert!(!format!("{error} {error:?}").contains(APP_KEY));
         server.stop().await;
     });
 }

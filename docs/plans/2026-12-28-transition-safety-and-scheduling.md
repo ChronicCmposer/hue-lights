@@ -1,6 +1,6 @@
 ---
 status: in-progress
-phase: 0
+phase: 1
 updated: 2026-12-28
 ---
 
@@ -130,27 +130,27 @@ Settled by design grilling on 2026-12-28 (Q1-Q18), then confirmed by the user.
 
 ### Phase P1: libhue duration cap, rejection diagnostics, and HTTP error bodies
 
-- [ ] P1.1 In `core/libhue/src/state.rs`, add public `MAX_TRANSITION_DURATION_MS: u32 = 6_000_000`
+- [x] P1.1 In `core/libhue/src/state.rs`, add public `MAX_TRANSITION_DURATION_MS: u32 = 6_000_000`
   and enforce it in dynamics validation for lights and grouped lights and in scene recall duration
   validation. Validation errors are category `validation` and name the maximum.
-- [ ] P1.2 In `core/libhue/src/error.rs`, add `ErrorCategory::Rejected` (`"rejected"`) and optional
+- [x] P1.2 In `core/libhue/src/error.rs`, add `ErrorCategory::Rejected` (`"rejected"`) and optional
   diagnostics to `HueError` with a constructor and accessor; keep existing constructors working.
-- [ ] P1.3 In `core/libhue/src/client.rs`, read the response body on non-2xx responses within the
+- [x] P1.3 In `core/libhue/src/client.rs`, read the response body on non-2xx responses within the
   response-size bound, parse CLIP error envelope `errors[].description` into redacted diagnostics,
   and fall back to a bounded redacted body snippet. Preserve retry policy and existing timeout and
   malformed-body behavior.
-- [ ] P1.4 In `core/libhue/src/mutations.rs`, treat any non-empty envelope error list as
+- [x] P1.4 In `core/libhue/src/mutations.rs`, treat any non-empty envelope error list as
   `HueError::rejected` with diagnostics instead of returning `Ok` with diagnostics; only a clean
   envelope proceeds to target confirmation. Update `resources.rs` envelope errors to carry
   diagnostics on their returned errors. Keep `MutationResult` diagnostics behavior coherent (empty
   for accepted mutations).
-- [ ] P1.5 Update and add tests in `core/libhue/tests/state_test.rs`, `mutation_test.rs`,
+- [x] P1.5 Update and add tests in `core/libhue/tests/state_test.rs`, `mutation_test.rs`,
   `client_test.rs`, `resource_test.rs`: 6,000,000 accepted, 6,000,001 rejected before any request,
   envelope error -> rejected error with diagnostics and no confirmation success, HTTP 400 body
   parsed and fallback truncated/redacted, advisory diagnostics no longer surface as success.
-- [ ] P1.6 Verify: `bazel build //core/libhue/libhue --jobs=1` and
+- [x] P1.6 Verify: `bazel build //core/libhue:libhue --jobs=1` and
   `bazel test //core/libhue:state_test //core/libhue:mutation_test //core/libhue:client_test //core/libhue:resource_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P1.7 Review and log defects (`P1-NN` or `No defects found.` with what was checked); commit
+- [x] P1.7 Review and log defects (`P1-NN` or `No defects found.` with what was checked); commit
   locally.
 
 ### Phase P2: Tools schemas, verify default cap, and rejected write result contract
@@ -297,3 +297,7 @@ Settled by design grilling on 2026-12-28 (Q1-Q18), then confirmed by the user.
   `git diff --check`, and no open `Critical` or `High` defect.
 - [ ] P8.3 Mark this plan complete (`status: complete`, phase 8) in both copies, log defects
   (`P8-NN` or `No defects found.`), and commit locally. No push, tag, publish, deploy, or release.
+
+## Notes
+
+- 2026-12-28: Phase P1 complete (P1.1-P1.7). Verification: `bazel build //core/libhue:libhue --jobs=1` passed; `bazel test //core/libhue:state_test //core/libhue:mutation_test //core/libhue:client_test //core/libhue:resource_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 6/6; `bazel build //core/... //tools/... --jobs=1` passed 50 targets. Review found no code defect; defect P1-01 fixed the Phase P1.6 build target typo. No open Critical or High defect; Phase P2 may proceed.

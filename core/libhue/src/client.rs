@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use ring::rand::{SecureRandom, SystemRandom};
+use serde::Deserialize;
 
 use crate::endpoint::BridgeEndpoint;
 use crate::error::{ErrorCategory, HueError};
@@ -11,6 +12,18 @@ use crate::trust::BridgeTrustConfig;
 
 const APPLICATION_KEY_HEADER: &str = "hue-application-key";
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ERROR_BODY_SNIPPET_CHARS: usize = 256;
+
+#[derive(Deserialize)]
+struct ErrorEnvelope {
+    #[serde(default)]
+    errors: Vec<ErrorItem>,
+}
+
+#[derive(Deserialize)]
+struct ErrorItem {
+    description: String,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HttpTimeouts {
@@ -329,7 +342,7 @@ impl HueClient {
     pub(crate) async fn open_event_stream(&self) -> Result<reqwest::Response, HueError> {
         let path = crate::events::EVENTSTREAM_PATH;
         let url = self.request_url(path);
-        let response = self
+        let mut response = self
             .stream_client
             .get(&url)
             .header(ACCEPT, "text/event-stream")
@@ -338,10 +351,13 @@ impl HueClient {
             .map_err(|error| self.map_reqwest_error(&reqwest::Method::GET, path, &error))?;
         let status = response.status().as_u16();
         if !(200..=299).contains(&status) {
-            return Err(HueError::http_status(
-                status,
-                self.redact(&format!("GET {path} returned HTTP {status}")),
-            ));
+            let bytes = self
+                .read_error_body(&reqwest::Method::GET, path, &mut response)
+                .await?;
+            let body = String::from_utf8_lossy(&bytes);
+            let context = self.redact(&format!("GET {path} returned HTTP {status}"));
+            return Err(HueError::http_status(status, context)
+                .with_diagnostics(self.error_body_diagnostics(&body)));
         }
         let content_type = response
             .headers()
@@ -378,14 +394,30 @@ impl HueClient {
             .map_err(|error| self.map_reqwest_error(&method, path, &error))?;
         let status = response.status().as_u16();
         if !(200..=299).contains(&status) {
+            let bytes = self.read_error_body(&method, path, &mut response).await?;
+            let body = String::from_utf8_lossy(&bytes);
             let context = self.redact(&format!("{method} {path} returned HTTP {status}"));
-            return Err(HueError::http_status(status, context));
+            return Err(HueError::http_status(status, context)
+                .with_diagnostics(self.error_body_diagnostics(&body)));
         }
+        let bytes = self.read_response_body(&method, path, &mut response).await?;
+        let body = String::from_utf8(bytes).map_err(|_| {
+            HueError::protocol(self.redact(&format!("{method} {path} response is not valid UTF-8")))
+        })?;
+        Ok(HueResponse { status, body })
+    }
+
+    async fn read_response_body(
+        &self,
+        method: &reqwest::Method,
+        path: &str,
+        response: &mut reqwest::Response,
+    ) -> Result<Vec<u8>, HueError> {
         let mut bytes = Vec::new();
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|error| self.map_reqwest_error(&method, path, &error))?
+            .map_err(|error| self.map_reqwest_error(method, path, &error))?
         {
             if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
                 return Err(HueError::protocol(self.redact(&format!(
@@ -394,10 +426,48 @@ impl HueClient {
             }
             bytes.extend_from_slice(&chunk);
         }
-        let body = String::from_utf8(bytes).map_err(|_| {
-            HueError::protocol(self.redact(&format!("{method} {path} response is not valid UTF-8")))
-        })?;
-        Ok(HueResponse { status, body })
+        Ok(bytes)
+    }
+
+    async fn read_error_body(
+        &self,
+        method: &reqwest::Method,
+        path: &str,
+        response: &mut reqwest::Response,
+    ) -> Result<Vec<u8>, HueError> {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| self.map_reqwest_error(method, path, &error))?
+        {
+            let remaining = MAX_RESPONSE_BYTES.saturating_sub(bytes.len());
+            if chunk.len() > remaining {
+                bytes.extend_from_slice(&chunk[..remaining]);
+                break;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+
+    fn error_body_diagnostics(&self, body: &str) -> Vec<String> {
+        if let Ok(envelope) = serde_json::from_str::<ErrorEnvelope>(body) {
+            let diagnostics: Vec<String> = envelope
+                .errors
+                .into_iter()
+                .map(|error| self.redact(&error.description))
+                .collect();
+            if !diagnostics.is_empty() {
+                return diagnostics;
+            }
+        }
+        let snippet = error_body_snippet(body);
+        if snippet.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.redact(&snippet)]
+        }
     }
 
     fn map_reqwest_error(
@@ -463,6 +533,19 @@ pub(crate) fn map_reqwest_error(
         return HueError::tls(redacted);
     }
     HueError::http(redacted)
+}
+
+fn error_body_snippet(body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.chars().count() <= MAX_ERROR_BODY_SNIPPET_CHARS {
+        return trimmed.to_owned();
+    }
+    let mut snippet: String = trimmed
+        .chars()
+        .take(MAX_ERROR_BODY_SNIPPET_CHARS - 3)
+        .collect();
+    snippet.push_str("...");
+    snippet
 }
 
 fn is_retryable(error: &HueError) -> bool {

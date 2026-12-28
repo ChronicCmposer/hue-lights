@@ -26,7 +26,9 @@ pub use models::{
 };
 pub use mutations::MutationResult;
 pub use resources::{GroupKind, GroupView, build_group_views};
-pub use state::{GroupedLightState, LightState, SceneRecall};
+pub use state::{
+    GroupedLightState, LightState, MAX_TRANSITION_DURATION_MS, SceneRecall,
+};
 pub use ssdp::{
     BridgeAdvertisement, DEFAULT_SSDP_TIMEOUT, MAX_SSDP_DATAGRAM_BYTES, SSDP_M_SEARCH_REQUEST,
     discover_bridge, discover_bridge_at, discover_bridge_with_timeout, parse_ssdp_response,

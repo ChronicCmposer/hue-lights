@@ -12,6 +12,7 @@ pub const SPEED_MIN: f64 = 0.0;
 pub const SPEED_MAX: f64 = 1.0;
 pub const GRADIENT_POINTS_MIN: usize = 2;
 pub const GRADIENT_POINTS_MAX: usize = 5;
+pub const MAX_TRANSITION_DURATION_MS: u32 = 6_000_000;
 pub const SIGNALING_DURATION_MAX_MS: u32 = 65_534_000;
 pub const SIGNALING_COLORS_MIN: usize = 1;
 pub const SIGNALING_COLORS_MAX: usize = 2;
@@ -349,6 +350,13 @@ impl DynamicsState {
         if self.duration.is_none() && self.speed.is_none() {
             return Err(HueError::validation("dynamics must set duration or speed"));
         }
+        if let Some(duration) = self.duration {
+            if duration > MAX_TRANSITION_DURATION_MS {
+                return Err(HueError::validation(format!(
+                    "dynamics duration must be at most {MAX_TRANSITION_DURATION_MS} ms"
+                )));
+            }
+        }
         if let Some(speed) = self.speed {
             validate_number("dynamics speed", speed, SPEED_MIN, SPEED_MAX)?;
         }
@@ -476,6 +484,13 @@ impl SceneRecall {
     }
 
     pub fn validate(&self) -> Result<(), HueError> {
+        if let Some(duration) = self.duration {
+            if duration > MAX_TRANSITION_DURATION_MS {
+                return Err(HueError::validation(format!(
+                    "scene recall duration must be at most {MAX_TRANSITION_DURATION_MS} ms"
+                )));
+            }
+        }
         if let Some(dimming) = &self.dimming {
             dimming.validate()?;
         }

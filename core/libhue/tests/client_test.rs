@@ -449,13 +449,13 @@ fn client_errors_and_debug_output_redact_application_key() {
         let rendered = format!("{error} {error:?}");
         assert!(!rendered.contains(APP_KEY));
         assert!(rendered.contains("[REDACTED]"));
-        assert!(!rendered.contains("error"));
+        assert_eq!(error.diagnostics(), &["{\"error\":\"[REDACTED]\"}".to_owned()]);
         server.stop().await;
     });
 }
 
 #[test]
-fn client_maps_unauthorized_status_without_response_body() {
+fn client_maps_unauthorized_status_with_fallback_body_diagnostic() {
     runtime().block_on(async {
         let server =
             MockBridge::start(vec![MockResponse::status(401, "sensitive-body-value")]).await;
@@ -470,6 +470,66 @@ fn client_maps_unauthorized_status_without_response_body() {
         assert_eq!(error.status_code(), Some(401));
         assert!(error.context().contains("HTTP 401"));
         assert!(!error.context().contains("sensitive-body-value"));
+        assert_eq!(error.diagnostics(), &["sensitive-body-value".to_owned()]);
+        server.stop().await;
+    });
+}
+
+#[test]
+fn client_parses_non_2xx_clip_error_body_into_redacted_diagnostics() {
+    runtime().block_on(async {
+        let body = format!(
+            "{{\"errors\":[{{\"description\":\"first {APP_KEY}\",\"type\":400}},{{\"description\":\"second failure\",\"type\":400}}],\"data\":[]}}"
+        );
+        let server = MockBridge::start(vec![MockResponse::status(400, body)]).await;
+        let trust = trust_for(BRIDGE_CERT_DER, APP_KEY);
+        let client = HueClient::with_options(server.endpoint.clone(), trust, fast_options())
+            .expect("client");
+        let error = client.get("/clip/v2/resource").await.expect_err("HTTP 400");
+        assert_eq!(error.category(), ErrorCategory::Http);
+        assert_eq!(error.status_code(), Some(400));
+        assert!(error.context().contains("HTTP 400"));
+        assert_eq!(
+            error.diagnostics(),
+            &[
+                "first [REDACTED]".to_owned(),
+                "second failure".to_owned()
+            ]
+        );
+        let rendered = format!("{error} {error:?}");
+        assert!(!rendered.contains(APP_KEY));
+        server.stop().await;
+    });
+}
+
+#[test]
+fn client_non_2xx_fallback_body_snippet_is_bounded_and_redacted() {
+    runtime().block_on(async {
+        let body = format!("start {APP_KEY} {}", "y".repeat(1000));
+        let server = MockBridge::start(vec![MockResponse::status(400, body)]).await;
+        let trust = trust_for(BRIDGE_CERT_DER, APP_KEY);
+        let client = HueClient::with_options(server.endpoint.clone(), trust, fast_options())
+            .expect("client");
+        let error = client.get("/clip/v2/resource").await.expect_err("HTTP 400");
+        let diagnostics = error.diagnostics();
+        assert_eq!(diagnostics.len(), 1);
+        let diagnostic = &diagnostics[0];
+        assert!(diagnostic.chars().count() <= 256);
+        assert!(diagnostic.ends_with("..."));
+        assert!(diagnostic.contains("[REDACTED]"));
+        assert!(!diagnostic.contains(APP_KEY));
+        server.stop().await;
+
+        let server =
+            MockBridge::start(vec![MockResponse::status(400, "é".repeat(400))]).await;
+        let trust = trust_for(BRIDGE_CERT_DER, APP_KEY);
+        let client = HueClient::with_options(server.endpoint.clone(), trust, fast_options())
+            .expect("client");
+        let error = client.get("/clip/v2/resource").await.expect_err("HTTP 400");
+        let diagnostics = error.diagnostics();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].chars().count(), 256);
+        assert!(diagnostics[0].ends_with("..."));
         server.stop().await;
     });
 }

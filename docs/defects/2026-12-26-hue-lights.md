@@ -652,3 +652,13 @@ Checked: Phase S2 diff (`core/harness/tests/host_test.rs`, `core/harness/tests/h
 
 No defects found.
 Checked: Full gate `bazel build //... --jobs=1` passed (252 targets, 931 actions), `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors` passed 124/124, and `bazel run //tools:verify --jobs=1` passed 124/124. Audited the complete plan diff (`76bce2b..HEAD`): changed files `core/harness/src/actions.rs`, `core/harness/src/harness.rs`, `core/harness/src/state_log.rs`, `core/harness/src/store.rs`, `core/harness/tests/store_test.rs`, `core/harness/tests/host_test.rs`, `core/harness/tests/host_binary_test.rs`, `core/harness/tests/e2e_test.rs`, `core/harness/README.md`, `docs/plans/2026-12-28-state-log-deltas.md`, and `docs/defects/2026-12-26-hue-lights.md`; comment-free Rust sources; ownership/modes `999:992` with directories `0770` and files `0660`; no unrelated edits; no public replay helper or delta export (`StateDelta` and delta change types are crate-private, replay helper is test-private); README contract current; run-local and repository plan copies identical; `git diff --check` clean; no open Critical or High defect; no push, tag, publish, or deploy.
+
+## Phase P1 — libhue duration cap, rejection diagnostics, and HTTP error bodies — 2026-12-28
+
+### P1-01
+- Severity: Low
+- Category: Plan / verification command
+- Status: fixed
+- Evidence: Running the Phase P1.6 command `bazel build //core/libhue/libhue --jobs=1` failed with `no such package 'core/libhue/libhue': BUILD file not found`; the repository package target is `//core/libhue:libhue`, which built successfully after the documented fresh-checkout workspace-status bootstrap.
+- Description: The Phase P1.6 verification command named a non-existent Bazel package path for the libhue library target.
+- Resolution or next step: Corrected P1.6 in both synchronized plan copies to `bazel build //core/libhue:libhue --jobs=1` and ran the canonical target and required tests successfully. No code defect was found in the Phase P1 review; no open Critical or High defect remains.

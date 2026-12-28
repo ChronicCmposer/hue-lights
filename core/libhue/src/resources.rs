@@ -132,7 +132,9 @@ pub(crate) fn decode_envelope<T: DeserializeOwned>(
 
 pub(crate) fn map_not_found(error: HueError, what: &str) -> HueError {
     if error.category() == ErrorCategory::Http && error.status_code() == Some(404) {
-        return HueError::not_found(format!("{what} was not found"));
+        let diagnostics = error.diagnostics().to_vec();
+        return HueError::not_found(format!("{what} was not found"))
+            .with_diagnostics(diagnostics);
     }
     error
 }
@@ -145,18 +147,25 @@ pub(crate) fn map_envelope_errors(
     let Some(error) = errors.first() else {
         return Ok(());
     };
+    let diagnostics: Vec<String> = errors
+        .iter()
+        .map(|error| client.redact(error.description()))
+        .collect();
     let description = client.redact(error.description());
     match error.error_type() {
-        Some(404) => Err(HueError::not_found(format!("{what} was not found"))),
+        Some(404) => Err(HueError::not_found(format!("{what} was not found"))
+            .with_diagnostics(diagnostics)),
         Some(code) => Err(HueError::http_status(
             code,
             client.redact(&format!(
                 "bridge reported error {code} for {what}: {description}"
             )),
-        )),
+        )
+        .with_diagnostics(diagnostics)),
         None => Err(HueError::http(client.redact(&format!(
             "bridge reported an error for {what}: {description}"
-        )))),
+        )))
+        .with_diagnostics(diagnostics)),
     }
 }
 

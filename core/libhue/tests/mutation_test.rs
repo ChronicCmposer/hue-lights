@@ -9,7 +9,7 @@ use libhue::state::{
 };
 use libhue::{
     BridgeEndpoint, BridgeTrustConfig, ErrorCategory, HueClient, HueClientOptions, HttpTimeouts,
-    ResourceId, ResourceType, RetryPolicy,
+    MAX_TRANSITION_DURATION_MS, ResourceId, ResourceType, RetryPolicy,
 };
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -548,11 +548,114 @@ fn malformed_states_cause_no_http_request() {
                 .await
                 .expect_err("bad recall dimming")
                 .category(),
+            client
+                .set_light(
+                    &light_id,
+                    &LightState::new().with_dynamics(
+                        DynamicsState::new().with_duration(MAX_TRANSITION_DURATION_MS + 1),
+                    ),
+                )
+                .await
+                .expect_err("over-cap light dynamics")
+                .category(),
+            client
+                .set_group(
+                    &group_id,
+                    &GroupedLightState::new().with_dynamics(
+                        DynamicsState::new().with_duration(MAX_TRANSITION_DURATION_MS + 1),
+                    ),
+                )
+                .await
+                .expect_err("over-cap grouped light dynamics")
+                .category(),
+            client
+                .recall_scene(
+                    &scene_id,
+                    &SceneRecall::new(RecallAction::Active)
+                        .with_duration(MAX_TRANSITION_DURATION_MS + 1),
+                )
+                .await
+                .expect_err("over-cap scene recall")
+                .category(),
         ];
         for (index, category) in cases.into_iter().enumerate() {
             assert_eq!(category, ErrorCategory::Validation, "case {index}");
         }
         assert!(server.requests().is_empty());
+        server.stop().await;
+    });
+}
+
+#[test]
+fn transition_duration_cap_accepts_maximum_and_rejects_above_before_request() {
+    runtime().block_on(async {
+        let server = MockBridge::start(vec![
+            (
+                "PUT",
+                "/clip/v2/resource/light/light-max",
+                ok_command(vec![target_identifier("light-max", "light")]),
+            ),
+            (
+                "PUT",
+                "/clip/v2/resource/grouped_light/gl-max",
+                ok_command(vec![target_identifier("gl-max", "grouped_light")]),
+            ),
+            (
+                "PUT",
+                "/clip/v2/resource/scene/scene-max",
+                ok_command(vec![target_identifier("scene-max", "scene")]),
+            ),
+        ])
+        .await;
+        let client = client_for(&server);
+        let light_id = ResourceId::parse("light-max").expect("light id");
+        let group_id = ResourceId::parse("gl-max").expect("group id");
+        let scene_id = ResourceId::parse("scene-max").expect("scene id");
+        let max_light = LightState::new()
+            .with_dynamics(DynamicsState::new().with_duration(MAX_TRANSITION_DURATION_MS));
+        let max_group = GroupedLightState::new()
+            .with_dynamics(DynamicsState::new().with_duration(MAX_TRANSITION_DURATION_MS));
+        let max_recall = SceneRecall::new(RecallAction::DynamicPalette)
+            .with_duration(MAX_TRANSITION_DURATION_MS);
+        client
+            .set_light(&light_id, &max_light)
+            .await
+            .expect("maximum light duration");
+        client
+            .set_group(&group_id, &max_group)
+            .await
+            .expect("maximum grouped light duration");
+        client
+            .recall_scene(&scene_id, &max_recall)
+            .await
+            .expect("maximum scene recall duration");
+        assert_eq!(server.requests().len(), 3);
+
+        let over = MAX_TRANSITION_DURATION_MS + 1;
+        let over_light = LightState::new()
+            .with_dynamics(DynamicsState::new().with_duration(over));
+        let error = client
+            .set_light(&light_id, &over_light)
+            .await
+            .expect_err("over-cap light duration");
+        assert_eq!(error.category(), ErrorCategory::Validation);
+        assert!(error.context().contains("6000000"));
+        let over_group = GroupedLightState::new()
+            .with_dynamics(DynamicsState::new().with_duration(over));
+        let error = client
+            .set_group(&group_id, &over_group)
+            .await
+            .expect_err("over-cap grouped light duration");
+        assert_eq!(error.category(), ErrorCategory::Validation);
+        assert!(error.context().contains("6000000"));
+        let over_recall = SceneRecall::new(RecallAction::Active).with_duration(over);
+        let error = client
+            .recall_scene(&scene_id, &over_recall)
+            .await
+            .expect_err("over-cap scene recall duration");
+        assert_eq!(error.category(), ErrorCategory::Validation);
+        assert!(error.context().contains("6000000"));
+        assert_eq!(server.requests().len(), 3);
         server.stop().await;
     });
 }
@@ -655,20 +758,18 @@ fn bridge_errors_are_mapped_for_mutations() {
         assert!(error.context().contains("not found"));
         assert!(!format!("{error} {error:?}").contains(APP_KEY));
 
-        for id in ["light-envelope-404", "light-envelope-400"] {
-            let advisory = client
+        for (id, description) in [
+            ("light-envelope-404", "resource missing"),
+            ("light-envelope-400", "invalid state"),
+        ] {
+            let error = client
                 .set_light(&ResourceId::parse(id).expect("id"), &on_state)
                 .await
-                .expect("HTTP 2xx bridge error is advisory");
-            assert_eq!(
-                advisory.diagnostics(),
-                &[if id == "light-envelope-404" {
-                    "resource missing".to_owned()
-                } else {
-                    "invalid state".to_owned()
-                }]
-            );
-            assert!(!format!("{advisory:?}").contains(APP_KEY));
+                .expect_err("bridge envelope rejection");
+            assert_eq!(error.category(), ErrorCategory::Rejected);
+            assert_eq!(error.diagnostics(), &[description.to_owned()]);
+            assert!(error.context().contains("rejected"));
+            assert!(!format!("{error} {error:?}").contains(APP_KEY));
         }
 
         let error = client
@@ -681,6 +782,7 @@ fn bridge_errors_are_mapped_for_mutations() {
         assert_eq!(error.category(), ErrorCategory::Http);
         assert_eq!(error.status_code(), Some(500));
         assert!(error.context().contains("HTTP 500"));
+        assert_eq!(error.diagnostics(), &["server error".to_owned()]);
         let server_requests = server.requests();
         let http_500_calls = server_requests
             .iter()
@@ -703,18 +805,19 @@ fn bridge_errors_are_mapped_for_mutations() {
         );
         assert!(!format!("{error} {error:?}").contains(APP_KEY));
 
-        let advisory = client
+        let error = client
             .set_light(
                 &ResourceId::parse("light-description-error").expect("id"),
                 &on_state,
             )
             .await
-            .expect("description-only bridge error is advisory");
+            .expect_err("description-only bridge error is rejected");
+        assert_eq!(error.category(), ErrorCategory::Rejected);
         assert_eq!(
-            advisory.diagnostics(),
+            error.diagnostics(),
             &["device (light) is unreachable".to_owned()]
         );
-        assert!(!format!("{advisory:?}").contains(APP_KEY));
+        assert!(!format!("{error} {error:?}").contains(APP_KEY));
 
         let error = client
             .set_light(
@@ -751,11 +854,12 @@ fn bridge_errors_are_mapped_for_mutations() {
         assert!(error.context().contains("grouped light gl-missing"));
         assert!(!format!("{error} {error:?}").contains(APP_KEY));
 
-        let advisory = client
+        let error = client
             .set_group(&ResourceId::parse("gl-advisory").expect("id"), &group_state)
             .await
-            .expect("advisory group error");
-        assert_eq!(advisory.diagnostics(), &["group unreachable".to_owned()]);
+            .expect_err("group envelope rejection");
+        assert_eq!(error.category(), ErrorCategory::Rejected);
+        assert_eq!(error.diagnostics(), &["group unreachable".to_owned()]);
 
         let error = client
             .recall_scene(&ResourceId::parse("scene-403").expect("id"), &recall)
@@ -765,14 +869,15 @@ fn bridge_errors_are_mapped_for_mutations() {
         assert_eq!(error.status_code(), Some(403));
         assert!(error.context().contains("returned HTTP 403"));
 
-        let advisory = client
+        let error = client
             .recall_scene(
                 &ResourceId::parse("scene-advisory").expect("id"),
                 &recall,
             )
             .await
-            .expect("advisory scene error");
-        assert_eq!(advisory.diagnostics(), &["scene unreachable".to_owned()]);
+            .expect_err("scene envelope rejection");
+        assert_eq!(error.category(), ErrorCategory::Rejected);
+        assert_eq!(error.diagnostics(), &["scene unreachable".to_owned()]);
 
         let error = client
             .recall_scene(
@@ -855,16 +960,17 @@ fn mutation_errors_redact_application_key() {
         assert!(!rendered.contains(APP_KEY));
         assert!(error.context().contains("[REDACTED]"));
 
-        let advisory = client
+        let error = client
             .set_light(
                 &ResourceId::parse("light-desc").expect("id"),
                 &on_state,
             )
             .await
-            .expect("description-only secret error is advisory");
-        let rendered = format!("{advisory:?}");
+            .expect_err("description-only secret error is rejected");
+        let rendered = format!("{error} {error:?}");
         assert!(!rendered.contains(APP_KEY));
-        assert_eq!(advisory.diagnostics(), &["[REDACTED]".to_owned()]);
+        assert_eq!(error.category(), ErrorCategory::Rejected);
+        assert_eq!(error.diagnostics(), &["[REDACTED]".to_owned()]);
         server.stop().await;
     });
 }

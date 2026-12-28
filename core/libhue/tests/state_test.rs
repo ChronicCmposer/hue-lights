@@ -3,7 +3,7 @@ use libhue::state::{
     DimmingState, DynamicsState, Effect, EffectsState, GradientMode, GradientPoint, GradientState,
     GroupedLightState, LightState, RecallAction, SceneRecall, Signal, SignalingState, XyColor,
 };
-use libhue::{ErrorCategory, HueError};
+use libhue::{ErrorCategory, HueError, MAX_TRANSITION_DURATION_MS};
 use serde_json::{Value, json};
 
 fn light_value(state: &LightState) -> Value {
@@ -770,4 +770,44 @@ fn scene_recall_roundtrips_and_validates() {
     assert_eq!(parsed.duration(), Some(400));
     assert_eq!(parsed.dimming().expect("dimming").brightness(), 70.0);
     assert!(parsed.validate().is_ok());
+}
+
+#[test]
+fn transition_duration_cap_is_enforced_for_dynamics_and_scene_recall() {
+    assert_eq!(MAX_TRANSITION_DURATION_MS, 6_000_000);
+    let max_dynamics = DynamicsState::new().with_duration(MAX_TRANSITION_DURATION_MS);
+    assert!(
+        LightState::new()
+            .with_dynamics(max_dynamics)
+            .validate()
+            .is_ok()
+    );
+    assert!(
+        GroupedLightState::new()
+            .with_dynamics(max_dynamics)
+            .validate()
+            .is_ok()
+    );
+    assert!(
+        SceneRecall::new(RecallAction::DynamicPalette)
+            .with_duration(MAX_TRANSITION_DURATION_MS)
+            .validate()
+            .is_ok()
+    );
+
+    let over = DynamicsState::new().with_duration(MAX_TRANSITION_DURATION_MS + 1);
+    assert_validation(
+        LightState::new().with_dynamics(over).validate(),
+        "6000000",
+    );
+    assert_validation(
+        GroupedLightState::new().with_dynamics(over).validate(),
+        "6000000",
+    );
+    assert_validation(
+        SceneRecall::new(RecallAction::DynamicPalette)
+            .with_duration(MAX_TRANSITION_DURATION_MS + 1)
+            .validate(),
+        "6000000",
+    );
 }
