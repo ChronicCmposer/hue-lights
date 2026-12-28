@@ -48,7 +48,10 @@ Two advisory `flock` locks surround the store:
 Parent directories are created on demand. Lock files remain in place after
 release; ownership is determined by the advisory lock, not file presence. The
 host resolves the path to `$XDG_DATA_HOME/hue-lights/scheduler.json`, falling
-back to `$HOME/.local/share/hue-lights/scheduler.json`.
+back to `$HOME/.local/share/hue-lights/scheduler.json`. `SchedulerStore` also
+keeps a shared pending-notification hint across clones, refreshed under the
+short store lock on every load or successful write, so the owning harness can
+skip an idle store read when the hint is clear.
 
 ## Jobs, triggers, and outcomes
 

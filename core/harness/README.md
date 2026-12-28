@@ -431,7 +431,9 @@ summaries, skipped and drift details, diagnostics, and a `result_ref` pointing
 to the scheduler store file, job ID, and notification ID. `hue_list_scheduled`
 and its detail view continue to show terminal jobs while notifications drain.
 
-The host acknowledges a notification only after the synthetic turn succeeds.
+When the shared scheduler store hint reports no pending notification, the idle
+poll returns without reading the store file. The host acknowledges a
+notification only after the synthetic turn succeeds.
 A failed or cancelled turn leaves `delivered_at_ms` unset so the same
 notification stays pending for retry on a later idle turn or restart. Frame
 text and metadata are redacted for the configured model `apiToken` and Hue

@@ -143,7 +143,7 @@ Defect logs live in `docs/defects/2026-12-26-hue-lights.md` and the run-local
 `.ralph/<run>/defects.md`; append entries and never rewrite historical entries.
 
 Package documentation lives in `core/libhue/README.md`, `core/tools/README.md`,
-and `core/harness/README.md`. Keep the run-local and repository plan copies
-synchronized.
+`core/scheduler/README.md`, and `core/harness/README.md`. Keep the run-local and
+repository plan copies synchronized.
 
 Commit locally at phase end after review and defect logging.

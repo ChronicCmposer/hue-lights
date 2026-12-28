@@ -725,6 +725,60 @@ fn notification_history_is_bounded_and_admission_is_idempotent() {
 }
 
 #[test]
+fn store_pending_notification_hint_tracks_load_and_writes() {
+    let path = store_path("notification-hint");
+    let store = SchedulerStore::new(&path);
+    assert!(store.has_pending_notifications_hint());
+    let empty = store.load().expect("load empty");
+    assert!(empty.notifications().is_empty());
+    assert!(!store.has_pending_notifications_hint());
+
+    let clone = store.clone();
+    let mut data = SchedulerData::new();
+    let job = created_job(
+        data.add_job(
+            1000,
+            new_job("hint-job", Trigger::Delay { delay_ms: 1000 }),
+        )
+        .expect("add job"),
+    );
+    data.mark_terminal(
+        job.job_id(),
+        TerminalResult::new(TerminalStatus::Fired, 2000),
+    )
+    .expect("terminal");
+    let notification = data
+        .admit_notification(
+            job.job_id(),
+            TerminalStatus::Fired,
+            2000,
+            "scheduled job fired",
+            Map::new(),
+        )
+        .expect("admit");
+    clone.save(&data).expect("save pending");
+    assert!(store.has_pending_notifications_hint());
+
+    let loaded = store.load().expect("load pending");
+    assert_eq!(loaded.notifications().len(), 1);
+    assert!(clone.has_pending_notifications_hint());
+
+    clone
+        .update(|data| {
+            data.deliver_notification(notification.notification_id(), 3000)
+                .map(|_| ())
+        })
+        .expect("deliver");
+    assert!(!store.has_pending_notifications_hint());
+
+    let fresh = SchedulerStore::new(&path);
+    assert!(fresh.has_pending_notifications_hint());
+    let reloaded = fresh.load().expect("load delivered");
+    assert!(reloaded.notifications()[0].is_delivered());
+    assert!(!fresh.has_pending_notifications_hint());
+}
+
+#[test]
 fn encoded_and_decoded_json_shapes_are_stable() {
     let mut data = SchedulerData::new();
     let tolerance = DriftTolerance::new(Some(2.5), Some(10), Some(0.05))

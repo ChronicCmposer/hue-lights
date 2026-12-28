@@ -2,6 +2,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -132,6 +134,7 @@ impl SchedulerOwnerLock {
 pub struct SchedulerStore {
     path: PathBuf,
     lock_timeout: Duration,
+    pending_hint: Arc<AtomicBool>,
 }
 
 impl SchedulerStore {
@@ -139,6 +142,7 @@ impl SchedulerStore {
         Self {
             path: path.into(),
             lock_timeout: DEFAULT_STORE_LOCK_TIMEOUT,
+            pending_hint: Arc::new(AtomicBool::new(true)),
         }
     }
 
@@ -146,7 +150,20 @@ impl SchedulerStore {
         Self {
             path: path.into(),
             lock_timeout,
+            pending_hint: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    pub fn has_pending_notifications_hint(&self) -> bool {
+        self.pending_hint.load(Ordering::Acquire)
+    }
+
+    fn record_pending_hint(&self, data: &SchedulerData) {
+        let pending = data
+            .notifications()
+            .iter()
+            .any(|notification| !notification.is_delivered());
+        self.pending_hint.store(pending, Ordering::Release);
     }
 
     pub fn path(&self) -> &Path {
@@ -171,7 +188,9 @@ impl SchedulerStore {
 
     pub fn load(&self) -> Result<SchedulerData, SchedulerError> {
         let _lock = self.acquire_store_lock()?;
-        self.read_unlocked()
+        let data = self.read_unlocked()?;
+        self.record_pending_hint(&data);
+        Ok(data)
     }
 
     pub fn update<T>(
@@ -195,6 +214,7 @@ impl SchedulerStore {
                 data.enforce_retention();
                 data.validate()?;
                 self.write_unlocked(&data)?;
+                self.record_pending_hint(&data);
                 Ok(Ok(value))
             }
             Err(error) => Ok(Err(error)),
@@ -212,6 +232,7 @@ impl SchedulerStore {
                 data.enforce_retention();
                 data.validate()?;
                 self.write_unlocked(&data)?;
+                self.record_pending_hint(&data);
                 Ok(Ok(Some(value)))
             }
             Ok(None) => Ok(Ok(None)),
@@ -231,6 +252,7 @@ impl SchedulerStore {
             data.enforce_retention();
             data.validate()?;
             self.write_unlocked(&data)?;
+            self.record_pending_hint(&data);
         }
         Ok(outcome)
     }
@@ -240,7 +262,9 @@ impl SchedulerStore {
         let mut normalized = data.clone();
         normalized.enforce_retention();
         normalized.validate()?;
-        self.write_unlocked(&normalized)
+        self.write_unlocked(&normalized)?;
+        self.record_pending_hint(&normalized);
+        Ok(())
     }
 
     fn read_unlocked(&self) -> Result<SchedulerData, SchedulerError> {

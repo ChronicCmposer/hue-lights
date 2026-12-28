@@ -258,6 +258,9 @@ unsafe extern "C" fn external_message_next_callback(user_data: *mut c_void) -> *
         let Some(state) = context.notifications.as_ref() else {
             return ptr::null();
         };
+        if !state.inbox.store().has_pending_notifications_hint() {
+            return ptr::null();
+        }
         let notification = match state.inbox.oldest_pending() {
             Ok(Some(notification)) => notification,
             Ok(None) => return ptr::null(),
