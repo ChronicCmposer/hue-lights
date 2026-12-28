@@ -1,6 +1,6 @@
 ---
 status: in-progress
-phase: 0
+phase: 1
 updated: 2026-12-28
 ---
 
@@ -141,7 +141,7 @@ direction added by the user on 2026-12-28.
 
 ### Phase P1: Extract scheduler library, DI contracts, and package boundaries
 
-- [ ] P1.1 Create the standalone `core/scheduler` Bazel package with
+- [x] P1.1 Create the standalone `core/scheduler` Bazel package with
   `//core/scheduler:scheduler` (crate `hue_scheduler`) and `//core/scheduler:scheduler_test`.
   Move the existing scheduler model/store/validation code and tests from `core/harness` into
   the new package. Remove the scheduler module, BUILD entries, and re-exports from
@@ -149,20 +149,20 @@ direction added by the user on 2026-12-28.
   such as serde, serde_json, and libc; it must not depend on `core/tools` or `core/harness`.
   Replace scheduler use of `hue_tools::MAX_SET_TARGETS` with a scheduler-owned constant so no
   tools type leaks across the boundary.
-- [ ] P1.2 Define the scheduler-owned dependency-injection contracts in `core/scheduler`
+- [x] P1.2 Define the scheduler-owned dependency-injection contracts in `core/scheduler`
   (modules or traits are the implementer's choice): bridge time/time-zone source, target
   resolution and baseline capture, observed-state reads, scheduled write execution with
   verification/transition result, clock/sleeper seams, and notification intake. Cross-thread
   host dependencies are `Send + Sync`. Keep the contract minimal for Phases P3-P6 and
   P10-P12; extend it additively in later phases. Fakes belong in tests, not production deps.
-- [ ] P1.3 Keep the moved model/store behavior and tests intact under `hue_scheduler`, adding
+- [x] P1.3 Keep the moved model/store behavior and tests intact under `hue_scheduler`, adding
   package-boundary tests or checks that assert the scheduler does not refer to
   `core/tools` or `core/harness` types. Preserve the existing store file shape, lock rules,
   retention, and validation semantics.
-- [ ] P1.4 Verify:
+- [x] P1.4 Verify:
   `bazel build //core/scheduler:scheduler //core/scheduler:scheduler_test //core/harness:harness_lib //core/tools:tools --jobs=1` and
   `bazel test //core/scheduler:scheduler_test //core/harness:backend_test //core/harness:store_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P1.5 Review and log defects (`P1-NN` or `No defects found.`); commit locally.
+- [x] P1.5 Review and log defects (`P1-NN` or `No defects found.`); commit locally.
 
 ### Phase P2: Parallel bridge worker pool
 
@@ -458,3 +458,4 @@ direction added by the user on 2026-12-28.
   bridge worker pool. The phase count expands to 13. The prior scheduler model/store/validation
   implementation under `core/harness` (commit `401c5bd`) is the baseline that Phase P1 moves
   into the new package; it is not counted as completion of the revised Phase P1.
+- 2026-12-28: Phase P1 complete and gate passed. `core/scheduler` (`hue_scheduler`) now owns the moved scheduler model/validation (`src/model.rs`), durable store/locks (`src/store.rs`), and the injected host contracts (`src/host.rs`: bridge time/time-zone, target resolution and baseline capture, observed-state reads, scheduled write execution, clock/sleeper, notification intake) with `MAX_WRITE_TARGETS` replacing the tools constant; `core/harness` dropped the scheduler module, BUILD entry, re-exports, and scheduler test. Verification: `bazel build //core/scheduler:scheduler //core/scheduler:scheduler_test //core/harness:harness_lib //core/tools:tools --jobs=1` passed; `bazel test //core/scheduler:scheduler_test //core/harness:backend_test //core/harness:store_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 5/5. No defects found.

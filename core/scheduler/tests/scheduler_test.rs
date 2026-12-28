@@ -5,7 +5,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hue_harness::{
+use hue_scheduler::{
     AddJobOutcome, Baseline, DriftTolerance, JobOptions, JobStatus, MAX_DRIFT_MIREK,
     MAX_JOB_DELAY_MS, MAX_NOTIFICATIONS, MAX_PENDING_JOBS, MAX_PENDING_NOTIFICATIONS,
     MAX_SCHEDULER_FILE_BYTES, MAX_TERMINAL_JOBS, NewJob, OnDrift, SchedulerData, SchedulerError,
@@ -905,4 +905,140 @@ fn encoded_and_decoded_json_shapes_are_stable() {
         "unknown": true
     }));
     assert!(unknown_field.is_err());
+}
+
+#[test]
+fn package_boundary_stays_free_of_tools_and_harness() {
+    let build = include_str!("../BUILD.bazel");
+    assert!(!build.contains("//core/tools"));
+    assert!(!build.contains("//core/harness"));
+    let sources = [
+        ("lib.rs", include_str!("../src/lib.rs")),
+        ("model.rs", include_str!("../src/model.rs")),
+        ("store.rs", include_str!("../src/store.rs")),
+        ("host.rs", include_str!("../src/host.rs")),
+    ];
+    for (name, source) in sources {
+        assert!(!source.contains("hue_tools"), "{name} references hue_tools");
+        assert!(!source.contains("hue_harness"), "{name} references hue_harness");
+        assert!(!source.contains("MAX_SET_TARGETS"), "{name} references MAX_SET_TARGETS");
+    }
+}
+
+#[test]
+fn host_contracts_accept_send_sync_fakes() {
+    use std::sync::Arc;
+    use hue_scheduler::{
+        BridgeTime, BridgeTimeSource, HostError, LightWrite, NotificationIntake, ObservedState,
+        ObservedStateReader, ResolvedTarget, ResolvedTargets, ScheduledWriteExecutor,
+        ScheduledWriteOutcome, ScheduledWriteRequest, SchedulerClock, SchedulerNotification,
+        SchedulerSleeper, TargetResolver,
+    };
+
+    struct FakeHost;
+
+    impl BridgeTimeSource for FakeHost {
+        fn bridge_time(&self) -> Result<BridgeTime, HostError> {
+            Ok(BridgeTime::new(1_000, "UTC"))
+        }
+    }
+
+    impl TargetResolver for FakeHost {
+        fn resolve_targets(&self, targets: &[TargetSpec]) -> Result<ResolvedTargets, HostError> {
+            let resolved = targets
+                .iter()
+                .cloned()
+                .map(|target| ResolvedTarget::new(target, vec!["light-1".to_owned()]))
+                .collect();
+            Ok(ResolvedTargets::new(resolved))
+        }
+
+        fn capture_baseline(&self, light_ids: &[String]) -> Result<Baseline, HostError> {
+            let lights = light_ids
+                .iter()
+                .map(|light_id| (light_id.clone(), json!({"on": {"on": true}})))
+                .collect();
+            Baseline::new(lights).map_err(|error| HostError::new(error.to_string()))
+        }
+    }
+
+    impl ObservedStateReader for FakeHost {
+        fn read_observed_state(&self, light_ids: &[String]) -> Result<ObservedState, HostError> {
+            let lights = light_ids
+                .iter()
+                .map(|light_id| (light_id.clone(), json!({"on": {"on": true}})))
+                .collect();
+            Ok(ObservedState::new(lights))
+        }
+    }
+
+    impl ScheduledWriteExecutor for FakeHost {
+        fn execute_scheduled_write(
+            &self,
+            request: &ScheduledWriteRequest,
+        ) -> Result<ScheduledWriteOutcome, HostError> {
+            let targets = request
+                .writes()
+                .iter()
+                .map(|write| TargetResult::new(write.light_id(), TargetResultStatus::AppliedVerified))
+                .collect();
+            Ok(ScheduledWriteOutcome::new(targets))
+        }
+    }
+
+    struct FakeClock;
+
+    impl SchedulerClock for FakeClock {
+        fn now_ms(&self) -> u64 {
+            1_000
+        }
+    }
+
+    impl SchedulerSleeper for FakeClock {
+        fn sleep(&self, _duration: Duration) {}
+    }
+
+    struct FakeIntake;
+
+    impl NotificationIntake for FakeIntake {
+        fn admit_notification(
+            &self,
+            _notification: SchedulerNotification,
+        ) -> Result<(), HostError> {
+            Ok(())
+        }
+    }
+
+    let host = Arc::new(FakeHost);
+    let time: Arc<dyn BridgeTimeSource> = host.clone();
+    assert_eq!(time.bridge_time().expect("bridge time").now_ms(), 1_000);
+    let targets = vec![target_spec("light-1")];
+    let resolved = host.resolve_targets(&targets).expect("resolved targets");
+    assert_eq!(resolved.targets().len(), 1);
+    assert_eq!(resolved.targets()[0].light_ids(), ["light-1".to_owned()]);
+    let light_ids = vec!["light-1".to_owned()];
+    let baseline = host.capture_baseline(&light_ids).expect("baseline");
+    assert_eq!(baseline.lights().len(), 1);
+    let observed = host.read_observed_state(&light_ids).expect("observed");
+    assert_eq!(observed.get("light-1"), Some(&json!({"on": {"on": true}})));
+    let write = LightWrite::new("light-1", light_state(80.0, 0));
+    let request = ScheduledWriteRequest::new("job-000000000001", vec![write]);
+    let outcome = host.execute_scheduled_write(&request).expect("write outcome");
+    assert_eq!(outcome.targets().len(), 1);
+    let clock: Arc<dyn SchedulerClock> = Arc::new(FakeClock);
+    assert_eq!(clock.now_ms(), 1_000);
+    let sleeper: Arc<dyn SchedulerSleeper> = Arc::new(FakeClock);
+    sleeper.sleep(Duration::from_millis(1));
+    let intake: Arc<dyn NotificationIntake> = Arc::new(FakeIntake);
+    let notification: SchedulerNotification = serde_json::from_value(json!({
+        "notification_id": "notification-job-000000000001",
+        "job_id": "job-000000000001",
+        "status": "fired",
+        "created_at_ms": 1000,
+        "text": "fired",
+        "metadata": {}
+    }))
+    .expect("notification fixture");
+    assert_eq!(notification.notification_id(), "notification-job-000000000001");
+    intake.admit_notification(notification).expect("intake");
 }

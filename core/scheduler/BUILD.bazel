@@ -1,0 +1,43 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+rust_library(
+    name = "scheduler",
+    srcs = [
+        "src/host.rs",
+        "src/lib.rs",
+        "src/model.rs",
+        "src/store.rs",
+    ],
+    crate_name = "hue_scheduler",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    deps = [
+        "//core/libhue:libhue",
+        "//third_party/libc:libc",
+        "//third_party/serde:serde",
+        "//third_party/serde_json:serde_json",
+    ],
+)
+
+rust_test(
+    name = "scheduler_test",
+    srcs = ["tests/scheduler_test.rs"],
+    compile_data = [
+        "BUILD.bazel",
+        "src/host.rs",
+        "src/lib.rs",
+        "src/model.rs",
+        "src/store.rs",
+    ],
+    crate_name = "scheduler_test",
+    crate_root = "tests/scheduler_test.rs",
+    edition = "2024",
+    deps = [
+        ":scheduler",
+        "//core/libhue:libhue",
+        "//third_party/serde_json:serde_json",
+    ],
+)

@@ -23,7 +23,6 @@ rust_library(
         "src/lib.rs",
         "src/listener.rs",
         "src/reducer.rs",
-        "src/scheduler.rs",
         "src/service.rs",
         "src/state.rs",
         "src/state_log.rs",
@@ -49,19 +48,6 @@ rust_test(
     srcs = ["tests/store_test.rs"],
     crate_name = "store_test",
     crate_root = "tests/store_test.rs",
-    edition = "2024",
-    deps = [
-        ":harness_lib",
-        "//core/libhue:libhue",
-        "//third_party/serde_json:serde_json",
-    ],
-)
-
-rust_test(
-    name = "scheduler_test",
-    srcs = ["tests/scheduler_test.rs"],
-    crate_name = "scheduler_test",
-    crate_root = "tests/scheduler_test.rs",
     edition = "2024",
     deps = [
         ":harness_lib",
