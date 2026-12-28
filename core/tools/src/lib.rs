@@ -7,12 +7,11 @@ pub mod read_tools;
 pub mod schema;
 
 pub use backend::{
-    BrightnessAdjustment, Freshness, HueBackend, HueReadResult, HueReadSource, HueResult,
-    HueWriteResult, TransitionTiming,
-    SceneLightResult, SceneRecallResult, TargetKind, TargetSelector, TargetState, TargetWrite,
-    TargetWriteResult, Verification, VerificationAttempt, WritePath, WriteReason, WriteStatus,
-    DEFAULT_VERIFY_MAX_MS, DEFAULT_VERIFY_POLL_MS, MAX_VERIFY_MAX_MS, MAX_VERIFY_POLL_MS,
-    VERIFY_DURATION_MARGIN_MS,
+    error_write_status_reason, BrightnessAdjustment, Freshness, HueBackend, HueReadResult,
+    HueReadSource, HueResult, HueWriteResult, SceneLightResult, SceneRecallResult, TargetKind,
+    TargetSelector, TargetState, TargetWrite, TargetWriteResult, TransitionTiming, Verification,
+    VerificationAttempt, WritePath, WriteReason, WriteStatus, DEFAULT_VERIFY_MAX_MS,
+    DEFAULT_VERIFY_POLL_MS, MAX_VERIFY_MAX_MS, MAX_VERIFY_POLL_MS,
 };
 pub use execute::{execute_tool, execute_tool_json};
 pub use outcome::ToolOutcome;

@@ -1,6 +1,6 @@
 ---
 status: in-progress
-phase: 1
+phase: 2
 updated: 2026-12-28
 ---
 
@@ -155,25 +155,25 @@ Settled by design grilling on 2026-12-28 (Q1-Q18), then confirmed by the user.
 
 ### Phase P2: Tools schemas, verify default cap, and rejected write result contract
 
-- [ ] P2.1 In `core/tools/src/schema.rs`, use `MAX_TRANSITION_DURATION_MS` as the `maximum` for
+- [x] P2.1 In `core/tools/src/schema.rs`, use `MAX_TRANSITION_DURATION_MS` as the `maximum` for
   every transition duration field (`hue_set`, `hue_adjust`, light dynamics, grouped dynamics, scene
   recall) while leaving `signaling.duration` at its own cap. Update `verify` description to the
   flat 5000 ms default and explicit override semantics.
-- [ ] P2.2 In `core/tools/src/backend.rs`, make `Verification::max_ms` default to the base maximum
+- [x] P2.2 In `core/tools/src/backend.rs`, make `Verification::max_ms` default to the base maximum
   (5000 ms) regardless of `duration_ms`; explicit values stay clamped to `MAX_VERIFY_MAX_MS`. Keep
   `with_duration` for callers only if still needed.
-- [ ] P2.3 In `core/tools/src/read_tools.rs`, add `capabilities: {"max_transition_ms": 6000000}` to
+- [x] P2.3 In `core/tools/src/read_tools.rs`, add `capabilities: {"max_transition_ms": 6000000}` to
   the `hue_bridge_info` result using the libhue constant.
-- [ ] P2.4 In `core/tools/src/mutation_tools.rs` and `outcome.rs`, surface rejected/partial target
+- [x] P2.4 In `core/tools/src/mutation_tools.rs` and `outcome.rs`, surface rejected/partial target
   statuses and diagnostics from failed write results with `ok: false` and top-level category
   `rejected` when applicable; keep accepted-but-unverified `ok: true` behavior unchanged. Add any
   status mapping helpers needed by later phases.
-- [ ] P2.5 Update and add tests in `core/tools/tests/read_tools_test.rs` and
+- [x] P2.5 Update and add tests in `core/tools/tests/read_tools_test.rs` and
   `mutation_tools_test.rs`: schema maxima, bridge-info capabilities, default verify cap independent
   of long duration, explicit longer `verify.max_ms`, rejected diagnostics in error envelope.
-- [ ] P2.6 Verify: `bazel build //core/tools/tools --jobs=1` and
+- [x] P2.6 Verify: `bazel build //core/tools/tools --jobs=1` and
   `bazel test //core/tools:read_tools_test //core/tools:mutation_tools_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P2.7 Review and log defects; commit locally.
+- [x] P2.7 Review and log defects; commit locally.
 
 ### Phase P3: Harness write rejection, transition recording, and observed refresh
 
@@ -301,3 +301,5 @@ Settled by design grilling on 2026-12-28 (Q1-Q18), then confirmed by the user.
 ## Notes
 
 - 2026-12-28: Phase P1 complete (P1.1-P1.7). Verification: `bazel build //core/libhue:libhue --jobs=1` passed; `bazel test //core/libhue:state_test //core/libhue:mutation_test //core/libhue:client_test //core/libhue:resource_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 6/6; `bazel build //core/... //tools/... --jobs=1` passed 50 targets. Review found no code defect; defect P1-01 fixed the Phase P1.6 build target typo. No open Critical or High defect; Phase P2 may proceed.
+
+- 2026-12-28: Phase P2 complete (P2.1-P2.7). Verification: `bazel build //core/tools/tools --jobs=1` passed; `bazel test //core/tools:read_tools_test //core/tools:mutation_tools_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 4/4; compatibility check `bazel build //core/... //tools/... --jobs=1` passed 50 targets. Review found no defects; no open Critical or High defect. Phase P3 may proceed.

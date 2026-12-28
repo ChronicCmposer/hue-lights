@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use libhue::{
-    BridgeResource, GroupView, GroupedLightState, HueError, LightResource, LightState,
-    ResourceId, ResourceType, SceneRecall, SceneResource,
+    BridgeResource, ErrorCategory, GroupView, GroupedLightState, HueError, LightResource,
+    LightState, ResourceId, ResourceType, SceneRecall, SceneResource,
 };
 use serde::{Serialize, Serializer};
 use serde_json::Value;
@@ -442,14 +442,12 @@ pub const DEFAULT_VERIFY_POLL_MS: u64 = 500;
 pub const DEFAULT_VERIFY_MAX_MS: u64 = 5000;
 pub const MAX_VERIFY_POLL_MS: u64 = 60_000;
 pub const MAX_VERIFY_MAX_MS: u64 = 86_400_000;
-pub const VERIFY_DURATION_MARGIN_MS: u64 = 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Verification {
     enabled: bool,
     poll_ms: u64,
     max_ms: Option<u64>,
-    duration_ms: u64,
 }
 
 impl Verification {
@@ -458,7 +456,6 @@ impl Verification {
             enabled: true,
             poll_ms: DEFAULT_VERIFY_POLL_MS,
             max_ms: None,
-            duration_ms: 0,
         }
     }
 
@@ -467,7 +464,6 @@ impl Verification {
             enabled: false,
             poll_ms: DEFAULT_VERIFY_POLL_MS,
             max_ms: None,
-            duration_ms: 0,
         }
     }
 
@@ -476,13 +472,7 @@ impl Verification {
             enabled: true,
             poll_ms,
             max_ms,
-            duration_ms: 0,
         }
-    }
-
-    pub fn with_duration(mut self, duration_ms: u64) -> Self {
-        self.duration_ms = duration_ms;
-        self
     }
 
     pub fn is_enabled(self) -> bool {
@@ -494,17 +484,7 @@ impl Verification {
     }
 
     pub fn max_ms(self, base_max_ms: u64) -> u64 {
-        match self.max_ms {
-            Some(value) => value.min(MAX_VERIFY_MAX_MS),
-            None => {
-                let scaled = if self.duration_ms == 0 {
-                    base_max_ms
-                } else {
-                    base_max_ms.max(self.duration_ms.saturating_add(VERIFY_DURATION_MARGIN_MS))
-                };
-                scaled.min(MAX_VERIFY_MAX_MS)
-            }
-        }
+        self.max_ms.unwrap_or(base_max_ms).min(MAX_VERIFY_MAX_MS)
     }
 }
 
@@ -548,6 +528,18 @@ impl WriteStatus {
             Self::TransportError => "transport_error",
         }
     }
+
+    pub fn is_failure(self) -> bool {
+        matches!(self, Self::Partial | Self::Rejected | Self::TransportError)
+    }
+
+    pub fn failure_category(self) -> Option<&'static str> {
+        match self {
+            Self::Partial | Self::Rejected => Some("rejected"),
+            Self::TransportError => Some("transport_error"),
+            Self::AppliedVerified | Self::AppliedUnverified => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -557,6 +549,7 @@ pub enum WriteReason {
     NoStateEcho,
     VerificationDisabled,
     HttpError,
+    Rejected,
     TransportError,
 }
 
@@ -567,8 +560,17 @@ impl WriteReason {
             Self::NoStateEcho => "no_state_echo",
             Self::VerificationDisabled => "verification_disabled",
             Self::HttpError => "http_error",
+            Self::Rejected => "rejected",
             Self::TransportError => "transport_error",
         }
+    }
+}
+
+pub fn error_write_status_reason(error: &HueError) -> (WriteStatus, WriteReason) {
+    match error.category() {
+        ErrorCategory::Http => (WriteStatus::Rejected, WriteReason::HttpError),
+        ErrorCategory::Rejected => (WriteStatus::Rejected, WriteReason::Rejected),
+        _ => (WriteStatus::TransportError, WriteReason::TransportError),
     }
 }
 
@@ -640,10 +642,7 @@ impl TargetWriteResult {
         diagnostics: Vec<String>,
     ) -> Self {
         let (status, reason) = if let Some(error) = &error {
-            match error.category().as_str() {
-                "http" => (WriteStatus::Rejected, WriteReason::HttpError),
-                _ => (WriteStatus::TransportError, WriteReason::TransportError),
-            }
+            error_write_status_reason(error)
         } else if verified {
             (WriteStatus::AppliedVerified, WriteReason::Confirmed)
         } else {
@@ -822,10 +821,7 @@ impl SceneLightResult {
         error: Option<HueError>,
     ) -> Self {
         let (status, reason) = if let Some(error) = &error {
-            match error.category().as_str() {
-                "http" => (WriteStatus::Rejected, WriteReason::HttpError),
-                _ => (WriteStatus::TransportError, WriteReason::TransportError),
-            }
+            error_write_status_reason(error)
         } else if verified {
             (WriteStatus::AppliedVerified, WriteReason::Confirmed)
         } else {

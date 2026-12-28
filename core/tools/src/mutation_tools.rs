@@ -4,7 +4,9 @@ use libhue::state::{
     AlertState, ColorState, ColorTemperatureState, DimmingDelta, DimmingState, DynamicsState,
     EffectsState, GradientPoint, GradientState, SignalingState, XyColor,
 };
-use libhue::{GroupedLightState, LightState, ResourceId, SceneRecall};
+use libhue::{
+    ErrorCategory, GroupedLightState, LightState, ResourceId, SceneRecall,
+};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -65,6 +67,53 @@ fn insert_string_list(map: &mut Map<String, Value>, key: &str, values: &[String]
     );
 }
 
+fn extend_diagnostics(into: &mut Vec<String>, items: &[String]) {
+    for item in items {
+        if !into.contains(item) {
+            into.push(item.clone());
+        }
+    }
+}
+
+fn target_result_failed(result: &TargetWriteResult) -> bool {
+    !result.skipped() && (result.error().is_some() || result.status().is_failure())
+}
+
+fn scene_light_failed(light: &crate::backend::SceneLightResult) -> bool {
+    light.error().is_some() || light.status().is_failure()
+}
+
+fn failure_category(
+    error_categories: impl Iterator<Item = &'static str>,
+    statuses: impl Iterator<Item = WriteStatus>,
+) -> &'static str {
+    let mut error_category = None;
+    for category in error_categories {
+        if category == ErrorCategory::Rejected.as_str() {
+            return "rejected";
+        }
+        if error_category.is_none() {
+            error_category = Some(category);
+        }
+    }
+    if let Some(category) = error_category {
+        return category;
+    }
+    let mut status_category = None;
+    for status in statuses {
+        let Some(category) = status.failure_category() else {
+            continue;
+        };
+        if category == ErrorCategory::Rejected.as_str() {
+            return "rejected";
+        }
+        if status_category.is_none() {
+            status_category = Some(category);
+        }
+    }
+    status_category.unwrap_or("unconfirmed")
+}
+
 fn aggregate_status(results: &[TargetWriteResult]) -> WriteStatus {
     let active: Vec<&TargetWriteResult> = results.iter().filter(|item| !item.skipped()).collect();
     let verified = active.iter().filter(|item| item.verified()).count();
@@ -123,13 +172,22 @@ fn target_result_json(result: &TargetWriteResult, include_state: bool) -> Value 
         }
     }
     if let Some(error) = result.error() {
-        map.insert(
-            "error".to_owned(),
-            json!({
-                "category": error.category().as_str(),
-                "message": error.context(),
-            }),
+        let mut error_map = Map::new();
+        error_map.insert(
+            "category".to_owned(),
+            Value::String(error.category().as_str().to_owned()),
         );
+        error_map.insert(
+            "message".to_owned(),
+            Value::String(error.context().to_owned()),
+        );
+        if !error.diagnostics().is_empty() {
+            error_map.insert(
+                "diagnostics".to_owned(),
+                json!(error.diagnostics()),
+            );
+        }
+        map.insert("error".to_owned(), Value::Object(error_map));
     }
     Value::Object(map)
 }
@@ -145,13 +203,22 @@ fn scene_light_json(light: &crate::backend::SceneLightResult) -> Value {
     map.insert("reason".to_owned(), json!(light.reason().as_str()));
     map.insert("observed".to_owned(), light.observed().clone());
     if let Some(error) = light.error() {
-        map.insert(
-            "error".to_owned(),
-            json!({
-                "category": error.category().as_str(),
-                "message": error.context(),
-            }),
+        let mut error_map = Map::new();
+        error_map.insert(
+            "category".to_owned(),
+            Value::String(error.category().as_str().to_owned()),
         );
+        error_map.insert(
+            "message".to_owned(),
+            Value::String(error.context().to_owned()),
+        );
+        if !error.diagnostics().is_empty() {
+            error_map.insert(
+                "diagnostics".to_owned(),
+                json!(error.diagnostics()),
+            );
+        }
+        map.insert("error".to_owned(), Value::Object(error_map));
     }
     Value::Object(map)
 }
@@ -188,10 +255,10 @@ fn set_light(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolF
     let id = id_field(map)?;
     let state = parse_light_state(required_field(map, STATE_ARGUMENT, "")?, STATE_ARGUMENT)?;
     let request_id = optional_request_id(map)?;
-    let verification = parse_verification(map, state_duration(&state))?;
+    let verification = parse_verification(map)?;
     let result = backend
         .set_light_with_verification(&id, &state, verification)
-        .map_err(ToolFailure::hue)?;
+        .map_err(|error| ToolFailure::hue(error).with_request_id(request_id.clone()))?;
     write_payload(&result, request_id)
 }
 
@@ -204,10 +271,10 @@ fn set_group(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolF
         STATE_ARGUMENT,
     )?;
     let request_id = optional_request_id(map)?;
-    let verification = parse_verification(map, grouped_duration(&state))?;
+    let verification = parse_verification(map)?;
     let result = backend
         .set_group_with_verification(&id, &state, verification)
-        .map_err(ToolFailure::hue)?;
+        .map_err(|error| ToolFailure::hue(error).with_request_id(request_id.clone()))?;
     write_payload(&result, request_id)
 }
 
@@ -267,19 +334,14 @@ fn set_targets(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, Too
             }
         } else {
             state = state.with_dynamics(DynamicsState::new().with_duration(duration));
+            state.validate().map_err(ToolFailure::hue)?;
         }
         writes.push(TargetWrite::new(selector, state));
     }
-    let duration_ms = writes
-        .iter()
-        .filter_map(|write| write.state().dynamics().and_then(|item| item.duration_ms()))
-        .map(u64::from)
-        .max()
-        .unwrap_or(0);
-    let verification = parse_verification(map, duration_ms)?;
+    let verification = parse_verification(map)?;
     let results = backend
         .set_targets_with_verification(&writes, verification)
-        .map_err(ToolFailure::hue)?;
+        .map_err(|error| ToolFailure::hue(error).with_request_id(request_id.clone()))?;
     set_targets_payload(&results, request_id)
 }
 
@@ -346,6 +408,10 @@ fn adjust_brightness(backend: &dyn HueBackend, arguments: &Value) -> Result<Valu
         Some(item) => as_u32(item, DURATION_ARGUMENT)?,
         None => 0,
     };
+    DynamicsState::new()
+        .with_duration(duration)
+        .validate()
+        .map_err(ToolFailure::hue)?;
     let include_off = match map.get(INCLUDE_OFF_ARGUMENT) {
         Some(item) => as_bool(item, INCLUDE_OFF_ARGUMENT)?,
         None => false,
@@ -362,7 +428,7 @@ fn adjust_brightness(backend: &dyn HueBackend, arguments: &Value) -> Result<Valu
         }
         targets.push(selector);
     }
-    let verification = parse_verification(map, u64::from(duration))?;
+    let verification = parse_verification(map)?;
     let results = backend
         .adjust_brightness_with_verification(
             &targets,
@@ -371,7 +437,7 @@ fn adjust_brightness(backend: &dyn HueBackend, arguments: &Value) -> Result<Valu
             include_off,
             verification,
         )
-        .map_err(ToolFailure::hue)?;
+        .map_err(|error| ToolFailure::hue(error).with_request_id(request_id.clone()))?;
     adjust_payload(&results, request_id)
 }
 
@@ -379,10 +445,8 @@ fn adjust_payload(
     results: &[TargetWriteResult],
     request_id: Option<String>,
 ) -> Result<Value, ToolFailure> {
-    let has_error = results
-        .iter()
-        .any(|result| !result.skipped() && result.error().is_some());
-    if !has_error {
+    let has_failure = results.iter().any(target_result_failed);
+    if !has_failure {
         let entries: Vec<Value> = results
             .iter()
             .map(|result| target_result_json(result, true))
@@ -415,32 +479,45 @@ fn adjust_payload(
     for result in results {
         failure_results.push(target_result_json(result, false));
         if !result.skipped() && !result.verified() {
-            diagnostics.extend(result.diagnostics().iter().cloned());
+            extend_diagnostics(&mut diagnostics, result.diagnostics());
+        }
+        if !result.skipped() {
+            if let Some(error) = result.error() {
+                extend_diagnostics(&mut diagnostics, error.diagnostics());
+            }
         }
     }
     let first_error = results
         .iter()
         .filter(|result| !result.skipped())
         .find_map(|result| result.error());
+    let category = failure_category(
+        results
+            .iter()
+            .filter(|result| !result.skipped())
+            .filter_map(|result| result.error().map(|error| error.category().as_str())),
+        results
+            .iter()
+            .filter(|result| !result.skipped())
+            .map(|result| result.status()),
+    );
     let failed = results
         .iter()
-        .filter(|result| !result.skipped() && result.error().is_some())
+        .filter(|result| target_result_failed(result))
         .count();
-    let (category, message) = match first_error {
-        Some(error) => (
-            error.category().as_str(),
-            format!(
-                "hue_adjust write failed for {failed} of {} targets: {}",
-                results.len(),
-                error.context()
-            ),
+    let message = match first_error {
+        Some(error) => format!(
+            "hue_adjust write failed for {failed} of {} targets: {}",
+            results.len(),
+            error.context()
         ),
-        None => (
-            "unconfirmed",
-            format!(
-                "hue_adjust write was not confirmed for {failed} of {} targets",
-                results.len()
-            ),
+        None if category == ErrorCategory::Rejected.as_str() => format!(
+            "hue_adjust write failed for {failed} of {} targets: write rejected",
+            results.len()
+        ),
+        None => format!(
+            "hue_adjust write was not confirmed for {failed} of {} targets",
+            results.len()
         ),
     };
     Err(ToolFailure::with_results(
@@ -505,8 +582,8 @@ fn set_targets_payload(
     results: &[TargetWriteResult],
     request_id: Option<String>,
 ) -> Result<Value, ToolFailure> {
-    let has_error = results.iter().any(|result| result.error().is_some());
-    if !has_error {
+    let has_failure = results.iter().any(target_result_failed);
+    if !has_failure {
         let entries: Vec<Value> = results
             .iter()
             .map(|result| target_result_json(result, true))
@@ -536,29 +613,33 @@ fn set_targets_payload(
     for result in results {
         failure_results.push(target_result_json(result, false));
         if !result.verified() {
-            diagnostics.extend(result.diagnostics().iter().cloned());
+            extend_diagnostics(&mut diagnostics, result.diagnostics());
+        }
+        if let Some(error) = result.error() {
+            extend_diagnostics(&mut diagnostics, error.diagnostics());
         }
     }
     let first_error = results.iter().find_map(|result| result.error());
-    let failed = results
-        .iter()
-        .filter(|result| result.error().is_some())
-        .count();
-    let (category, message) = match first_error {
-        Some(error) => (
-            error.category().as_str(),
-            format!(
-                "hue_set write failed for {failed} of {} targets: {}",
-                results.len(),
-                error.context()
-            ),
+    let category = failure_category(
+        results
+            .iter()
+            .filter_map(|result| result.error().map(|error| error.category().as_str())),
+        results.iter().map(|result| result.status()),
+    );
+    let failed = results.iter().filter(|result| target_result_failed(result)).count();
+    let message = match first_error {
+        Some(error) => format!(
+            "hue_set write failed for {failed} of {} targets: {}",
+            results.len(),
+            error.context()
         ),
-        None => (
-            "unconfirmed",
-            format!(
-                "hue_set write was not confirmed for {failed} of {} targets",
-                results.len()
-            ),
+        None if category == ErrorCategory::Rejected.as_str() => format!(
+            "hue_set write failed for {failed} of {} targets: write rejected",
+            results.len()
+        ),
+        None => format!(
+            "hue_set write was not confirmed for {failed} of {} targets",
+            results.len()
         ),
     };
     Err(ToolFailure::with_results(
@@ -608,8 +689,26 @@ fn write_payload<S: Serialize>(
     if let Some(confirmed_at) = result.confirmed_at() {
         map.insert("confirmed_at".to_owned(), json!(confirmed_at));
     }
-    if !result.verified() && !result.diagnostics().is_empty() {
+    if (result.status().is_failure() || !result.verified())
+        && !result.diagnostics().is_empty()
+    {
         map.insert("diagnostics".to_owned(), json!(result.diagnostics()));
+    }
+    if result.status().is_failure() {
+        let category = result.status().failure_category().unwrap_or("rejected");
+        let message = format!(
+            "write {} for {} {}",
+            result.status().as_str(),
+            result.resource_type().as_str(),
+            result.resource_id().as_str()
+        );
+        return Err(ToolFailure::with_results(
+            category,
+            message,
+            vec![Value::Object(map)],
+            result.diagnostics().to_vec(),
+        )
+        .with_request_id(request_id));
     }
     if let Some(request_id) = request_id {
         map.insert("request_id".to_owned(), json!(request_id));
@@ -623,7 +722,9 @@ fn recall_scene(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, To
     let id = id_field(map)?;
     let recall = parse_scene_recall(required_field(map, RECALL_ARGUMENT, "")?)?;
     let request_id = optional_request_id(map)?;
-    let result = backend.recall_scene(&id, &recall).map_err(ToolFailure::hue)?;
+    let result = backend
+        .recall_scene(&id, &recall)
+        .map_err(|error| ToolFailure::hue(error).with_request_id(request_id.clone()))?;
     recall_payload(&result, request_id)
 }
 
@@ -631,8 +732,8 @@ fn recall_payload(
     result: &SceneRecallResult,
     request_id: Option<String>,
 ) -> Result<Value, ToolFailure> {
-    let has_error = result.lights().iter().any(|light| light.error().is_some());
-    if !has_error {
+    let has_failure = result.lights().iter().any(scene_light_failed);
+    if !has_failure {
         let results: Vec<Value> = result.lights().iter().map(scene_light_json).collect();
         let mut map = Map::new();
         map.insert(
@@ -668,27 +769,38 @@ fn recall_payload(
         .filter(|light| !light.verified())
         .count();
     let mut failure_results = Vec::with_capacity(result.lights().len());
+    let mut diagnostics = Vec::new();
+    extend_diagnostics(&mut diagnostics, result.diagnostics());
     for light in result.lights() {
         failure_results.push(scene_light_json(light));
+        if let Some(error) = light.error() {
+            extend_diagnostics(&mut diagnostics, error.diagnostics());
+        }
     }
     let first_error = result.lights().iter().find_map(|light| light.error());
-    let (category, message) = match first_error {
-        Some(error) => (
-            error.category().as_str(),
-            format!(
-                "scene {} recall failed for {failed} of {} lights: {}",
-                result.resource_id(),
-                result.lights().len(),
-                error.context()
-            ),
+    let category = failure_category(
+        result
+            .lights()
+            .iter()
+            .filter_map(|light| light.error().map(|error| error.category().as_str())),
+        result.lights().iter().map(|light| light.status()),
+    );
+    let message = match first_error {
+        Some(error) => format!(
+            "scene {} recall failed for {failed} of {} lights: {}",
+            result.resource_id(),
+            result.lights().len(),
+            error.context()
         ),
-        None => (
-            "unconfirmed",
-            format!(
-                "scene {} recall was not confirmed for {failed} of {} lights",
-                result.resource_id(),
-                result.lights().len()
-            ),
+        None if category == ErrorCategory::Rejected.as_str() => format!(
+            "scene {} recall failed for {failed} of {} lights: write rejected",
+            result.resource_id(),
+            result.lights().len()
+        ),
+        None => format!(
+            "scene {} recall was not confirmed for {failed} of {} lights",
+            result.resource_id(),
+            result.lights().len()
         ),
     };
     Err(
@@ -696,7 +808,7 @@ fn recall_payload(
             category,
             message,
             failure_results,
-            result.diagnostics().to_vec(),
+            diagnostics,
         )
         .with_request_id(request_id),
     )
@@ -965,26 +1077,7 @@ fn parse_signaling(value: &Value, path: &str) -> Result<SignalingState, ToolFail
     Ok(signaling)
 }
 
-fn state_duration(state: &LightState) -> u64 {
-    state
-        .dynamics()
-        .and_then(|item| item.duration_ms())
-        .map(u64::from)
-        .unwrap_or(0)
-}
-
-fn grouped_duration(state: &GroupedLightState) -> u64 {
-    state
-        .dynamics()
-        .and_then(|item| item.duration_ms())
-        .map(u64::from)
-        .unwrap_or(0)
-}
-
-fn parse_verification(
-    map: &Map<String, Value>,
-    duration_ms: u64,
-) -> Result<Verification, ToolFailure> {
+fn parse_verification(map: &Map<String, Value>) -> Result<Verification, ToolFailure> {
     let verification = match map.get("verify") {
         None => Verification::default_enabled(),
         Some(Value::Bool(true)) => Verification::default_enabled(),
@@ -1020,5 +1113,5 @@ fn parse_verification(
             ));
         }
     };
-    Ok(verification.with_duration(duration_ms))
+    Ok(verification)
 }

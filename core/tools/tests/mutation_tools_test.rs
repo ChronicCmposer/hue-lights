@@ -3,10 +3,11 @@ use std::sync::Mutex;
 use hue_tools::{
     BRIDGE_INFO_TOOL, BrightnessAdjustment, GET_GROUP_TOOL, GET_LIGHT_TOOL, HUE_ADJUST_TOOL,
     HUE_SET_TOOL, HueBackend, HueReadResult, HueResult, HueWriteResult, LIST_GROUPS_TOOL,
-    LIST_LIGHTS_TOOL, LIST_SCENES_TOOL, MAX_SET_TARGETS, RECALL_SCENE_TOOL, SET_GROUP_TOOL,
+    LIST_LIGHTS_TOOL, LIST_SCENES_TOOL, MAX_SET_TARGETS, MAX_VERIFY_MAX_MS, RECALL_SCENE_TOOL,
+    SET_GROUP_TOOL,
     SET_LIGHT_TOOL, SceneLightResult, SceneRecallResult, TargetSelector, TargetState, TargetWrite,
     TargetWriteResult, ToolDefinition, ToolOutcome, Verification, VerificationAttempt, WritePath,
-    execute_tool, execute_tool_json, tool_definitions,
+    WriteReason, WriteStatus, execute_tool, execute_tool_json, tool_definitions,
 };
 use libhue::state::{
     BRIGHTNESS_MAX, BRIGHTNESS_MIN, DimmingState, DynamicsState, GRADIENT_POINTS_MAX,
@@ -15,7 +16,8 @@ use libhue::state::{
 };
 use libhue::{
     BridgeResource, GroupView, GroupedLightState, HueError, LightResource, LightState,
-    MAX_RESOURCE_ID_LEN, ResourceId, ResourceType, SceneRecall, SceneResource,
+    MAX_RESOURCE_ID_LEN, MAX_TRANSITION_DURATION_MS, ResourceId, ResourceType, SceneRecall,
+    SceneResource,
 };
 use serde_json::{Map, Value, json};
 
@@ -61,6 +63,7 @@ struct FakeBackend {
     set_light_verified: bool,
     set_light_observed: Option<Value>,
     set_light_diagnostics: Vec<String>,
+    set_light_status: Option<(WriteStatus, WriteReason)>,
     set_group_verified: bool,
     set_group_observed: Option<Value>,
     set_group_diagnostics: Vec<String>,
@@ -86,6 +89,7 @@ impl FakeBackend {
             set_light_verified: true,
             set_light_observed: None,
             set_light_diagnostics: Vec::new(),
+            set_light_status: None,
             set_group_verified: true,
             set_group_observed: None,
             set_group_diagnostics: Vec::new(),
@@ -152,14 +156,18 @@ impl HueBackend for FakeBackend {
             .set_light_observed
             .clone()
             .unwrap_or_else(|| payload.clone());
-        Ok(HueWriteResult::new(
+        let result = HueWriteResult::new(
             id.clone(),
             ResourceType::Light,
             state.clone(),
             self.set_light_verified,
             observed,
             self.set_light_diagnostics.clone(),
-        ))
+        );
+        Ok(match self.set_light_status {
+            Some((status, reason)) => result.with_status_reason(status, reason),
+            None => result,
+        })
     }
 
     fn set_light_with_verification(
@@ -574,7 +582,10 @@ fn set_light_schema_covers_every_writable_state_field() {
     assert_eq!(dynamics["minProperties"], 1);
     assert_eq!(dynamics["properties"]["duration"]["type"], "integer");
     assert_eq!(dynamics["properties"]["duration"]["minimum"], json!(0));
-    assert_eq!(dynamics["properties"]["duration"]["maximum"], json!(u32::MAX));
+    assert_eq!(
+        dynamics["properties"]["duration"]["maximum"],
+        json!(MAX_TRANSITION_DURATION_MS)
+    );
     assert_eq!(dynamics["properties"]["speed"]["type"], "number");
     assert_eq!(dynamics["properties"]["speed"]["minimum"], json!(SPEED_MIN));
     assert_eq!(dynamics["properties"]["speed"]["maximum"], json!(SPEED_MAX));
@@ -639,7 +650,10 @@ fn set_group_schema_omits_light_only_fields_and_mirrors_bounds() {
     assert_eq!(sorted_keys(&dynamics["properties"]), vec!["duration".to_owned()]);
     assert_eq!(dynamics["properties"]["duration"]["type"], "integer");
     assert_eq!(dynamics["properties"]["duration"]["minimum"], json!(0));
-    assert_eq!(dynamics["properties"]["duration"]["maximum"], json!(u32::MAX));
+    assert_eq!(
+        dynamics["properties"]["duration"]["maximum"],
+        json!(MAX_TRANSITION_DURATION_MS)
+    );
     assert_eq!(
         properties["signaling"]["properties"]["signal"]["enum"],
         json!(["no_signal", "on_off", "on_off_color", "alternating"])
@@ -668,7 +682,10 @@ fn recall_scene_schema_mirrors_recall_surface() {
     );
     assert_eq!(recall["properties"]["duration"]["type"], "integer");
     assert_eq!(recall["properties"]["duration"]["minimum"], json!(0));
-    assert_eq!(recall["properties"]["duration"]["maximum"], json!(u32::MAX));
+    assert_eq!(
+        recall["properties"]["duration"]["maximum"],
+        json!(MAX_TRANSITION_DURATION_MS)
+    );
     assert_dimming_schema(&recall["properties"]["dimming"], "recall dimming");
 }
 
@@ -843,7 +860,7 @@ fn set_light_boundary_values_are_accepted() {
         json!({"gradient": {"points": gradient_points(5)}}),
         json!({"effects": {"effect": "no_effect"}}),
         json!({"dynamics": {"duration": 0}}),
-        json!({"dynamics": {"duration": u32::MAX}}),
+        json!({"dynamics": {"duration": MAX_TRANSITION_DURATION_MS}}),
         json!({"dynamics": {"speed": 0.0}}),
         json!({"dynamics": {"speed": 1.0}}),
         json!({"signaling": {"signal": "no_signal"}}),
@@ -996,6 +1013,10 @@ fn set_light_rejects_invalid_state_without_calling_backend() {
         (
             json!({"dynamics": {"duration": 4294967296u64}}),
             "argument state.dynamics.duration is out of range",
+        ),
+        (
+            json!({"dynamics": {"duration": MAX_TRANSITION_DURATION_MS + 1}}),
+            "dynamics duration must be at most 6000000 ms",
         ),
         (
             json!({"signaling": {"signal": "morris"}}),
@@ -1168,6 +1189,10 @@ fn set_group_rejects_light_only_fields_and_invalid_state_without_calling_backend
         (
             json!({"color_temperature": {"mirek": 100}}),
             "color_temperature mirek must be within 153 and 500",
+        ),
+        (
+            json!({"dynamics": {"duration": MAX_TRANSITION_DURATION_MS + 1}}),
+            "dynamics duration must be at most 6000000 ms",
         ),
         (
             json!({"signaling": {"signal": "on_off", "duration": 65534001}}),
@@ -1403,6 +1428,10 @@ fn recall_scene_rejects_invalid_recall_without_calling_backend() {
         (
             json!({"action": "active", "duration": 4294967296u64}),
             "argument recall.duration is out of range",
+        ),
+        (
+            json!({"action": "active", "duration": MAX_TRANSITION_DURATION_MS + 1}),
+            "scene recall duration must be at most 6000000 ms",
         ),
         (
             json!({"action": "active", "duration": "fast"}),
@@ -1910,9 +1939,36 @@ fn verify_argument_parses_defaults_disable_and_custom_poll_window() {
         }),
     );
     assert_success(&outcome);
-    let scaled = backend.last_verification.lock().expect("verification lock").expect("set");
-    assert_eq!(scaled.max_ms(5000), 5000);
-    assert_eq!(scaled.max_ms(1000), 3000);
+    let flat = backend.last_verification.lock().expect("verification lock").expect("set");
+    assert_eq!(flat.max_ms(5000), 5000);
+    assert_eq!(flat.max_ms(1000), 1000);
+
+    let outcome = execute_tool(
+        &backend,
+        SET_LIGHT_TOOL,
+        &json!({
+            "id": "light-1",
+            "state": {"on": {"on": true}, "dynamics": {"duration": MAX_TRANSITION_DURATION_MS}}
+        }),
+    );
+    assert_success(&outcome);
+    let long = backend.last_verification.lock().expect("verification lock").expect("set");
+    assert_eq!(long.max_ms(5000), 5000);
+    assert_eq!(long.max_ms(1000), 1000);
+
+    let outcome = execute_tool(
+        &backend,
+        SET_LIGHT_TOOL,
+        &json!({
+            "id": "light-1",
+            "state": {"on": {"on": true}},
+            "verify": {"max_ms": 3600000}
+        }),
+    );
+    assert_success(&outcome);
+    let explicit_long = backend.last_verification.lock().expect("verification lock").expect("set");
+    assert_eq!(explicit_long.max_ms(5000), 3600000);
+    assert_eq!(explicit_long.max_ms(86_400_000), 3600000);
 
     let outcome = execute_tool(
         &backend,
@@ -1945,7 +2001,8 @@ fn verify_argument_parses_defaults_disable_and_custom_poll_window() {
         .expect("verification lock")
         .expect("set");
     assert_eq!(set_targets_verify.poll_ms(), 25);
-    assert_eq!(set_targets_verify.max_ms(0), 2500);
+    assert_eq!(set_targets_verify.max_ms(5000), 5000);
+    assert_eq!(set_targets_verify.max_ms(0), 0);
 
     let outcome = execute_tool(
         &backend,
@@ -2088,7 +2145,7 @@ fn hue_set_schema_defines_targets_selector_duration_and_state() {
     let duration = &parameters["properties"]["duration"];
     assert_eq!(duration["type"], "integer");
     assert_eq!(duration["minimum"], json!(0));
-    assert_eq!(duration["maximum"], json!(u32::MAX));
+    assert_eq!(duration["maximum"], json!(MAX_TRANSITION_DURATION_MS));
     let targets = &parameters["properties"]["targets"];
     assert_eq!(targets["type"], "array");
     assert_eq!(targets["minItems"], json!(1));
@@ -2430,6 +2487,11 @@ fn hue_set_rejects_invalid_arguments_without_calling_backend() {
             "argument duration is out of range",
         ),
         (
+            json!({"targets": [{"target": {"id": "light-1"}, "state": {"on": {"on": true}}}],
+                "duration": MAX_TRANSITION_DURATION_MS + 1}),
+            "dynamics duration must be at most 6000000 ms",
+        ),
+        (
             json!({"duration": 100, "targets": [
                 {"target": {"id": "light-1"}, "state": {
                     "on": {"on": true},
@@ -2698,7 +2760,7 @@ fn hue_adjust_schema_defines_targets_adjustment_duration_and_include_off() {
     let duration = &parameters["properties"]["duration"];
     assert_eq!(duration["type"], "integer");
     assert_eq!(duration["minimum"], json!(0));
-    assert_eq!(duration["maximum"], json!(u32::MAX));
+    assert_eq!(duration["maximum"], json!(MAX_TRANSITION_DURATION_MS));
     assert_eq!(
         parameters["properties"]["include_off"]["type"],
         "boolean"
@@ -2816,6 +2878,10 @@ fn hue_adjust_rejects_invalid_arguments_without_calling_backend() {
         (
             json!({"targets": [{"id": "light-1"}], "factor": 0.5, "duration": 4294967296u64}),
             "argument duration is out of range",
+        ),
+        (
+            json!({"targets": [{"id": "light-1"}], "factor": 0.5, "duration": MAX_TRANSITION_DURATION_MS + 1}),
+            "dynamics duration must be at most 6000000 ms",
         ),
         (
             json!({"targets": [{"id": "light-1"}], "factor": 0.5, "include_off": "yes"}),
@@ -3006,5 +3072,368 @@ fn hue_adjust_maps_backend_errors_to_stable_envelopes() {
             duration: 0,
             include_off: false,
         }]
+    );
+}
+
+#[test]
+fn verify_schema_documents_flat_5000_ms_default_and_explicit_override() {
+    let definition = definition(SET_LIGHT_TOOL);
+    let verify = &definition.parameters()["properties"]["verify"];
+    let description = verify["description"].as_str().expect("verify description");
+    assert!(description.contains("max_ms 5000"));
+    assert!(description.contains("independent of transition duration"));
+    assert!(description.contains("explicit max_ms overrides"));
+    assert_eq!(
+        verify["oneOf"][1]["properties"]["max_ms"]["maximum"],
+        json!(MAX_VERIFY_MAX_MS)
+    );
+}
+
+#[test]
+fn transition_duration_cap_is_accepted_by_every_mutation_tool() {
+    let cases = vec![
+        (
+            SET_LIGHT_TOOL,
+            json!({
+                "id": "light-1",
+                "state": {"dynamics": {"duration": MAX_TRANSITION_DURATION_MS}}
+            }),
+        ),
+        (
+            SET_GROUP_TOOL,
+            json!({
+                "id": "grouped-1",
+                "state": {"dynamics": {"duration": MAX_TRANSITION_DURATION_MS}}
+            }),
+        ),
+        (
+            RECALL_SCENE_TOOL,
+            json!({
+                "id": "scene-1",
+                "recall": {"action": "active", "duration": MAX_TRANSITION_DURATION_MS}
+            }),
+        ),
+        (
+            HUE_SET_TOOL,
+            json!({
+                "targets": [{"target": {"id": "light-1"}, "state": {"on": {"on": true}}}],
+                "duration": MAX_TRANSITION_DURATION_MS
+            }),
+        ),
+        (
+            HUE_ADJUST_TOOL,
+            json!({
+                "targets": [{"id": "light-1"}],
+                "factor": 0.5,
+                "duration": MAX_TRANSITION_DURATION_MS
+            }),
+        ),
+    ];
+    for (tool, arguments) in cases {
+        let backend = FakeBackend::new();
+        let outcome = execute_tool(&backend, tool, &arguments);
+        assert!(
+            !outcome.is_error(),
+            "unexpected rejection for {tool}: {}",
+            outcome.content()
+        );
+        assert_eq!(backend.calls().len(), 1, "{tool}");
+    }
+}
+
+#[test]
+fn target_and_scene_results_map_rejected_error_category_to_rejected_status() {
+    let state = LightState::new().with_on(true);
+    let target = TargetWriteResult::new(
+        ResourceId::parse("light-1").expect("resource id"),
+        ResourceType::Light,
+        WritePath::Lights,
+        TargetState::Light(state),
+        false,
+        json!({"on": {"on": false}}),
+        Some(HueError::rejected(
+            "bridge rejected the write",
+            vec!["device: unavailable".to_owned()],
+        )),
+        vec!["advisory".to_owned()],
+    );
+    assert_eq!(target.status(), WriteStatus::Rejected);
+    assert_eq!(target.reason(), WriteReason::Rejected);
+    assert_eq!(target.diagnostics(), ["advisory".to_owned()]);
+
+    let scene_light = SceneLightResult::new(
+        ResourceId::parse("light-1").expect("resource id"),
+        false,
+        json!({"on": {"on": false}}),
+        Some(HueError::rejected(
+            "bridge rejected the recall",
+            vec!["device: busy".to_owned()],
+        )),
+    );
+    assert_eq!(scene_light.status(), WriteStatus::Rejected);
+    assert_eq!(scene_light.reason(), WriteReason::Rejected);
+}
+
+#[test]
+fn set_light_rejected_error_surfaces_diagnostics_and_request_id() {
+    let mut backend = FakeBackend::new();
+    backend.set_light_error = Some(HueError::rejected(
+        "bridge rejected the write",
+        vec!["device: unreachable".to_owned()],
+    ));
+    let outcome = execute_tool(
+        &backend,
+        SET_LIGHT_TOOL,
+        &json!({
+            "id": "light-1",
+            "state": {"on": {"on": true}},
+            "request_id": "req-rejected"
+        }),
+    );
+    assert!(outcome.is_error());
+    assert_eq!(outcome.error_category(), Some("rejected"));
+    assert_eq!(
+        outcome_json(&outcome),
+        json!({
+            "ok": false,
+            "error": {
+                "category": "rejected",
+                "message": "bridge rejected the write",
+                "diagnostics": ["device: unreachable"],
+                "request_id": "req-rejected",
+            }
+        })
+    );
+}
+
+#[test]
+fn set_light_rejected_result_status_returns_failure_with_observed_state() {
+    let mut backend = FakeBackend::new();
+    backend.set_light_verified = false;
+    backend.set_light_observed = Some(json!({"on": {"on": false}}));
+    backend.set_light_diagnostics = vec!["bridge rejected the transition".to_owned()];
+    backend.set_light_status = Some((WriteStatus::Rejected, WriteReason::Rejected));
+    let outcome = execute_tool(
+        &backend,
+        SET_LIGHT_TOOL,
+        &json!({
+            "id": "light-1",
+            "state": {"on": {"on": true}},
+            "request_id": "req-rejected"
+        }),
+    );
+    assert!(outcome.is_error());
+    assert_eq!(outcome.error_category(), Some("rejected"));
+    let failure = outcome_json(&outcome);
+    assert_eq!(failure["ok"], false);
+    assert_eq!(failure["error"]["category"], "rejected");
+    assert_eq!(failure["error"]["message"], "write rejected for light light-1");
+    assert_eq!(failure["error"]["request_id"], "req-rejected");
+    assert_eq!(
+        failure["error"]["diagnostics"],
+        json!(["bridge rejected the transition"])
+    );
+    let results = failure["error"]["results"].as_array().expect("results");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["resource_id"], "light-1");
+    assert_eq!(results[0]["status"], "rejected");
+    assert_eq!(results[0]["reason"], "rejected");
+    assert_eq!(results[0]["verified"], false);
+    assert_eq!(results[0]["observed"], json!({"on": {"on": false}}));
+    assert_eq!(results[0]["post_state"], json!({"on": {"on": false}}));
+}
+
+#[test]
+fn hue_set_rejected_and_partial_targets_return_ok_false_with_diagnostics() {
+    let first_state = LightState::new()
+        .with_on(true)
+        .with_dynamics(DynamicsState::new().with_duration(0));
+    let second_state = LightState::new()
+        .with_on(true)
+        .with_dynamics(DynamicsState::new().with_duration(0));
+    let mut backend = FakeBackend::new();
+    backend.set_targets_results = vec![
+        TargetWriteResult::new(
+            ResourceId::parse("light-1").expect("resource id"),
+            ResourceType::Light,
+            WritePath::Lights,
+            TargetState::Light(first_state),
+            false,
+            json!({"on": {"on": false}}),
+            Some(HueError::rejected(
+                "bridge rejected the write",
+                vec!["device: overloaded".to_owned()],
+            )),
+            vec!["advisory: retry later".to_owned()],
+        )
+        .with_status_reason(WriteStatus::Rejected, WriteReason::Rejected),
+        TargetWriteResult::new(
+            ResourceId::parse("light-2").expect("resource id"),
+            ResourceType::Light,
+            WritePath::Lights,
+            TargetState::Light(second_state),
+            false,
+            json!({"on": {"on": true}}),
+            Some(HueError::rejected(
+                "bridge rejected the write",
+                vec!["device: overloaded".to_owned()],
+            )),
+            Vec::new(),
+        )
+        .with_status_reason(WriteStatus::Partial, WriteReason::Rejected),
+    ];
+    let outcome = execute_tool(
+        &backend,
+        HUE_SET_TOOL,
+        &json!({
+            "targets": [
+                {"target": {"id": "light-1"}, "state": {"on": {"on": true}}},
+                {"target": {"id": "light-2"}, "state": {"on": {"on": true}}}
+            ]
+        }),
+    );
+    assert!(outcome.is_error());
+    let failure = outcome_json(&outcome);
+    assert_eq!(failure["ok"], false);
+    assert_eq!(failure["error"]["category"], "rejected");
+    assert_eq!(
+        failure["error"]["message"],
+        "hue_set write failed for 2 of 2 targets: bridge rejected the write"
+    );
+    assert_eq!(
+        failure["error"]["diagnostics"],
+        json!(["advisory: retry later", "device: overloaded"])
+    );
+    assert_eq!(failure["error"]["results"][0]["status"], "rejected");
+    assert_eq!(failure["error"]["results"][0]["reason"], "rejected");
+    assert_eq!(
+        failure["error"]["results"][0]["error"],
+        json!({
+            "category": "rejected",
+            "message": "bridge rejected the write",
+            "diagnostics": ["device: overloaded"],
+        })
+    );
+    assert_eq!(failure["error"]["results"][1]["status"], "partial");
+    assert_eq!(failure["error"]["results"][1]["reason"], "rejected");
+    assert_eq!(
+        failure["error"]["results"][1]["error"]["diagnostics"],
+        json!(["device: overloaded"])
+    );
+}
+
+#[test]
+fn hue_set_rejected_status_without_error_still_fails() {
+    let state = LightState::new()
+        .with_on(true)
+        .with_dynamics(DynamicsState::new().with_duration(0));
+    let mut backend = FakeBackend::new();
+    backend.set_targets_results = vec![
+        TargetWriteResult::new(
+            ResourceId::parse("light-1").expect("resource id"),
+            ResourceType::Light,
+            WritePath::Lights,
+            TargetState::Light(state),
+            false,
+            json!({"on": {"on": false}}),
+            None,
+            Vec::new(),
+        )
+        .with_status_reason(WriteStatus::Partial, WriteReason::Rejected),
+    ];
+    let outcome = execute_tool(
+        &backend,
+        HUE_SET_TOOL,
+        &json!({
+            "targets": [
+                {"target": {"id": "light-1"}, "state": {"on": {"on": true}}}
+            ]
+        }),
+    );
+    assert!(outcome.is_error());
+    let failure = outcome_json(&outcome);
+    assert_eq!(failure["error"]["category"], "rejected");
+    assert_eq!(
+        failure["error"]["message"],
+        "hue_set write failed for 1 of 1 targets: write rejected"
+    );
+    assert_eq!(failure["error"]["results"][0]["status"], "partial");
+    assert_eq!(failure["error"]["results"][0]["reason"], "rejected");
+}
+
+#[test]
+fn hue_adjust_rejected_target_surfaces_partial_status_and_diagnostics() {
+    let mut backend = FakeBackend::new();
+    backend.adjust_results = vec![
+        TargetWriteResult::new(
+            ResourceId::parse("light-1").expect("resource id"),
+            ResourceType::Light,
+            WritePath::Lights,
+            TargetState::Light(adjusted_state(50.0, 0)),
+            false,
+            json!({"on": {"on": true}, "dimming": {"brightness": 30.0}}),
+            Some(HueError::rejected(
+                "bridge rejected the adjustment",
+                vec!["device: busy".to_owned()],
+            )),
+            vec!["advisory: throttled".to_owned()],
+        )
+        .with_status_reason(WriteStatus::Partial, WriteReason::Rejected),
+    ];
+    let outcome = execute_tool(
+        &backend,
+        HUE_ADJUST_TOOL,
+        &json!({"targets": [{"id": "light-1"}], "factor": 0.5}),
+    );
+    assert!(outcome.is_error());
+    let failure = outcome_json(&outcome);
+    assert_eq!(failure["error"]["category"], "rejected");
+    assert_eq!(
+        failure["error"]["message"],
+        "hue_adjust write failed for 1 of 1 targets: bridge rejected the adjustment"
+    );
+    assert_eq!(
+        failure["error"]["diagnostics"],
+        json!(["advisory: throttled", "device: busy"])
+    );
+    assert_eq!(failure["error"]["results"][0]["status"], "partial");
+    assert_eq!(failure["error"]["results"][0]["reason"], "rejected");
+}
+
+#[test]
+fn recall_scene_rejected_light_surfaces_rejected_category_and_diagnostics() {
+    let mut backend = FakeBackend::new();
+    backend.recall_scene_verified = false;
+    backend.recall_scene_lights = vec![SceneLightResult::new(
+        ResourceId::parse("light-1").expect("resource id"),
+        false,
+        json!({"on": {"on": false}}),
+        Some(HueError::rejected(
+            "bridge rejected the recall",
+            vec!["device: busy".to_owned()],
+        )),
+    )];
+    let outcome = execute_tool(
+        &backend,
+        RECALL_SCENE_TOOL,
+        &json!({"id": "scene-1", "recall": {"action": "active"}}),
+    );
+    assert!(outcome.is_error());
+    let failure = outcome_json(&outcome);
+    assert_eq!(failure["error"]["category"], "rejected");
+    assert_eq!(
+        failure["error"]["message"],
+        "scene scene-1 recall failed for 1 of 1 lights: bridge rejected the recall"
+    );
+    assert_eq!(failure["error"]["diagnostics"], json!(["device: busy"]));
+    assert_eq!(failure["error"]["results"][0]["status"], "rejected");
+    assert_eq!(failure["error"]["results"][0]["reason"], "rejected");
+    assert_eq!(
+        failure["error"]["results"][0]["error"],
+        json!({
+            "category": "rejected",
+            "message": "bridge rejected the recall",
+            "diagnostics": ["device: busy"],
+        })
     );
 }

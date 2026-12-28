@@ -1,4 +1,4 @@
-use libhue::MAX_RESOURCE_ID_LEN;
+use libhue::{MAX_RESOURCE_ID_LEN, MAX_TRANSITION_DURATION_MS};
 use libhue::state::{
     AlertAction, BRIGHTNESS_MAX, BRIGHTNESS_MIN, DeltaAction, Effect, GRADIENT_POINTS_MAX,
     GRADIENT_POINTS_MIN, GradientMode, MIREK_MAX, MIREK_MIN, RecallAction, SIGNALING_COLORS_MAX,
@@ -231,7 +231,7 @@ fn freshness_arguments_schema(description: &str) -> Value {
 
 fn verify_schema() -> Value {
     json!({
-        "description": "Confirmation polling control. false disables waiting; an object sets poll_ms (default 500) and max_ms (default max of 5000 and duration plus 1000); true or omitted uses defaults.",
+        "description": "Confirmation polling control. false disables waiting; true or omitted uses defaults (poll_ms 500, max_ms 5000 independent of transition duration); an object sets poll_ms or max_ms, and an explicit max_ms overrides the 5000 ms default.",
         "oneOf": [
             {"type": "boolean"},
             {
@@ -452,7 +452,7 @@ fn light_dynamics_schema() -> Value {
             "duration": {
                 "type": "integer",
                 "minimum": 0,
-                "maximum": u32::MAX,
+                "maximum": MAX_TRANSITION_DURATION_MS,
             },
             "speed": {
                 "type": "number",
@@ -473,7 +473,7 @@ fn grouped_dynamics_schema() -> Value {
             "duration": {
                 "type": "integer",
                 "minimum": 0,
-                "maximum": u32::MAX,
+                "maximum": MAX_TRANSITION_DURATION_MS,
             }
         },
         "required": ["duration"],
@@ -605,7 +605,7 @@ fn hue_set_arguments_schema() -> Value {
                 "type": "integer",
                 "description": "Transition duration in milliseconds; defaults to 0. Do not combine with state.dynamics.",
                 "minimum": 0,
-                "maximum": u32::MAX,
+                "maximum": MAX_TRANSITION_DURATION_MS,
             },
             "request_id": request_id_schema(),
             "verify": verify_schema(),
@@ -639,7 +639,7 @@ fn hue_adjust_arguments_schema() -> Value {
                 "type": "integer",
                 "description": "Transition duration in milliseconds; defaults to 0.",
                 "minimum": 0,
-                "maximum": u32::MAX,
+                "maximum": MAX_TRANSITION_DURATION_MS,
             },
             "include_off": {
                 "type": "boolean",
@@ -666,7 +666,7 @@ fn scene_recall_schema() -> Value {
             "duration": {
                 "type": "integer",
                 "minimum": 0,
-                "maximum": u32::MAX,
+                "maximum": MAX_TRANSITION_DURATION_MS,
             },
             "dimming": dimming_state_schema(),
         },

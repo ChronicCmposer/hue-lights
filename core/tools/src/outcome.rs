@@ -1,6 +1,6 @@
 use libhue::HueError;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 const INTERNAL_ENVELOPE: &str =
     r#"{"ok":false,"error":{"category":"internal","message":"failed to encode tool result"}}"#;
@@ -54,7 +54,18 @@ impl ToolFailure {
     }
 
     pub(crate) fn hue(error: HueError) -> Self {
-        Self::plain(error.category().as_str(), error.context().to_owned())
+        let diagnostics = if error.diagnostics().is_empty() {
+            None
+        } else {
+            Some(error.diagnostics().to_vec())
+        };
+        Self {
+            category: error.category().as_str(),
+            message: error.context().to_owned(),
+            results: None,
+            diagnostics,
+            request_id: None,
+        }
     }
 
     pub(crate) fn with_results(
@@ -101,26 +112,21 @@ pub(crate) fn success_outcome(result: Value) -> ToolOutcome {
 
 pub(crate) fn failure_outcome(failure: ToolFailure) -> ToolOutcome {
     let category = failure.category;
-    let mut error = match (failure.results, failure.diagnostics) {
-        (Some(results), Some(diagnostics)) => json!({
-            "category": category,
-            "message": failure.message,
-            "results": results,
-            "diagnostics": diagnostics,
-        }),
-        _ => json!({
-            "category": category,
-            "message": failure.message,
-        }),
-    };
+    let mut error = Map::new();
+    error.insert("category".to_owned(), Value::String(category.to_owned()));
+    error.insert("message".to_owned(), Value::String(failure.message));
+    if let Some(results) = failure.results {
+        error.insert("results".to_owned(), Value::Array(results));
+    }
+    if let Some(diagnostics) = failure.diagnostics {
+        error.insert("diagnostics".to_owned(), json!(diagnostics));
+    }
     if let Some(request_id) = failure.request_id {
-        if let Some(map) = error.as_object_mut() {
-            map.insert("request_id".to_owned(), Value::String(request_id));
-        }
+        error.insert("request_id".to_owned(), Value::String(request_id));
     }
     let envelope = json!({
         "ok": false,
-        "error": error,
+        "error": Value::Object(error),
     });
     ToolOutcome {
         content: encode_envelope(&envelope),

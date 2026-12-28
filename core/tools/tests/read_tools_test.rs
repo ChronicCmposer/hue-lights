@@ -11,7 +11,7 @@ use hue_tools::{
 };
 use libhue::{
     BridgeResource, GroupView, GroupedLightState, HueError, LightResource, LightState,
-    MAX_RESOURCE_ID_LEN, ResourceId, SceneRecall, SceneResource,
+    MAX_RESOURCE_ID_LEN, MAX_TRANSITION_DURATION_MS, ResourceId, SceneRecall, SceneResource,
 };
 use serde_json::{Value, json};
 
@@ -647,13 +647,15 @@ fn invalid_id_errors_do_not_echo_argument_value() {
 fn bridge_info_returns_stable_success_envelope_with_freshness_metadata() {
     let backend = FakeBackend::new();
     let outcome = execute_tool(&backend, BRIDGE_INFO_TOOL, &json!({}));
-    assert_success(&outcome);
+    let value = assert_success(&outcome);
     assert_eq!(
         outcome_json(&outcome),
         cache_result(json!({
             "bridge": serde_json::to_value(sample_bridge()).expect("bridge json"),
+            "capabilities": {"max_transition_ms": 6000000},
         }))
     );
+    assert_eq!(value["result"]["capabilities"]["max_transition_ms"], MAX_TRANSITION_DURATION_MS);
 }
 
 #[test]

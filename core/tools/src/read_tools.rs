@@ -1,7 +1,10 @@
 pub use crate::execute::{execute_tool, execute_tool_json};
 pub use crate::outcome::ToolOutcome;
 
-use libhue::{BridgeResource, GroupView, LightResource, ResourceId, SceneResource};
+use libhue::{
+    BridgeResource, GroupView, LightResource, MAX_TRANSITION_DURATION_MS, ResourceId,
+    SceneResource,
+};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,8 +20,14 @@ use crate::schema::{
 };
 
 #[derive(Serialize)]
+struct BridgeCapabilities {
+    max_transition_ms: u32,
+}
+
+#[derive(Serialize)]
 struct BridgePayload<'a> {
     bridge: &'a BridgeResource,
+    capabilities: BridgeCapabilities,
     source: HueReadSource,
     as_of: &'a str,
 }
@@ -185,6 +194,9 @@ fn bridge_info(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, Too
         .into_parts();
     let body = serialize_payload(&BridgePayload {
         bridge: &bridge,
+        capabilities: BridgeCapabilities {
+            max_transition_ms: MAX_TRANSITION_DURATION_MS,
+        },
         source,
         as_of: &as_of,
     })?;
