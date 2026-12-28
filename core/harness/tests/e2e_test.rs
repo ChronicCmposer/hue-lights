@@ -985,7 +985,11 @@ fn behavior_instance_json(status: &str) -> Value {
         "metadata": {"name": "Ramp instance"},
         "state": {"status": status},
         "status": status,
-        "dependees": [{"rid": "light-a", "rtype": "light"}]
+        "dependees": [{
+            "target": {"rid": "light-a", "rtype": "light"},
+            "level": "critical",
+            "type": "ResourceDependee"
+        }]
     })
 }
 

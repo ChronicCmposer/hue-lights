@@ -1031,7 +1031,12 @@ fn scheduling_resource_lists_and_gets_return_typed_resources() {
             "enabled": true,
             "configuration": {"where": []},
             "metadata": {"name": "Wake"},
-            "status": "running"
+            "status": "running",
+            "dependees": [{
+                "target": {"rid": "light-1", "rtype": "light"},
+                "level": "critical",
+                "type": "ResourceDependee"
+            }]
         });
         let server = MockBridge::start(vec![
             (
@@ -1112,6 +1117,13 @@ fn scheduling_resource_lists_and_gets_return_typed_resources() {
         );
         assert_eq!(instances[0].enabled(), Some(true));
         assert_eq!(instances[0].status(), Some("running"));
+        assert_eq!(
+            instances[0].dependees().expect("dependees")[0]
+                .target()
+                .rid()
+                .as_str(),
+            "light-1"
+        );
         let instance = client
             .get_behavior_instance(&ResourceId::parse("instance-1").expect("id"))
             .await

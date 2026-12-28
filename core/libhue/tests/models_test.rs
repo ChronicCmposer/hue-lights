@@ -553,7 +553,11 @@ fn scheduling_models_parse_and_roundtrip() {
         "state": {"progress": 0},
         "status": "running",
         "last_error": null,
-        "dependees": [{"rid": "script-1", "rtype": "behavior_script"}]
+        "dependees": [{
+            "target": {"rid": "script-1", "rtype": "behavior_script"},
+            "level": "critical",
+            "type": "ResourceDependee"
+        }]
     }"#;
     let instance: BehaviorInstanceResource =
         serde_json::from_str(behavior_instance_json).expect("behavior instance model");
@@ -573,10 +577,11 @@ fn scheduling_models_parse_and_roundtrip() {
     assert!(instance.state().expect("state").contains_key("progress"));
     assert_eq!(instance.status(), Some("running"));
     assert_eq!(instance.last_error(), None);
-    assert_eq!(
-        instance.dependees().expect("dependees")[0].rid().as_str(),
-        "script-1"
-    );
+    let dependee = &instance.dependees().expect("dependees")[0];
+    assert_eq!(dependee.target().rid().as_str(), "script-1");
+    assert_eq!(dependee.target().rtype(), "behavior_script");
+    assert_eq!(dependee.level(), "critical");
+    assert_eq!(dependee.dependee_type(), "ResourceDependee");
     let instance_roundtrip: BehaviorInstanceResource =
         serde_json::from_str(&serde_json::to_string(&instance).expect("serialize"))
             .expect("deserialize behavior instance");

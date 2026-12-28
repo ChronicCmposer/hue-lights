@@ -28,8 +28,9 @@ pub use models::{
 pub use mutations::MutationResult;
 pub use resources::{DiagnosticResourceType, GroupKind, GroupView, build_group_views};
 pub use scheduling::{
-    BehaviorInstanceCreate, BehaviorInstanceMetadata, BehaviorInstanceResource,
-    BehaviorInstanceUpdate, BehaviorScriptMetadata, BehaviorScriptResource,
+    BehaviorInstanceCreate, BehaviorInstanceDependee, BehaviorInstanceMetadata,
+    BehaviorInstanceResource, BehaviorInstanceUpdate, BehaviorScriptMetadata,
+    BehaviorScriptResource,
     ConfigurationValidation, MAX_CONFIGURATION_ERRORS, MAX_CONFIGURATION_SCHEMA_DEPTH,
     MAX_CONFIGURATION_SCHEMA_NODES, MAX_CONFIGURATION_VALIDATION_STEPS, MAX_RESOURCE_NAME_LEN,
     ResourceMetadataInput, SceneActionInput, SceneActionStateInput, SceneCreate, SmartSceneActiveTimeslot,

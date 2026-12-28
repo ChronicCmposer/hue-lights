@@ -915,6 +915,28 @@ impl ResourceModel for BehaviorScriptResource {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BehaviorInstanceDependee {
+    target: ResourceIdentifier,
+    level: String,
+    #[serde(rename = "type")]
+    dependee_type: String,
+}
+
+impl BehaviorInstanceDependee {
+    pub fn target(&self) -> &ResourceIdentifier {
+        &self.target
+    }
+
+    pub fn level(&self) -> &str {
+        &self.level
+    }
+
+    pub fn dependee_type(&self) -> &str {
+        &self.dependee_type
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BehaviorInstanceResource {
     id: ResourceId,
@@ -928,7 +950,7 @@ pub struct BehaviorInstanceResource {
     state: Option<Map<String, Value>>,
     status: Option<String>,
     last_error: Option<String>,
-    dependees: Option<Vec<ResourceIdentifier>>,
+    dependees: Option<Vec<BehaviorInstanceDependee>>,
 }
 
 impl BehaviorInstanceResource {
@@ -972,7 +994,7 @@ impl BehaviorInstanceResource {
         self.last_error.as_deref()
     }
 
-    pub fn dependees(&self) -> Option<&[ResourceIdentifier]> {
+    pub fn dependees(&self) -> Option<&[BehaviorInstanceDependee]> {
         self.dependees.as_deref()
     }
 }

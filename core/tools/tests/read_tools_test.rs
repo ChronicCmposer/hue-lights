@@ -601,7 +601,11 @@ fn sample_behavior_instance(id: &str) -> BehaviorInstanceResource {
         "metadata": {"name": "Ramp instance"},
         "state": {"status": "running"},
         "status": "running",
-        "dependees": [{"rid": "light-1", "rtype": "light"}]
+        "dependees": [{
+            "target": {"rid": "light-1", "rtype": "light"},
+            "level": "critical",
+            "type": "ResourceDependee"
+        }]
     }))
     .expect("behavior instance fixture")
 }
