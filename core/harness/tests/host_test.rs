@@ -62,6 +62,58 @@ impl Drop for TempDir {
     }
 }
 
+const NEW_SCHEDULING_TOOL_NAMES: [&str; 16] = [
+    "hue_list_smart_scenes",
+    "hue_get_smart_scene",
+    "hue_create_smart_scene",
+    "hue_update_smart_scene",
+    "hue_delete_smart_scene",
+    "hue_list_behavior_scripts",
+    "hue_get_behavior_script",
+    "hue_list_behavior_instances",
+    "hue_get_behavior_instance",
+    "hue_create_behavior_instance",
+    "hue_update_behavior_instance",
+    "hue_delete_behavior_instance",
+    "hue_create_scene",
+    "hue_delete_scene",
+    "hue_list_resources",
+    "hue_get_resource",
+];
+
+fn assert_model_tool_definitions(tools: &[Value]) {
+    assert_eq!(tools.len(), 28);
+    let find = |name: &str| -> &Value {
+        tools
+            .iter()
+            .find(|tool| tool["function"]["name"] == name)
+            .unwrap_or_else(|| panic!("missing tool definition {name}"))
+    };
+    for name in NEW_SCHEDULING_TOOL_NAMES {
+        find(name);
+    }
+    assert_eq!(
+        find("hue_list_smart_scenes")["function"]["description"],
+        json!("List Hue smart scenes as compact rows (id, name, group_id, state, transition_duration, active_timeslot); set detail true for full smart scene resources including week_timeslots; optional ids filter; fresh/max_age_ms force or bound a live read.")
+    );
+    assert_eq!(
+        find("hue_list_resources")["function"]["description"],
+        json!("List read-only diagnostic Hue resources of an allowed type (device, zigbee_connectivity, device_power, device_software_update) as compact rows (id, type, name, owner_id); set detail true for full resources; optional ids filter; fresh/max_age_ms force or bound a live read.")
+    );
+    assert_eq!(
+        find("hue_create_smart_scene")["function"]["description"],
+        json!("Create a Hue smart scene schedule with validated room or zone group, week_timeslots, optional capped transition_duration, and optional recall action. Confirms the new smart scene through events or a live read.")
+    );
+    assert_eq!(
+        find("hue_create_behavior_instance")["function"]["description"],
+        json!("Create a Hue behavior instance for a behavior script; configuration is validated against the script configuration schema when usable and otherwise left to the bridge.")
+    );
+    assert_eq!(
+        find("hue_create_scene")["function"]["description"],
+        json!("Create a Hue scene for a room or zone with light actions, optional speed, and optional auto_dynamic. Confirms the new scene through events or a live read.")
+    );
+}
+
 #[derive(Clone)]
 struct SharedBuffer {
     bytes: Arc<Mutex<Vec<u8>>>,
@@ -1681,7 +1733,8 @@ fn one_shot_tool_roundtrip_uses_real_hue_tools() {
     let requests = model.requests();
     assert_eq!(requests.len(), 2);
     let first = requests[0].json();
-    assert_eq!(first["tools"].as_array().expect("tools").len(), 12);
+    let first_tools = first["tools"].as_array().expect("tools");
+    assert_model_tool_definitions(first_tools);
     let second_messages = requests[1].messages();
     let tool_message = second_messages
         .iter()
@@ -1742,7 +1795,7 @@ fn one_shot_build_info_tool_definition_and_explicit_config_path() {
     assert_eq!(requests.len(), 2);
     let first = requests[0].json();
     let tools = first["tools"].as_array().expect("tools");
-    assert_eq!(tools.len(), 12);
+    assert_model_tool_definitions(tools);
     let tools_text = serde_json::to_string(tools).expect("tools JSON");
     assert_no_secret("tool definitions", &tools_text, MODEL_TOKEN);
     assert_no_secret("tool definitions", &tools_text, APP_KEY);

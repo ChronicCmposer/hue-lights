@@ -1,6 +1,6 @@
 # core/tools
 
-`hue_tools` defines the eleven Hue model tools, their strict JSON Schemas and
+`hue_tools` defines the 27 Hue model tools, their strict JSON Schemas and
 handlers, and the `HueBackend` trait they call. It depends on `libhue` for
 resource and state types and does not depend on the host's state store. A host
 implements `HueBackend` over its own cache, live client, and error mapping.
@@ -11,18 +11,18 @@ implements `HueBackend` over its own cache, live client, and error mapping.
 | --- | --- |
 | `Freshness` | Per-resource read freshness carrying `source`, `as_of`, and `stale` |
 | `HueBackend`, `HueResult`, `HueWriteResult` | Object-safe synchronous backend trait implemented by the host, plus the write result type with status, reason, pre/expected/post state, changed fields, affected/skipped light IDs, and `written_at` |
-| `Verification`, `VerificationAttempt` | Per-write confirmation polling control (`poll_ms`, `max_ms`, duration scaling) and one observed cache snapshot at each poll |
+| `Verification`, `VerificationAttempt` | Per-write confirmation polling control (`poll_ms`, `max_ms`, with a flat 5000 ms default independent of transition duration) and one observed cache snapshot at each poll |
 | `WriteStatus`, `WriteReason` | Stable per-target write outcomes (`applied_verified`, `applied_unverified`, `partial`, `rejected`, `transport_error`) and reason codes (`confirmed`, `no_state_echo`, `verification_disabled`, `http_error`, `transport_error`) |
-| `SceneRecallResult`, `SceneLightResult` | Event-confirmed scene recall result with per-light verification, status, reason, observations, errors, and advisory diagnostics |
+| `SceneRecallResult`, `SceneLightResult` | Event-confirmed scene recall result with per-light verification, status, reason, observations, errors, and diagnostics |
 | `HueReadResult`, `HueReadSource` | Read value plus freshness metadata: `source` (`cache` or `live`) and `as_of` snapshot timestamp |
 | `TargetKind`, `TargetSelector`, `TargetWrite`, `TargetState`, `TargetWriteResult`, `WritePath` | Composite write inputs and per-target results for `set_targets` and `adjust_brightness`; results expose `skipped()` |
 | `BrightnessAdjustment` | Relative brightness input for `adjust_brightness`: `Factor(f64)` or `Delta(f64)` |
-| `tool_definitions()` | Returns the eleven `ToolDefinition` values in tool-table order |
+| `tool_definitions()` | Returns the 27 `ToolDefinition` values in tool-table order |
 | `ToolDefinition` | `name()`, `description()`, `parameters()`, `to_json()` for OpenAI-style function definitions |
 | `execute_tool(backend, name, arguments)` | Runs one tool with a parsed JSON value |
 | `execute_tool_json(backend, name, arguments_json)` | Runs one tool from a JSON string; empty input means `{}` |
 | `ToolOutcome` | `content()` JSON envelope and `is_error()` flag |
-| Schema constants | `BRIDGE_INFO_TOOL`, `LIST_LIGHTS_TOOL`, `GET_LIGHT_TOOL`, `SET_LIGHT_TOOL`, `LIST_GROUPS_TOOL`, `GET_GROUP_TOOL`, `SET_GROUP_TOOL`, `LIST_SCENES_TOOL`, `RECALL_SCENE_TOOL`, `HUE_SET_TOOL`, `HUE_ADJUST_TOOL`, `MAX_SET_TARGETS` |
+| Schema constants | `BRIDGE_INFO_TOOL`, `LIST_LIGHTS_TOOL`, `GET_LIGHT_TOOL`, `SET_LIGHT_TOOL`, `LIST_GROUPS_TOOL`, `GET_GROUP_TOOL`, `SET_GROUP_TOOL`, `LIST_SCENES_TOOL`, `RECALL_SCENE_TOOL`, `LIST_SMART_SCENES_TOOL`, `GET_SMART_SCENE_TOOL`, `CREATE_SMART_SCENE_TOOL`, `UPDATE_SMART_SCENE_TOOL`, `DELETE_SMART_SCENE_TOOL`, `LIST_BEHAVIOR_SCRIPTS_TOOL`, `GET_BEHAVIOR_SCRIPT_TOOL`, `LIST_BEHAVIOR_INSTANCES_TOOL`, `GET_BEHAVIOR_INSTANCE_TOOL`, `CREATE_BEHAVIOR_INSTANCE_TOOL`, `UPDATE_BEHAVIOR_INSTANCE_TOOL`, `DELETE_BEHAVIOR_INSTANCE_TOOL`, `CREATE_SCENE_TOOL`, `DELETE_SCENE_TOOL`, `LIST_RESOURCES_TOOL`, `GET_RESOURCE_TOOL`, `HUE_SET_TOOL`, `HUE_ADJUST_TOOL`, `MAX_SET_TARGETS` |
 
 `read_tools` re-exports `execute_tool`, `execute_tool_json`, and `ToolOutcome`
 for callers that used the earlier module path. `mutation_tools`, `read_tools`,
@@ -61,17 +61,25 @@ argument; unknown arguments such as it are rejected as `validation` errors.
 
 Error categories are `validation` for argument and schema failures,
 `unknown_tool` for an unknown tool name, `internal` for result-encoding
-failures, `unconfirmed` when a backend call reports that category, and the
+failures, `unconfirmed` when a backend call reports that category, `rejected`
+when a bridge error envelope rejects a write, and the remaining
 `libhue::ErrorCategory` strings `config`, `tls`, `timeout`, `http`, `discovery`,
-`protocol`, and `not_found` when a backend call fails.
+`protocol`, and `not_found` when a backend call fails. Non-2xx bridge responses
+carry diagnostics parsed from the CLIP error envelope, or a bounded redacted
+body snippet when no envelope is present.
 
 Write results carry `verified`, `status`, `reason`, `pre_state`, `expected`,
 `post_state`, `changed_fields`, `affected_light_ids`, `skipped_light_ids`,
 `observed`, `written_at`, `verification_attempts`, and `confirmed_at`. `status` is `applied_verified` when the write was
 confirmed, `applied_unverified` when the bridge accepted the PUT but no
-confirming echo arrived, `rejected` when the bridge rejected the PUT,
-`transport_error` when the request failed in transport, and `partial` on a
-multi-target result that mixes confirmed and unconfirmed targets. `pre_state` is
+confirming echo arrived, `rejected` when the bridge rejected the PUT and none
+of the requested fields changed, `partial` when a rejected write left some
+requested fields changed or a multi-target result mixes statuses, and
+`transport_error` when the request failed in transport. A rejected write
+returns `ok: false` with top-level category `rejected`, bridge diagnostics, no
+automatic rollback, and no transition timing; every write attempt, including
+rejected writes and `verify: false`, refreshes `observed`, `post_state`, and
+`changed_fields` from a bounded settle or live read. `pre_state` is
 the cached state before the write, `expected` is the confirmation expectation,
 and `post_state` is the state observed at the verdict. `changed_fields` lists
 the expected keys whose post-write value differs from `pre_state`.
@@ -82,16 +90,16 @@ accept timestamp formatted as `YYYY-MM-DDTHH:MM:SS.mmmZ`. `verification_attempts
 lists one `{at_ms, observed}` entry per poll check, with `confirmed_at` set to
 the confirmation timestamp when verified. `verify: false` disables waiting and
 returns `verified: false`, `status: "applied_unverified"`, empty attempts, and
-`reason: "verification_disabled"`; the default polls every 500 ms with a 5000 ms
-window, and a write duration longer than the base window extends it by 1000 ms
-unless `max_ms` is set explicitly (bounded by 86400000 ms). Write tools also
+`reason: "verification_disabled"`; the default polls every 500 ms with a flat
+5000 ms window regardless of transition duration, and an explicit `max_ms`
+overrides the window up to 86400000 ms. Write tools also
 accept an optional `request_id` (1 to 128 characters of letters, digits,
 underscore, or hyphen) and echo it at the top level of the result or error
 object.
 
 `hue_set_light` and `hue_set_group` return one result with `resource_id`,
 `resource_type`, `state`, `verified`, `status`, `reason`, `observed`, the state
-fields above, and advisory `diagnostics` only when the write is unverified.
+fields above, and `diagnostics` only when the write is unverified.
 `hue_set` returns one result per target: each has `resource_id`,
 `resource_type`, `path` (`"grouped_light"` or `"lights"`), `skipped`, `status`,
 `reason`, `verified` (non-skipped), `observed`, the state fields, and `state` on
@@ -113,7 +121,7 @@ shared diagnostics.
 `verified`, `status`, `reason`, and `observed`, ordered by light ID. When a
 member light has a confirmation error, the tool returns `ok: false` with the
 first per-light error category, per-light `results`, and the recall request's
-advisory diagnostics. Accepted-but-unverified recall returns `ok: true` with
+diagnostics. Accepted-but-unverified recall returns `ok: true` with
 `verified: false`, per-light statuses, and diagnostics.
 
 Validation rejects non-object arguments, unknown fields, missing required
@@ -135,12 +143,28 @@ arguments JSON returns the `validation` message `arguments must be valid JSON`.
 | `hue_set_group` | `{"id": string, "state": GroupedLightState, "request_id"?: string, "verify"?: boolean | VerifyWindow}` | `{"resource_id", "resource_type", "state", "verified", "observed"}` | Sets a grouped light by grouped-light resource ID and waits for confirmation |
 | `hue_list_scenes` | `{"detail"?: boolean, "ids"?: [string], "fresh"?: boolean, "max_age_ms"?: integer}` | `{"scenes": [CompactScene \| SceneResource], "source", "as_of"}` | Lists scenes as compact rows by default |
 | `hue_recall_scene` | `{"id": string, "recall": SceneRecall, "request_id"?: string}` | `{"resource_id", "resource_type", "recall", "verified", "results"}` | Recalls a scene with optional duration and brightness and waits for member-light confirmation |
+| `hue_list_smart_scenes` | `{"detail"?: boolean, "ids"?: [string], "fresh"?: boolean, "max_age_ms"?: integer}` | `{"smart_scenes": [CompactSmartScene \| SmartSceneResource], "source", "as_of"}` | Lists smart scenes as compact rows by default, including state, transition duration, and active timeslot |
+| `hue_get_smart_scene` | `{"id": string, "fresh"?: boolean, "max_age_ms"?: integer}` | `{"smart_scene": SmartSceneResource, "source", "as_of"}` | Gets one full smart scene including week timeslots |
+| `hue_create_smart_scene` | `{"metadata": ResourceMetadataInput, "group": RoomOrZoneRef, "week_timeslots": [DayTimeslots], "transition_duration"?: integer, "recall"?: SmartSceneRecall, "request_id"?: string, "verify"?: boolean \| VerifyWindow}` | `{"resource_id", "resource_type", "verified", "observed", ...}` | Creates a validated smart scene schedule with a capped transition duration |
+| `hue_update_smart_scene` | `{"id": string, "metadata"?: ..., "week_timeslots"?: ..., "transition_duration"?: integer, "recall"?: ..., "request_id"?: string, "verify"?: ...}` | `{"resource_id", "resource_type", "verified", "observed", ...}` | Updates a smart scene when at least one field is supplied |
+| `hue_delete_smart_scene` | `{"id": string, "request_id"?: string, "verify"?: ...}` | `{"resource_id", "resource_type", "verified", "observed", ...}` | Deletes a smart scene and confirms removal |
+| `hue_list_behavior_scripts` | `{"detail"?: boolean, "ids"?: [string], "fresh"?: boolean, "max_age_ms"?: integer}` | `{"behavior_scripts": [CompactBehaviorScript \| BehaviorScriptResource], "source", "as_of"}` | Lists behavior scripts as compact rows by default |
+| `hue_get_behavior_script` | `{"id": string, "fresh"?: boolean, "max_age_ms"?: integer}` | `{"behavior_script": BehaviorScriptResource, "source", "as_of"}` | Gets one behavior script including its configuration schema |
+| `hue_list_behavior_instances` | `{"detail"?: boolean, "ids"?: [string], "fresh"?: boolean, "max_age_ms"?: integer}` | `{"behavior_instances": [CompactBehaviorInstance \| BehaviorInstanceResource], "source", "as_of"}` | Lists behavior instances as compact rows by default |
+| `hue_get_behavior_instance` | `{"id": string, "fresh"?: boolean, "max_age_ms"?: integer}` | `{"behavior_instance": BehaviorInstanceResource, "source", "as_of"}` | Gets one behavior instance including configuration and state |
+| `hue_create_behavior_instance` | `{"script_id": string, "enabled": boolean, "configuration": object, "metadata"?: {"name": string}, "request_id"?: string, "verify"?: ...}` | `{"resource_id", "resource_type", "verified", "observed", ...}` | Creates a behavior instance after configuration schema validation when usable |
+| `hue_update_behavior_instance` | `{"id": string, "enabled"?: boolean, "configuration"?: object, "metadata"?: ..., "request_id"?: string, "verify"?: ...}` | `{"resource_id", "resource_type", "verified", "observed", ...}` | Updates a behavior instance when at least one field is supplied |
+| `hue_delete_behavior_instance` | `{"id": string, "request_id"?: string, "verify"?: ...}` | `{"resource_id", "resource_type", "verified", "observed", ...}` | Deletes a behavior instance and confirms removal |
+| `hue_create_scene` | `{"metadata": ResourceMetadataInput, "group": RoomOrZoneRef, "actions": [SceneAction], "speed"?: number, "auto_dynamic"?: boolean, "request_id"?: string, "verify"?: ...}` | `{"resource_id", "resource_type", "verified", "observed", ...}` | Creates a scene with light actions after schema validation |
+| `hue_delete_scene` | `{"id": string, "request_id"?: string, "verify"?: ...}` | `{"resource_id", "resource_type", "verified", "observed", ...}` | Deletes a scene and confirms removal |
+| `hue_list_resources` | `{"type": "device" \| "zigbee_connectivity" \| "device_power" \| "device_software_update", "detail"?: boolean, "ids"?: [string], "fresh"?: boolean, "max_age_ms"?: integer}` | `{"resources": [CompactResource \| EventResource], "source", "as_of"}` | Lists read-only diagnostic resources of an allowed type |
+| `hue_get_resource` | `{"type": ...allowlist..., "id": string, "fresh"?: boolean, "max_age_ms"?: integer}` | `{"resource": EventResource, "source", "as_of"}` | Gets one read-only diagnostic resource by type and ID |
 | `hue_set` | `{"targets": [{"target": TargetSelector, "state": LightState}], "duration"?: integer, "request_id"?: string, "verify"?: boolean | VerifyWindow}` | `{"results": [{"resource_id", "resource_type", "path", "state", "verified", "observed"}]}` | Resolves targets, applies the group policy, and writes one or more targets |
 | `hue_adjust` | `{"targets": [TargetSelector], "factor"?: number, "brightness_delta"?: number, "duration"?: integer, "include_off"?: boolean, "request_id"?: string, "verify"?: boolean | VerifyWindow}` | `{"results": [AdjustResult]}` | Adjusts each resolved light's brightness relative to its confirmed cached brightness |
 
-The three list tools return compact rows when `detail` is absent or `false`,
-and the original full resource shape when `detail` is `true`. `hue_get_light`
-and `hue_get_group` always return the full resource shape. `hue_list_lights`
+The list tools return compact rows when `detail` is absent or `false`, and the
+original full resource shape when `detail` is `true`. The get tools always
+return the full resource shape. `hue_list_lights`
 accepts an optional `on` boolean filter that selects lights by current on state
 for both compact and detailed output; absent means all lights.
 
@@ -151,17 +175,23 @@ Compact light rows have `id`, `name`, `on`, and optional `brightness`,
 group rows have `id`, `name`, `kind` (`room` or `zone`), and optional
 `grouped_light_id`, `on`, `brightness`, `min_dim_level`, `color_mode`, and
 `dynamics` from `grouped_light`. Compact scene rows have `id`, `name`, and
-`group_id`. Optional fields whose state is absent are omitted from the row and
+`group_id`. Compact smart scene rows have `id`, `name`, `group_id`, `state`,
+and optional `transition_duration` and `active_timeslot` (`timeslot_id`,
+`weekday`). Compact behavior script rows have `id` and optional `name`,
+`category`, `version`, and `description`. Compact behavior instance rows have
+`id` and optional `name`, `script_id`, `enabled`, and `status`. Compact
+diagnostic resource rows have `id`, `type`, and optional `name` and
+`owner_id`. Optional fields whose state is absent are omitted from the row and
 are never emitted as `null`. Detailed rows omit nothing from the underlying
 resource shape; light and grouped-light objects also carry derived `color_mode`.
 
-`hue_list_lights`, `hue_list_groups`, and `hue_list_scenes` accept an optional
-`ids` array of 1 to 64 unique valid resource IDs. Only rows whose `id` matches
-are returned; empty, duplicate, oversized, invalid, or unknown IDs are
-`validation` errors without echoing the rejected value. A result keeps one
-coherent snapshot with per-row freshness. `hue_list_lights` also accepts an
-optional `on` boolean filter that selects lights by current on state for both
-compact and detailed output; absent means all lights.
+All list tools accept an optional `ids` array of 1 to 64 unique valid resource
+IDs. Only rows whose `id` matches are returned; empty, duplicate, oversized,
+invalid, or unknown IDs are `validation` errors without echoing the rejected
+value. A result keeps one coherent snapshot with per-row freshness.
+`hue_list_lights` also accepts an optional `on` boolean filter that selects
+lights by current on state for both compact and detailed output; absent means
+all lights.
 
 `color_mode` is derived as `color_temperature` when
 `color_temperature.mirek_valid` is true, otherwise `xy` when `color` is
@@ -194,7 +224,40 @@ grouped-light resource reported in `grouped_light` of `hue_list_groups` or
 results instead of `state`. Confirmed light and group state writes report
 `verified: true`, `status: "applied_verified"`, and the fresh `observed` state
 alongside `state`; accepted-but-unverified writes report `verified: false`,
-`status: "applied_unverified"`, and advisory `diagnostics` with `ok: true`.
+`status: "applied_unverified"`, and `diagnostics` with `ok: true`.
+
+### Scheduling and diagnostic tools
+
+`hue_list_smart_scenes`, `hue_get_smart_scene`, `hue_list_behavior_scripts`,
+`hue_get_behavior_script`, `hue_list_behavior_instances`,
+`hue_get_behavior_instance`, `hue_list_resources`, and `hue_get_resource` read
+from the cached store and use the same freshness contract as the other read
+tools.
+
+`hue_create_smart_scene` and `hue_update_smart_scene` validate metadata names
+(1 to 32 characters), a room or zone group reference, non-empty week timeslots
+(weekday recurrence, ordered time or sunrise/sunset start entries, and scene
+targets), and an optional transition duration capped at 6,000,000 ms.
+`hue_create_scene` validates metadata, a room or zone group reference, up to 64
+light actions with non-empty light-style action state fields (dynamics accepts
+only a capped duration), optional speed 0 to 1, and optional `auto_dynamic`.
+`hue_delete_scene`, `hue_delete_smart_scene`, and `hue_delete_behavior_instance`
+confirm initialization and removal through the shared write pipeline.
+
+`hue_create_behavior_instance` and `hue_update_behavior_instance` pass
+configuration through the libhue schema check: when the referenced behavior
+script exposes a usable `configuration_schema`, invalid configuration fails
+pre-flight with a `validation` error; a missing script or schema, or a schema
+using unsupported constructs, falls back to bridge-side validation. Writes use
+the shared write/verify contract (default flat 5000 ms confirmation window,
+`request_id` echo, rejected/partial semantics with no rollback), and rejected
+writes never record transition timing. Multi-hour fades are composed by the
+model from these scheduling tools; the harness adds no chunking or timers.
+
+`hue_list_resources` and `hue_get_resource` accept only the closed diagnostic
+allowlist `device`, `zigbee_connectivity`, `device_power`, and
+`device_software_update`; other types fail validation with an error listing the
+allowed types.
 
 ### Declarative writes with `hue_set`
 
@@ -290,7 +353,7 @@ Shared state schemas import their numeric bounds and enum tables from
 | `gradient` | `{"points": [{"color": ...}], "mode"?: ...}` | 2 to 5 points; modes `interpolated_palette`, `interpolated_palette_mirrored`, `random_pixelated`, `segmented_palette` |
 | `effects` | `{"effect": string}` | `prism`, `opal`, `glisten`, `sparkle`, `fire`, `candle`, `no_effect`, `underwater`, `cosmos`, `sunbeam`, `enchant` |
 | `alert` | `{"action": "breathe"}` | Fixed action |
-| `dynamics` | `{"duration"?: integer, "speed"?: number}` | Light dynamics: duration 0 to `u32::MAX` ms, speed 0 to 1, at least one field; grouped-light dynamics require `duration` only |
+| `dynamics` | `{"duration"?: integer, "speed"?: number}` | Light dynamics: duration 0 to `MAX_TRANSITION_DURATION_MS` (6,000,000) ms, speed 0 to 1, at least one field; grouped-light dynamics require `duration` only |
 | `signaling` | `{"signal": string, "duration"?: integer, "color"?: [color]}` | Signal `no_signal`, `on_off`, `on_off_color`, `alternating`; duration 0 to 65,534,000 ms; 1 or 2 colors |
 
 A `state` object must set at least one field. `dimming` and `dimming_delta` are
@@ -298,18 +361,26 @@ mutually exclusive, and `color` and `color_temperature` are mutually exclusive.
 `GroupedLightState` excludes `gradient` and `effects`. `hue_set` validates each
 target state as `LightState` at the tool layer and as a grouped-light state
 once the target resolves to a room or zone; its `duration` property is an
-integer from 0 to `u32::MAX`. `hue_adjust` takes `factor` as a number of at
-least 0 and `brightness_delta` as a number, mutually exclusive with each
-other; its `duration` is an integer from 0 to `u32::MAX`.
+integer from 0 to `MAX_TRANSITION_DURATION_MS` (6,000,000). `hue_adjust` takes
+`factor` as a number of at least 0 and `brightness_delta` as a number, mutually
+exclusive with each other; its `duration` is an integer from 0 to
+`MAX_TRANSITION_DURATION_MS` (6,000,000).
 
 `recall` has required `action` (`active`, `dynamic_palette`, `static`), optional
-`duration` from 0 to `u32::MAX` ms, and optional `dimming` with brightness 0 to
-100.
+`duration` from 0 to `MAX_TRANSITION_DURATION_MS` (6,000,000) ms, and optional
+`dimming` with brightness 0 to 100. `hue_set`, `hue_adjust`, and scene-action
+dynamics use the same 6,000,000 ms cap; `signaling.duration` keeps its own
+65,534,000 ms cap.
 
-List tools take no required arguments. `hue_list_lights` accepts optional
-boolean `on` and `detail` properties; `hue_list_groups` and `hue_list_scenes`
-accept only optional boolean `detail`. Read tools have no freshness threshold
-or `fresh_within_ms` argument; read freshness is returned through `source` and
+`hue_list_smart_scenes`, `hue_list_behavior_scripts`,
+`hue_list_behavior_instances`, and `hue_list_groups` accept only optional
+`detail`, `ids`, `fresh`, and `max_age_ms`; `hue_list_lights` also accepts an
+optional `on` boolean, and `hue_list_scenes` keeps its optional `detail`, `ids`,
+`fresh`, and `max_age_ms`. `hue_list_resources` requires `type` from the
+four-value diagnostic allowlist and accepts optional `detail`, `ids`, `fresh`,
+and `max_age_ms`; `hue_get_resource` requires `type` and `id`. Get tools accept
+an `id` plus optional `fresh` and `max_age_ms`. Read tools have no
+`fresh_within_ms` argument; read freshness is returned through `source` and
 `as_of` in the success result.
 
 ## Security and bounds
@@ -323,8 +394,7 @@ callback.
 
 ## Known limitations
 
-- Write confirmation windows are bounded to 86400000 ms (`verify.max_ms` or the
-  default 5000 ms scaled by duration) and poll intervals to 60000 ms. `written_at`
+- Write confirmation windows are bounded to 86400000 ms (`verify.max_ms`, with a flat 5000 ms default independent of duration) and poll intervals to 60000 ms. `written_at`
   comes from the harness clock; the bridge exposes no clock field in the current
   model. Relative `dimming_delta` is
   confirmed from an absolute expected brightness only for `up`/`down` actions

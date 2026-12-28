@@ -26,6 +26,58 @@ const SERVER_KEY_PKCS8_DER: &[u8] = include_bytes!("fixtures/tls/localhost-key.p
 const APP_KEY: &str = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEF";
 const MODEL_TOKEN: &str = "binary-model-token";
 
+const NEW_SCHEDULING_TOOL_NAMES: [&str; 16] = [
+    "hue_list_smart_scenes",
+    "hue_get_smart_scene",
+    "hue_create_smart_scene",
+    "hue_update_smart_scene",
+    "hue_delete_smart_scene",
+    "hue_list_behavior_scripts",
+    "hue_get_behavior_script",
+    "hue_list_behavior_instances",
+    "hue_get_behavior_instance",
+    "hue_create_behavior_instance",
+    "hue_update_behavior_instance",
+    "hue_delete_behavior_instance",
+    "hue_create_scene",
+    "hue_delete_scene",
+    "hue_list_resources",
+    "hue_get_resource",
+];
+
+fn assert_model_tool_definitions(tools: &[Value]) {
+    assert_eq!(tools.len(), 28);
+    let find = |name: &str| -> &Value {
+        tools
+            .iter()
+            .find(|tool| tool["function"]["name"] == name)
+            .unwrap_or_else(|| panic!("missing tool definition {name}"))
+    };
+    for name in NEW_SCHEDULING_TOOL_NAMES {
+        find(name);
+    }
+    assert_eq!(
+        find("hue_list_smart_scenes")["function"]["description"],
+        json!("List Hue smart scenes as compact rows (id, name, group_id, state, transition_duration, active_timeslot); set detail true for full smart scene resources including week_timeslots; optional ids filter; fresh/max_age_ms force or bound a live read.")
+    );
+    assert_eq!(
+        find("hue_list_resources")["function"]["description"],
+        json!("List read-only diagnostic Hue resources of an allowed type (device, zigbee_connectivity, device_power, device_software_update) as compact rows (id, type, name, owner_id); set detail true for full resources; optional ids filter; fresh/max_age_ms force or bound a live read.")
+    );
+    assert_eq!(
+        find("hue_create_smart_scene")["function"]["description"],
+        json!("Create a Hue smart scene schedule with validated room or zone group, week_timeslots, optional capped transition_duration, and optional recall action. Confirms the new smart scene through events or a live read.")
+    );
+    assert_eq!(
+        find("hue_create_behavior_instance")["function"]["description"],
+        json!("Create a Hue behavior instance for a behavior script; configuration is validated against the script configuration schema when usable and otherwise left to the bridge.")
+    );
+    assert_eq!(
+        find("hue_create_scene")["function"]["description"],
+        json!("Create a Hue scene for a room or zone with light actions, optional speed, and optional auto_dynamic. Confirms the new scene through events or a live read.")
+    );
+}
+
 static NEXT_TEMP_ID: AtomicUsize = AtomicUsize::new(0);
 
 struct TempDir {
@@ -716,6 +768,8 @@ fn binary_one_shot_and_repl_use_loopback_services_and_inject_snapshot() {
     assert!(!stdout.contains("Lights:"));
     let requests = model.requests();
     assert_eq!(requests.len(), 1);
+    let tools = requests[0]["tools"].as_array().expect("tools");
+    assert_model_tool_definitions(tools);
     let messages = requests[0]["messages"].as_array().expect("messages");
     assert_eq!(messages[0]["role"], "system");
     assert_eq!(messages[0]["content"], "SYSTEM_PROMPT_SENTINEL");

@@ -1,6 +1,6 @@
 ---
 status: in-progress
-phase: 3
+phase: 7
 updated: 2026-12-28
 ---
 
@@ -271,19 +271,19 @@ Settled by design grilling on 2026-12-28 (Q1-Q18), then confirmed by the user.
 
 ### Phase P7: Host integration, documentation, and focused end-to-end coverage
 
-- [ ] P7.1 Update tool-count and definition assertions in `core/harness/tests/host_test.rs`,
+- [x] P7.1 Update tool-count and definition assertions in `core/harness/tests/host_test.rs`,
   `host_binary_test.rs`, and `e2e_test.rs` from 12 to 28 model tools, and add focused assertions
   for the new tool names and descriptions. Keep the startup snapshot unchanged.
-- [ ] P7.2 Add hermetic loopback/fixture coverage in `core/harness/tests/e2e_test.rs` or
+- [x] P7.2 Add hermetic loopback/fixture coverage in `core/harness/tests/e2e_test.rs` or
   `host_test.rs` for listing smart scenes/behavior instances/resources through the model tools
   where the existing harness fixtures support it, without requiring a live bridge.
-- [ ] P7.3 Update `core/libhue/README.md`, `core/tools/README.md`, and `core/harness/README.md`:
+- [x] P7.3 Update `core/libhue/README.md`, `core/tools/README.md`, and `core/harness/README.md`:
   transition cap and `capabilities.max_transition_ms`, rejected/partial error semantics, HTTP
   error body diagnostics, flat 5000 ms default verification, new tools and diagnostic allowlist,
   scheduling validation and fallback rule, and unchanged startup snapshot.
-- [ ] P7.4 Verify: `bazel build //core/... --jobs=1` and
+- [x] P7.4 Verify: `bazel build //core/... --jobs=1` and
   `bazel test //core/harness:host_test //core/harness:host_binary_test //core/harness:e2e_test //core/harness:startup_test //core/harness:store_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P7.5 Review and log defects; commit locally.
+- [x] P7.5 Review and log defects; commit locally.
 
 ### Phase P8: Final verification and defect audit
 
@@ -311,3 +311,5 @@ Settled by design grilling on 2026-12-28 (Q1-Q18), then confirmed by the user.
 - 2026-12-28: Phase P5 complete (P5.1-P5.5). Verification: `bazel build //core/tools:tools //core/harness:harness_lib --jobs=1` passed; `bazel test //core/tools:read_tools_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 4/4; `bazel test //core/tools:mutation_tools_test //core/harness:store_test --jobs=1 --nocache_test_results --test_output=errors` passed 2/2; compatibility `bazel build //core/... //tools/... --jobs=1` passed 50 targets. Review found no code defects; defect P5-01 fixed the Phase P5.4 build target typo. No open Critical or High defect; Phase P6 may proceed.
 
 - 2026-12-28: Phase P6 complete (P6.1-P6.6). Verification: `bazel build //core/tools:tools //core/harness:harness_lib --jobs=1` passed; `bazel test //core/tools:mutation_tools_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 4/4; extra read/store/mutation checks and compatibility `bazel build //core/... //tools/... --jobs=1` passed. Review found no open code defects; defect P6-01 fixed the Phase P6.5 build target typo. No open Critical or High defect; Phase P7 may proceed.
+
+- 2026-12-28: Phase P7 complete (P7.1-P7.5). Verification: `bazel build //core/... --jobs=1` passed; `bazel test //core/harness:host_test //core/harness:host_binary_test //core/harness:e2e_test //core/harness:startup_test //core/harness:store_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 8/8. Host and e2e assertions now check 28 model tools and the new scheduling/diagnostic tool names and descriptions; new hermetic e2e coverage lists smart scenes, behavior instances, behavior scripts, and diagnostic resources; READMEs document the transition cap, rejected/partial semantics, HTTP body diagnostics, flat 5000 ms verification, new tools and allowlist, scheduling validation fallback, and unchanged startup snapshot. Review found no code defects (no P7 defect entries); no open Critical or High defect. Phase P8 may proceed.

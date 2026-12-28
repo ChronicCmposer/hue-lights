@@ -3,7 +3,9 @@
 `libhue` is an async Rust client for the Philips Hue bridge local CLIP v2 HTTPS
 API. It covers certificate-fingerprint trust inputs, bridge resolution and SSDP
 discovery, typed read models, writable light and grouped-light state, scene
-recall, and the SSE event stream.
+recall, scheduling resources (`smart_scene`, `behavior_instance`,
+`behavior_script`) and scene create/delete, read-only diagnostic resources,
+and the SSE event stream.
 
 ## Trust closure and environment
 
@@ -52,9 +54,11 @@ multiple distinct bridges return a `discovery` error that lists the candidates.
 | `HueClient`, `HueClientOptions`, `HttpTimeouts`, `RetryPolicy`, `HueResponse` | HTTPS client, request limits, and retry policy |
 | `BridgeEndpoint`, `BridgeHost`, `resolve_bridge_override` | Endpoint parsing and override resolution |
 | `BridgeTrustConfig`, `BridgeFingerprint`, `ApplicationKey` | Trust inputs |
-| `ErrorCategory`, `HueError`, `FingerprintError` | Error model |
-| `ResourceId`, `ResourceType`, `ResourceIdentifier`, `ResourceEnvelope`, `ResourceError`, resource models | Typed CLIP v2 read models |
+| `ErrorCategory`, `HueError`, `FingerprintError` | Error model, including `ErrorCategory::Rejected` and optional `HueError::diagnostics()` |
+| `ResourceId`, `ResourceType`, `ResourceIdentifier`, `ResourceEnvelope`, `ResourceError`, resource models | Typed CLIP v2 read models, including `SmartSceneResource`, `BehaviorScriptResource`, and `BehaviorInstanceResource` |
+| `DiagnosticResourceType` | Closed allowlist of read-only diagnostic resource types |
 | `LightState`, `GroupedLightState`, `SceneRecall` and nested state types | Writable state models |
+| `SmartSceneCreate`, `SmartSceneUpdate`, `BehaviorInstanceCreate`, `BehaviorInstanceUpdate`, `SceneCreate`, `MAX_TRANSITION_DURATION_MS` | Scheduling and scene write inputs with validation |
 | `MutationResult` | Result of a light, grouped-light, or scene mutation |
 | `GroupView`, `GroupKind`, `build_group_views` | Unified room and zone views |
 | `EventStream`, `EventBatch`, `EventMessage`, `EventResource`, `EventOperation` | SSE event stream |
@@ -71,8 +75,10 @@ lets callers set timeouts and retries:
   most 30 seconds. Only `GET` retries retryable network and timeout errors;
   `PUT` is sent once.
 - Responses are read as UTF-8 and bounded to 8 MiB. Non-2xx responses return an
-  `http` error with the status code. Failures map to `timeout`, `tls`, `http`,
-  `protocol`, or `discovery` categories as appropriate.
+  `http` error with the status code and parsed diagnostics: CLIP error envelope
+  `errors[].description` values when present, otherwise a bounded redacted body
+  snippet (at most 256 characters). Failures map to `timeout`, `tls`, `http`,
+  `protocol`, `rejected`, or `discovery` categories as appropriate.
 
 ### Read methods
 
@@ -85,6 +91,10 @@ lets callers set timeouts and retries:
 | `list_rooms()`, `list_zones()`, `list_grouped_lights()` | Typed resource lists |
 | `list_scenes()` | `Vec<SceneResource>` |
 | `list_groups()`, `get_group(id)` | Unified `GroupView` values built from rooms, zones, grouped lights, and lights |
+| `list_smart_scenes()`, `get_smart_scene(id)` | `Vec<SmartSceneResource>`, `SmartSceneResource` |
+| `list_behavior_scripts()`, `get_behavior_script(id)` | `Vec<BehaviorScriptResource>`, `BehaviorScriptResource` |
+| `list_behavior_instances()`, `get_behavior_instance(id)` | `Vec<BehaviorInstanceResource>`, `BehaviorInstanceResource` |
+| `list_diagnostic_resources(type)`, `get_diagnostic_resource(type, id)` | `Vec<EventResource>`, `EventResource` for the closed allowlist `device`, `zigbee_connectivity`, `device_power`, `device_software_update` |
 
 List and single queries validate every returned resource type, map per-resource
 bridge errors into `HueError`, and map missing resources to `not_found`.
@@ -105,16 +115,26 @@ derived by the harness from observed writes and its injected clock.
 | `set_light(id, state)` | `PUT /clip/v2/resource/light/<id>` | `LightState::validate` |
 | `set_group(grouped_light_id, state)` | `PUT /clip/v2/resource/grouped_light/<id>` | `GroupedLightState::validate` |
 | `recall_scene(scene_id, recall)` | `PUT /clip/v2/resource/scene/<id>` | `SceneRecall::validate` |
+| `create_smart_scene(request)` | `POST /clip/v2/resource/smart_scene` | `SmartSceneCreate::validate` |
+| `update_smart_scene(id, request)` | `PUT /clip/v2/resource/smart_scene/<id>` | `SmartSceneUpdate::validate` |
+| `delete_smart_scene(id)` | `DELETE /clip/v2/resource/smart_scene/<id>` | Resource ID validated at parse |
+| `create_behavior_instance(request)` | `POST /clip/v2/resource/behavior_instance` | `BehaviorInstanceCreate::validate` plus configuration schema check |
+| `update_behavior_instance(id, request)` | `PUT /clip/v2/resource/behavior_instance/<id>` | `BehaviorInstanceUpdate::validate` plus configuration schema check |
+| `delete_behavior_instance(id)` | `DELETE /clip/v2/resource/behavior_instance/<id>` | Resource ID validated at parse |
+| `create_scene(request)` | `POST /clip/v2/resource/scene` | `SceneCreate::validate` |
+| `delete_scene(id)` | `DELETE /clip/v2/resource/scene/<id>` | Resource ID validated at parse |
 
-Each returns `MutationResult` with `resource_id()`, `resource_type()`, the
-applied state (or recall), and `diagnostics()`. A state payload must set at
-least one field, and it serializes only the fields that were set. Omitted fields
-stay unchanged.
+State mutations return `MutationResult` with `resource_id()`,
+`resource_type()`, the applied state (or recall), and empty `diagnostics()`.
+Scheduling and scene create calls return the new `ResourceId`; update and delete
+calls return `Ok(())`. A state payload must set at least one field, and it
+serializes only the fields that were set. Omitted fields stay unchanged.
 
-HTTP 2xx mutation responses that contain bridge `errors` are advisory successes:
-the envelope and target identifier are still parsed, error descriptions are
-captured as redacted diagnostics on `MutationResult`, and callers use event or
-live-GET state to judge whether the write actually applied. Non-2xx responses,
+Any non-empty bridge `errors` list in a mutation response is a rejection: the
+call returns `HueError::rejected` with the redacted `errors[].description`
+values as diagnostics, and no write is reported as applied. Only a clean
+envelope proceeds to target confirmation. Non-2xx responses carry diagnostics
+parsed from the CLIP error envelope or a bounded redacted body snippet;
 transport and TLS failures, empty or malformed envelopes, missing target
 confirmations without bridge errors, and protocol violations remain `HueError`
 failures. `unconfirmed` is available as an error category for callers that
@@ -132,7 +152,7 @@ Writable state fields and bounds:
 | `gradient` | `{"points": [{"color": ...}], "mode"?: ...}` | 2 to 5 points; modes `interpolated_palette`, `interpolated_palette_mirrored`, `random_pixelated`, `segmented_palette` |
 | `effects` | `{"effect": string}` | `prism`, `opal`, `glisten`, `sparkle`, `fire`, `candle`, `no_effect`, `underwater`, `cosmos`, `sunbeam`, `enchant` |
 | `alert` | `{"action": "breathe"}` | Fixed action |
-| `dynamics` | `{"duration"?: integer, "speed"?: number}` | `duration` 0 to `u32::MAX` ms; `speed` 0 to 1; at least one field |
+| `dynamics` | `{"duration"?: integer, "speed"?: number}` | `duration` 0 to `MAX_TRANSITION_DURATION_MS` (6,000,000) ms; `speed` 0 to 1; at least one field |
 | `signaling` | `{"signal": string, "duration"?: integer, "color"?: [color]}` | Signal `no_signal`, `on_off`, `on_off_color`, `alternating`; duration 0 to 65,534,000 ms; 1 or 2 colors |
 
 `dimming` and `dimming_delta` are mutually exclusive, and `color` and
@@ -141,7 +161,38 @@ above. `GroupedLightState` omits `gradient` and `effects`, and grouped-light
 `dynamics` accepts `duration` only.
 
 `SceneRecall` takes `action` (`active`, `dynamic_palette`, `static`), optional
-`duration` in milliseconds, and optional `dimming` brightness.
+`duration` in milliseconds (0 to `MAX_TRANSITION_DURATION_MS`, 6,000,000), and
+optional `dimming` brightness. The same transition cap applies to light and
+grouped-light `dynamics.duration`, smart-scene `transition_duration`, and scene
+action `dynamics.duration`; out-of-cap values fail validation before any
+request is sent.
+
+### Scheduling and diagnostic resources
+
+`SmartSceneCreate` requires metadata, a room or zone `group` reference, and
+non-empty `week_timeslots` (per-day recurrence plus time or sunrise start
+entries with target resource identifiers). Optional `transition_duration` is
+capped at `MAX_TRANSITION_DURATION_MS`, and optional `recall` uses
+`SmartSceneRecall`. `SmartSceneUpdate` requires at least one of metadata,
+`week_timeslots`, `transition_duration`, or recall. Names in scheduling metadata
+are at most `MAX_RESOURCE_NAME_LEN` (32) characters.
+
+`BehaviorInstanceCreate` requires a `script_id`, `enabled`, and a
+`configuration` object; `BehaviorInstanceUpdate` requires at least one of
+`enabled`, `configuration`, or metadata. When the referenced
+`behavior_script.configuration_schema` is present and usable, configuration is
+validated strictly against the supported JSON Schema subset and a mismatch
+fails with a `validation` error naming the schema problem. Missing schemas,
+missing scripts, and schemas using unsupported types or keywords fall back to
+bridge-side validation. Schema traversal is bounded by depth 16, node count
+1024, validation steps 4096, and 16 collected errors.
+
+`SceneCreate` requires metadata, a room or zone `group` reference, and an
+`actions` list of target/action pairs (light-style action state with the same
+transition cap); `speed` is 0 to 1 and `auto_dynamic` is optional. Diagnostic
+reads use `DiagnosticResourceType`, which accepts only `device`,
+`zigbee_connectivity`, `device_power`, and `device_software_update`; other
+types return a `validation` error listing the allowed values.
 
 ## SSE event stream
 

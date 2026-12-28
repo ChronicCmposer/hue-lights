@@ -21,6 +21,58 @@ const APP_KEY: &str = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEF";
 const MODEL_TOKEN: &str = "e2e-model-token-value";
 const SYSTEM_PROMPT: &str = "E2E_SYSTEM_PROMPT";
 
+const NEW_SCHEDULING_TOOL_NAMES: [&str; 16] = [
+    "hue_list_smart_scenes",
+    "hue_get_smart_scene",
+    "hue_create_smart_scene",
+    "hue_update_smart_scene",
+    "hue_delete_smart_scene",
+    "hue_list_behavior_scripts",
+    "hue_get_behavior_script",
+    "hue_list_behavior_instances",
+    "hue_get_behavior_instance",
+    "hue_create_behavior_instance",
+    "hue_update_behavior_instance",
+    "hue_delete_behavior_instance",
+    "hue_create_scene",
+    "hue_delete_scene",
+    "hue_list_resources",
+    "hue_get_resource",
+];
+
+fn assert_model_tool_definitions(tools: &[Value]) {
+    assert_eq!(tools.len(), 28);
+    let find = |name: &str| -> &Value {
+        tools
+            .iter()
+            .find(|tool| tool["function"]["name"] == name)
+            .unwrap_or_else(|| panic!("missing tool definition {name}"))
+    };
+    for name in NEW_SCHEDULING_TOOL_NAMES {
+        find(name);
+    }
+    assert_eq!(
+        find("hue_list_smart_scenes")["function"]["description"],
+        json!("List Hue smart scenes as compact rows (id, name, group_id, state, transition_duration, active_timeslot); set detail true for full smart scene resources including week_timeslots; optional ids filter; fresh/max_age_ms force or bound a live read.")
+    );
+    assert_eq!(
+        find("hue_list_resources")["function"]["description"],
+        json!("List read-only diagnostic Hue resources of an allowed type (device, zigbee_connectivity, device_power, device_software_update) as compact rows (id, type, name, owner_id); set detail true for full resources; optional ids filter; fresh/max_age_ms force or bound a live read.")
+    );
+    assert_eq!(
+        find("hue_create_smart_scene")["function"]["description"],
+        json!("Create a Hue smart scene schedule with validated room or zone group, week_timeslots, optional capped transition_duration, and optional recall action. Confirms the new smart scene through events or a live read.")
+    );
+    assert_eq!(
+        find("hue_create_behavior_instance")["function"]["description"],
+        json!("Create a Hue behavior instance for a behavior script; configuration is validated against the script configuration schema when usable and otherwise left to the bridge.")
+    );
+    assert_eq!(
+        find("hue_create_scene")["function"]["description"],
+        json!("Create a Hue scene for a room or zone with light actions, optional speed, and optional auto_dynamic. Confirms the new scene through events or a live read.")
+    );
+}
+
 static NEXT_TEMP_ID: AtomicUsize = AtomicUsize::new(0);
 
 struct TempDir {
@@ -883,6 +935,70 @@ fn scene_json(id: &str, name: &str, group_rid: &str) -> Value {
     })
 }
 
+fn smart_scene_json(id: &str, name: &str, state: &str) -> Value {
+    json!({
+        "id": id,
+        "type": "smart_scene",
+        "id_v1": format!("/smart_scenes/{id}"),
+        "metadata": {"name": name},
+        "group": {"rid": "room-1", "rtype": "room"},
+        "week_timeslots": [{
+            "recurrence": ["monday"],
+            "timeslots": [{
+                "start_time": {"kind": "time", "time": {"hour": 7, "minute": 30}},
+                "target": {"rid": "scene-1", "rtype": "scene"}
+            }]
+        }],
+        "transition_duration": 300000,
+        "state": state,
+        "active_timeslot": {"timeslot_id": 1, "weekday": "monday"}
+    })
+}
+
+fn behavior_script_json() -> Value {
+    json!({
+        "id": "script-1",
+        "type": "behavior_script",
+        "id_v1": "/behavior_scripts/1",
+        "metadata": {"name": "Slow ramp", "category": "automation"},
+        "description": "Fades lights slowly",
+        "version": "1.0.0",
+        "configuration_schema": {
+            "type": "object",
+            "properties": {"duration": {"type": "integer"}},
+            "required": ["duration"],
+            "additionalProperties": false
+        },
+        "state_schema": {"type": "object"},
+        "trigger_schema": {"type": "object"}
+    })
+}
+
+fn behavior_instance_json(status: &str) -> Value {
+    json!({
+        "id": "instance-1",
+        "type": "behavior_instance",
+        "id_v1": "/behavior_instances/1",
+        "script_id": "script-1",
+        "enabled": true,
+        "configuration": {"duration": 60000},
+        "metadata": {"name": "Ramp instance"},
+        "state": {"status": status},
+        "status": status,
+        "dependees": [{"rid": "light-a", "rtype": "light"}]
+    })
+}
+
+fn device_json() -> Value {
+    json!({
+        "id": "device-1",
+        "type": "device",
+        "id_v1": "/devices/1",
+        "metadata": {"name": "Lamp device", "archetype": "desk_lamp"},
+        "owner": {"rid": "bridge-1", "rtype": "bridge"}
+    })
+}
+
 fn e2e_resources() -> Vec<Value> {
     vec![
         bridge_json(),
@@ -892,6 +1008,10 @@ fn e2e_resources() -> Vec<Value> {
         group_json("zone", "zone-1", "Hall", &["light-a"]),
         grouped_light_json("grouped-room-1", "room-1", "room", false, 20.0),
         scene_json("scene-1", "Evening", "room-1"),
+        smart_scene_json("smart-1", "Morning ramp", "active"),
+        behavior_script_json(),
+        behavior_instance_json("running"),
+        device_json(),
     ]
 }
 
@@ -1036,7 +1156,8 @@ fn one_shot_tool_roundtrip_mutates_light_and_consumes_results() {
     let requests = model.requests();
     assert_eq!(requests.len(), 3);
     let first = requests[0].json();
-    assert_eq!(first["tools"].as_array().expect("tools").len(), 12);
+    let first_tools = first["tools"].as_array().expect("tools");
+    assert_model_tool_definitions(first_tools);
     let first_messages = requests[0].messages();
     assert_eq!(first_messages[0]["content"], SYSTEM_PROMPT);
     assert!(first_messages[1]["content"]
@@ -1106,6 +1227,125 @@ fn one_shot_tool_roundtrip_mutates_light_and_consumes_results() {
 }
 
 #[test]
+fn one_shot_lists_scheduling_and_diagnostic_resources() {
+    let temp = TempDir::new("scheduling-resources");
+    let fingerprint = cert_fingerprint(SERVER_CERT_DER);
+    let bridge = TestBridge::start(e2e_resources());
+    let model = MockModel::start(|index, _| match index {
+        0 => ResponseSpec::sse(tool_call_events(&[(
+            "call-smart",
+            "hue_list_smart_scenes",
+            "{}",
+        )])),
+        1 => ResponseSpec::sse(tool_call_events(&[(
+            "call-instance",
+            "hue_list_behavior_instances",
+            "{}",
+        )])),
+        2 => ResponseSpec::sse(tool_call_events(&[(
+            "call-script",
+            "hue_list_behavior_scripts",
+            "{}",
+        )])),
+        3 => ResponseSpec::sse(tool_call_events(&[(
+            "call-device",
+            "hue_list_resources",
+            r#"{"type":"device"}"#,
+        )])),
+        _ => ResponseSpec::sse(text_events("Scheduling resources listed.")),
+    });
+    let config = write_config(&temp, model.base_url());
+    let log_path = temp.path().join("state.jsonl");
+    let log_text = log_path.to_string_lossy().into_owned();
+    let envs = bridge_env(&fingerprint, &log_text);
+    let args = vec![
+        "--config".to_owned(),
+        config.display().to_string(),
+        "--bridge".to_owned(),
+        bridge.endpoint.to_string(),
+        "List scheduling resources".to_owned(),
+    ];
+    let output = run_binary(&args, None, &envs);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr_text(&output));
+    let stdout = stdout_text(&output);
+    assert!(stdout.contains("Scheduling resources listed."), "{stdout}");
+    assert!(stderr_text(&output).is_empty(), "{}", stderr_text(&output));
+    assert_no_secret("stdout", &stdout, MODEL_TOKEN);
+    assert_no_secret("stdout", &stdout, APP_KEY);
+    assert_no_secret("stderr", &stderr_text(&output), MODEL_TOKEN);
+    assert_no_secret("stderr", &stderr_text(&output), APP_KEY);
+
+    let requests = model.requests();
+    assert_eq!(requests.len(), 5);
+    let first = requests[0].json();
+    let first_tools = first["tools"].as_array().expect("tools");
+    assert_model_tool_definitions(first_tools);
+    let snapshot = first["messages"][1]["content"]
+        .as_str()
+        .expect("snapshot");
+    assert!(snapshot.starts_with("Lights:\n"));
+    assert!(snapshot.contains("Alpha Lamp"));
+    assert!(!snapshot.contains("smart-1"));
+    assert!(!snapshot.contains("instance-1"));
+    assert!(!snapshot.contains("device-1"));
+
+    let smart_results = tool_envelopes(&requests[1]);
+    assert_eq!(smart_results.len(), 1);
+    assert_eq!(smart_results[0]["ok"], true);
+    let smart_scenes = smart_results[0]["result"]["smart_scenes"]
+        .as_array()
+        .expect("smart scenes");
+    assert_eq!(smart_scenes.len(), 1);
+    assert_eq!(smart_scenes[0]["id"], "smart-1");
+    assert_eq!(smart_scenes[0]["name"], "Morning ramp");
+    assert_eq!(smart_scenes[0]["group_id"], "room-1");
+    assert_eq!(smart_scenes[0]["state"], "active");
+    assert_eq!(smart_scenes[0]["transition_duration"], 300000);
+
+    let instance_results = tool_envelopes(&requests[2]);
+    assert_eq!(instance_results.len(), 2);
+    assert_eq!(instance_results[1]["ok"], true);
+    let instances = instance_results[1]["result"]["behavior_instances"]
+        .as_array()
+        .expect("behavior instances");
+    assert_eq!(instances.len(), 1);
+    assert_eq!(instances[0]["id"], "instance-1");
+    assert_eq!(instances[0]["name"], "Ramp instance");
+    assert_eq!(instances[0]["script_id"], "script-1");
+    assert_eq!(instances[0]["enabled"], true);
+    assert_eq!(instances[0]["status"], "running");
+
+    let script_results = tool_envelopes(&requests[3]);
+    assert_eq!(script_results.len(), 3);
+    assert_eq!(script_results[2]["ok"], true);
+    let scripts = script_results[2]["result"]["behavior_scripts"]
+        .as_array()
+        .expect("behavior scripts");
+    assert_eq!(scripts.len(), 1);
+    assert_eq!(scripts[0]["id"], "script-1");
+    assert_eq!(scripts[0]["name"], "Slow ramp");
+    assert_eq!(scripts[0]["category"], "automation");
+    assert_eq!(scripts[0]["version"], "1.0.0");
+    assert_eq!(scripts[0]["description"], "Fades lights slowly");
+
+    let device_results = tool_envelopes(&requests[4]);
+    assert_eq!(device_results.len(), 4);
+    assert_eq!(device_results[3]["ok"], true);
+    let devices = device_results[3]["result"]["resources"]
+        .as_array()
+        .expect("resources");
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0]["id"], "device-1");
+    assert_eq!(devices[0]["type"], "device");
+    assert_eq!(devices[0]["name"], "Lamp device");
+    assert_eq!(devices[0]["owner_id"], "bridge-1");
+
+    let log_contents = std::fs::read_to_string(&log_path).expect("state log");
+    assert_no_secret("state log", &log_contents, MODEL_TOKEN);
+    assert_no_secret("state log", &log_contents, APP_KEY);
+}
+
+#[test]
 fn build_info_reports_resolved_default_config_path() {
     let xdg = TempDir::new("build-info-xdg");
     let fingerprint = cert_fingerprint(SERVER_CERT_DER);
@@ -1148,7 +1388,7 @@ fn build_info_reports_resolved_default_config_path() {
     assert_eq!(requests.len(), 2);
     let first = requests[0].json();
     let tools = first["tools"].as_array().expect("tools");
-    assert_eq!(tools.len(), 12);
+    assert_model_tool_definitions(tools);
     let tools_text = serde_json::to_string(tools).expect("tools JSON");
     assert_no_secret("tool definitions", &tools_text, MODEL_TOKEN);
     assert_no_secret("tool definitions", &tools_text, APP_KEY);

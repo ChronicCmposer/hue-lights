@@ -132,8 +132,9 @@ Actions and reducer behavior:
 
 Stale seed results, duplicate seed results, and live-fetch results without a
 pending fetch are ignored. `StoreState` selectors decode snapshots into
-`BridgeResource`, lights, unified groups, and scenes, and return `not_found` for
-missing entries. `StoreState::oldest_updated_at` returns the oldest non-empty
+`BridgeResource`, lights, unified groups, scenes, smart scenes, behavior
+scripts, behavior instances, and diagnostic event resources, and return
+`not_found` for missing entries. `StoreState::oldest_updated_at` returns the oldest non-empty
 `updated_at` among snapshots of the requested resource types; the backend uses
 it for read freshness metadata.
 
@@ -239,10 +240,12 @@ single-threaded `HueService` that owns the async Hue client runtime.
 | Backend method | Behavior |
 | --- | --- |
 | `bridge_info` / `bridge_info_fresh` | Uses the cached bridge when connected, present, and not forced stale; otherwise fetches live and stores the snapshot |
-| `list_lights`, `list_groups`, `list_scenes` | Refreshes all resources when disconnected or when the `_fresh` variant forces or exceeds `max_age_ms`; then reads from the cache |
+| `list_lights`, `list_groups`, `list_scenes`, `list_smart_scenes`, `list_behavior_scripts`, `list_behavior_instances`, `list_resources` | Refreshes all resources when disconnected or when the `_fresh` variant forces or exceeds `max_age_ms`; then reads from the cache |
 | `get_light` / `get_light_fresh` | Uses the cache when connected, present, and not forced stale; otherwise starts a live fetch and returns the fetched light or the fetch error |
 | `get_group` / `get_group_fresh` | Uses the cache when connected, present, and not forced stale; otherwise refreshes all resources and reads the group |
-| `set_light`, `set_group` | Sends the Hue mutation without an optimistic cache update, then waits for the cache to match the requested fields from a confirming event, cached no-op match, or disconnected-listener live GET; returns `verified`, `status`, `reason`, `pre_state`, `expected`, `post_state`, `changed_fields`, `affected_light_ids`, `skipped_light_ids`, `written_at`, `observed`, and advisory diagnostics |
+| `get_smart_scene`, `get_behavior_script`, `get_behavior_instance`, `get_resource` | Same cached-or-live single-resource freshness behavior as other reads, with `_fresh` variants taking `fresh` and optional `max_age_ms` |
+| `create_smart_scene`, `update_smart_scene`, `delete_smart_scene`, `create_behavior_instance`, `update_behavior_instance`, `delete_behavior_instance`, `create_scene`, `delete_scene` | Send the mutation after libhue validation, then confirm through events or a bounded live read under the shared write/verify contract; return `verified`, `status`, `reason`, pre/expected/post state, `changed_fields`, `observed`, and diagnostics |
+| `set_light`, `set_group` | Sends the Hue mutation without an optimistic cache update, then waits for the cache to match the requested fields from a confirming event, cached no-op match, or disconnected-listener live GET; returns `verified`, `status`, `reason`, `pre_state`, `expected`, `post_state`, `changed_fields`, `affected_light_ids`, `skipped_light_ids`, `written_at`, `observed`, and diagnostics |
 | `set_targets` | Resolves target selectors by explicit ID or case-insensitive exact name with optional kind; chooses one `grouped_light` PUT or member-light fan-out; sends sequential PUTs and waits for all confirmations under one shared deadline; returns per-target best-effort results with their `path` |
 | `adjust_brightness` | Resolves selectors, expands rooms and zones to member lights, reads each light's confirmed cached brightness, computes `factor` multiplication or signed `brightness_delta` addition, rounds to the nearest integer, clamps to 0–100, skips off lights unless `include_off` is set, and sends member-light PUTs through the sequential PUT and shared confirmation pipeline |
 | `recall_scene` | Derives expected member-light state from the scene's stored actions (with recall `dimming` overriding expected brightness), sends the recall mutation, confirms matching cached lights immediately or waits for confirming light events under the shared deadline, falls back to per-light live GETs when disconnected, and returns per-light verification and observations |
@@ -255,7 +258,7 @@ resources read for that result, and a per-resource `Freshness` map carrying
 row in the same result, older than a supplied `max_age_ms` cutoff, or a cached
 row served while the listener is disconnected). A group read spans room, zone, grouped_light, and light
 snapshots because all four contribute to the unified group view; light, scene,
-and bridge reads use their resource type. When no snapshot exists for an empty
+bridge, scheduling, and diagnostic reads use their resource type. When no snapshot exists for an empty
 result, `as_of` falls back to the read time from the store clock. The `_fresh`
 variants accept a force-live flag and an optional maximum cache age; forced,
 expired, or missing snapshots refresh live before serving. The bridge model has
@@ -271,14 +274,15 @@ detailed `dynamics` fields. Expired transitions are pruned on read, and an
 immediate write clears the target's recorded transition. The
 `hue_tools` list tools turn reads into compact rows by default, accept optional
 `detail: true` for full resources, an `ids` filter, and `fresh`/`max_age_ms`, and
-`hue_list_lights` accepts an optional `on` boolean filter; row shapes and result
-fields are documented in `core/tools/README.md`.
+`hue_list_lights` accepts an optional `on` boolean filter; smart scenes,
+behavior scripts, behavior instances, and the diagnostic allowlist follow the
+same cached-store freshness path, and row shapes and result fields are
+documented in `core/tools/README.md`.
 
 Write confirmation is controlled per call by `hue_tools::Verification`: by
-default it polls every 500 ms for a 5000 ms window (extended by
-`VERIFY_DURATION_MARGIN_MS` when the write duration is longer); an explicit
-`max_ms` overrides the window and `verify: false` skips waiting and reports
-`verification_disabled`. Attempts record the observed cache state at each poll
+default it polls every 500 ms for a flat 5000 ms window regardless of
+transition duration; an explicit `max_ms` overrides the window and
+`verify: false` skips waiting and reports `verification_disabled`. Attempts record the observed cache state at each poll
 and verified writes report `confirmed_at`. The base window defaults to 5 seconds
 and can be injected through `HarnessOptions::with_write_confirmation_timeout`
 for tests; tests can also inject a confirmation sleeper through
@@ -290,12 +294,15 @@ confirmation expectation, the post-verdict observed state, the expected keys
 that changed, affected and skipped member light IDs for grouped-light writes,
 and an injected-clock `written_at` timestamp. When the timeout expires without a
 match, the backend returns `verified: false`, `status: applied_unverified`,
-`reason: no_state_echo`, the current cached observed state, and any redacted
-advisory bridge diagnostics; the tools layer keeps that as an `ok: true` result.
-PUT rejection and transport errors keep `status: rejected` or
-`transport_error` with `http_error` or `transport_error` reasons and a failure
-envelope. HTTP 2xx mutation responses that carry an `errors` array remain
-advisory successes instead of hard failures.
+`reason: no_state_echo`, and the refreshed observed state; the tools layer keeps
+that as an `ok: true` result. Transport errors keep `status: transport_error`
+with a `transport_error` reason and a failure envelope. Any non-empty bridge
+error envelope, including on HTTP 2xx, rejects the write: the target reports
+`status: rejected` when no requested field changed or `partial` when at least
+one did, carries the redacted bridge diagnostics, refreshes
+`observed`/`post_state`/`changed_fields` after every write attempt, performs no
+automatic rollback, and records no transition timing. Out-of-cap durations fail
+pre-flight before any PUT or state change.
 `recall_scene` uses the same confirmation timeout and live-GET fallback for each
 scene member light under one shared deadline. Confirmation ignores transient
 `alert`, `dynamics`, and `signaling` fields. A relative `dimming_delta` with
@@ -338,7 +345,7 @@ confirming light events for the rest under the shared confirmation deadline,
 and confirms each remaining light with one live GET when the listener is
 disconnected. The result reports per-light `verified` and `observed` values with
 `verified: true` only when every member is confirmed, per-light fallback errors
-when a live GET fails, and the recall PUT's advisory diagnostics.
+when a live GET fails, and the recall PUT's diagnostics.
 
 The listener reseeds the store after a reconnect so cache contents match the
 bridge again.
@@ -443,7 +450,9 @@ Groups:
 
 Lights are sorted by name then ID. Groups are sorted by name then ID. Each entry
 lists only its ID and JSON-escaped name; state, group kind, members, and other
-fields are omitted. The snapshot is never truncated. `libharness` sends it as a
+fields are omitted. The snapshot stays lights-and-groups only: scheduling and
+diagnostic resources are discovered through the read tools, and the snapshot is
+never truncated. `libharness` sends it as a
 separate user-role context message after the system prompt and before
 conversation history, counts it in prompt tokens, drops it first during pruning,
 and fails agent creation when it cannot fit the prompt budget. A snapshot
@@ -471,7 +480,7 @@ build-info constants used by `--version`, and passes the path returned by
 `config_path`. The resolved path is reported as `configPath`; config contents
 are never included. `libharness` auto-registers the read-only `build_info` tool
 in the shared session, so the tool definitions sent to the model contain
-`build_info` in addition to the `hue_tools` definitions. Its output is
+`build_info` in addition to the 27 `hue_tools` definitions, for 28 model tools. Its output is
 `{"version", "commit", "configPath", "libharness": {"version", "commit"}}`, and
 the tool description is `Return build and configuration information for this
 harness.` The tool takes an empty object and reports no secrets. Normal binary execution
@@ -513,16 +522,18 @@ pinned archive and verifies its version, commit, `libharness_session_run`, and
 - Live-bridge tests are opt-in and never run in the default gate.
 - The host speaks CLIP v2 over HTTPS only; there is no pairing command and no
   trust-on-first-use.
-- The startup snapshot must fit the model prompt budget; large installations
-  can fail startup with an initial-context overflow error rather than truncating
-  context.
+- The startup snapshot stays lights-and-groups only and must fit the model
+  prompt budget; large installations can fail startup with an initial-context
+  overflow error rather than truncating context. Scheduling and diagnostic
+  resources are reached through read tools only.
 - Grouped-light state excludes `gradient` and `effects`, and grouped-light
   `dynamics` accepts `duration` only.
 - Write confirmation derives `dimming_delta` brightness only for `up` or `down`
   actions with an explicit `brightness_delta` and a cached pre-write brightness;
   `stop`, omitted `brightness_delta`, `alert`, `dynamics`, and `signaling` are
-  treated as transient and do not wait for a state event. The confirmation
-  timeout defaults to 1 second and has no user-facing override.
+  treated as transient and do not wait for a state event. The default
+  confirmation window is 5000 ms regardless of transition duration, with an
+  explicit `verify.max_ms` override and `verify: false` to skip waiting.
 - `update` events treat an empty object `{}` as absent, matching `null`, so a
   future state field whose legitimate value is `{}` cannot be stored or cleared
   through an update event.
