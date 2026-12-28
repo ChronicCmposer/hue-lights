@@ -1,6 +1,6 @@
 ---
 status: in-progress
-phase: 0
+phase: 1
 updated: 2026-12-28
 ---
 
@@ -123,31 +123,31 @@ Settled by design grilling on 2026-12-28 (Q1-Q19), then confirmed by the user.
 
 ### Phase P1: Scheduler model, durable store, and validation foundations
 
-- [ ] P1.1 Add a scheduler module under `core/harness/src/` (registered in
+- [x] P1.1 Add a scheduler module under `core/harness/src/` (registered in
   `core/harness/BUILD.bazel`) with versioned durable types for jobs, triggers, baselines,
   terminal results, and notifications. Define terminal statuses `fired`, `failed`,
   `aborted_state_drift`, `cancelled`, and `missed`, plus pending/dispatching internal states.
   Store stable job IDs, `request_id`, timestamps, target specs, validated write spec, trigger
   data, captured pre-state, optional anchor expected state/end time, and terminal result.
-- [ ] P1.2 Implement validation helpers for exactly one trigger, at most 32 pending jobs, a
+- [x] P1.2 Implement validation helpers for exactly one trigger, at most 32 pending jobs, a
   24-hour maximum future time, no past `run_at`, duration `0..=MAX_TRANSITION_DURATION_MS`,
   non-empty unique targets, bounded `drift_tolerance` values, and non-empty job/request IDs.
   Implement deterministic ID generation that never reuses IDs after restart.
-- [ ] P1.3 Implement the durable JSON store at the injected path (host resolves
+- [x] P1.3 Implement the durable JSON store at the injected path (host resolves
   `$XDG_DATA_HOME/hue-lights/scheduler.json`, fallback
   `~/.local/share/hue-lights/scheduler.json`): create directories, bounded file read, schema
   version check, atomic temp-file write and rename, fsync where available, short store lock
   around read-modify-write, retention of the latest 100 terminal jobs and 100 delivered
   notifications, and `request_id` idempotency across retained jobs. Add the scheduler-owner
   lock file contract and never hold a lock across bridge I/O.
-- [ ] P1.4 Add pure tests (new `//core/harness:scheduler_test`) for model parsing/validation,
+- [x] P1.4 Add pure tests (new `//core/harness:scheduler_test`) for model parsing/validation,
   trigger exclusivity, retention eviction, idempotency after reload, atomic write and corrupt
   file handling, lock contention, bounded notification history, and encoded/decoded JSON
   shapes.
-- [ ] P1.5 Verify:
+- [x] P1.5 Verify:
   `bazel build //core/harness:harness_lib //core/harness:scheduler_test --jobs=1` and
   `bazel test //core/harness:scheduler_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P1.6 Review and log defects (`P1-NN` or `No defects found.`); commit locally.
+- [x] P1.6 Review and log defects (`P1-NN` or `No defects found.`); commit locally.
 
 ### Phase P2: Tool schemas, backend control plane, and job list/cancel
 
@@ -357,3 +357,5 @@ Settled by design grilling on 2026-12-28 (Q1-Q19), then confirmed by the user.
 ## Notes
 
 - 2026-12-28: Plan created after design grilling Q1-Q19. No implementation phase has started.
+
+- 2026-12-28: Phase P1 complete (P1.1-P1.6). Verification: `bazel build //core/harness:harness_lib //core/harness:scheduler_test --jobs=1` passed; `bazel test //core/harness:scheduler_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 3/3. Review found no code defects (no P1 defect entries); no open Critical or High defect. Phase P2 may proceed.
