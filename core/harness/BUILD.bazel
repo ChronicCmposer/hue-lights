@@ -227,3 +227,22 @@ rust_test(
         "//third_party/tokio_rustls:tokio_rustls",
     ],
 )
+
+rust_test(
+    name = "service_test",
+    srcs = [
+        "src/service.rs",
+        "tests/service_test.rs",
+    ],
+    compile_data = glob(["tests/fixtures/tls/*"]),
+    crate_name = "service_test",
+    crate_root = "src/service.rs",
+    edition = "2024",
+    deps = [
+        "//core/libhue:libhue",
+        "//third_party/ring:ring",
+        "//third_party/rustls:rustls",
+        "//third_party/tokio:tokio",
+        "//third_party/tokio_rustls:tokio_rustls",
+    ],
+)

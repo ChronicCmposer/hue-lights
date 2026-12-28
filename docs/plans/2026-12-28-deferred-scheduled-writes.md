@@ -1,6 +1,6 @@
 ---
 status: in-progress
-phase: 1
+phase: 2
 updated: 2026-12-28
 ---
 
@@ -166,22 +166,22 @@ direction added by the user on 2026-12-28.
 
 ### Phase P2: Parallel bridge worker pool
 
-- [ ] P2.1 Convert `HueService` from one worker thread to a bounded worker pool (initially 4
+- [x] P2.1 Convert `HueService` from one worker thread to a bounded worker pool (initially 4
   workers, configurable for tests) with one `HueClient` and Tokio runtime per worker and a
   shared bounded command queue. Keep the synchronous caller API, per-job panic isolation, and
   deterministic startup/drop behavior. Shutdown stops accepting work and joins every worker;
   construction fails cleanly if a worker cannot start.
-- [ ] P2.2 Preserve ordering rules: independent callers may execute bridge calls concurrently,
+- [x] P2.2 Preserve ordering rules: independent callers may execute bridge calls concurrently,
   while a single caller's sequential method calls and a composite write's internal steps
   remain ordered. Ensure queue saturation applies backpressure without spawning unbounded
   threads. If a test seam is needed, keep it internal to the service module and hermetic.
-- [ ] P2.3 Add `//core/harness:service_test` coverage using committed loopback TLS fixtures or
+- [x] P2.3 Add `//core/harness:service_test` coverage using committed loopback TLS fixtures or
   an equivalent hermetic server: two blocked requests overlap, sequential calls stay ordered,
   queue bound is enforced, panics are isolated, and shutdown joins all workers.
-- [ ] P2.4 Verify:
+- [x] P2.4 Verify:
   `bazel build //core/harness:harness_lib //core/harness:service_test --jobs=1` and
   `bazel test //core/harness:service_test //core/harness:backend_test //core/harness:store_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P2.5 Review and log defects (`P2-NN` or `No defects found.`); commit locally.
+- [x] P2.5 Review and log defects (`P2-NN` or `No defects found.`); commit locally.
 
 ### Phase P3: Scheduler control-plane library
 
@@ -459,3 +459,4 @@ direction added by the user on 2026-12-28.
   implementation under `core/harness` (commit `401c5bd`) is the baseline that Phase P1 moves
   into the new package; it is not counted as completion of the revised Phase P1.
 - 2026-12-28: Phase P1 complete and gate passed. `core/scheduler` (`hue_scheduler`) now owns the moved scheduler model/validation (`src/model.rs`), durable store/locks (`src/store.rs`), and the injected host contracts (`src/host.rs`: bridge time/time-zone, target resolution and baseline capture, observed-state reads, scheduled write execution, clock/sleeper, notification intake) with `MAX_WRITE_TARGETS` replacing the tools constant; `core/harness` dropped the scheduler module, BUILD entry, re-exports, and scheduler test. Verification: `bazel build //core/scheduler:scheduler //core/scheduler:scheduler_test //core/harness:harness_lib //core/tools:tools --jobs=1` passed; `bazel test //core/scheduler:scheduler_test //core/harness:backend_test //core/harness:store_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 5/5. No defects found.
+- 2026-12-28: Phase P2 complete and gate passed. `HueService` is now a bounded parallel worker pool (default 4 workers, internal test-configurable worker/queue limits, max 16 workers) with one `HueClient` and Tokio runtime per worker, a shared bounded 32-command condvar queue with blocking backpressure, per-job panic isolation, deterministic construction failure cleanup, and shutdown that stops accepting work, drains queued jobs, and joins every worker. Ordering holds because each synchronous caller waits for its reply before issuing its next call, so sequential method calls and composite-write steps stay ordered while independent callers overlap. Added `//core/harness:service_test` with committed loopback TLS fixtures covering overlapping blocked requests, sequential ordering, queue-bound backpressure, panic isolation, shutdown/join and closed-service rejection, and construction bounds. Verification: `bazel build //core/harness:harness_lib //core/harness:service_test --jobs=1` passed; `bazel test //core/harness:service_test //core/harness:backend_test //core/harness:store_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 5/5; adjacent harness tests `host_test`, `host_binary_test`, `e2e_test`, `startup_test` also passed. No defects found.
