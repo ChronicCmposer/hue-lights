@@ -203,6 +203,7 @@ impl Default for HueClientOptions {
 pub struct HueResponse {
     status: u16,
     body: String,
+    server_time_ms: Option<u64>,
 }
 
 impl HueResponse {
@@ -216,6 +217,10 @@ impl HueResponse {
 
     pub fn into_body(self) -> String {
         self.body
+    }
+
+    pub fn server_time_ms(&self) -> Option<u64> {
+        self.server_time_ms
     }
 }
 
@@ -292,6 +297,13 @@ impl HueClient {
 
     pub fn retry_policy(&self) -> &RetryPolicy {
         &self.retry
+    }
+
+    pub async fn bridge_time_ms(&self) -> Result<u64, HueError> {
+        let response = self.get("/clip/v2/resource/bridge").await?;
+        response.server_time_ms().ok_or_else(|| {
+            HueError::protocol("bridge response did not include a valid HTTP Date header")
+        })
     }
 
     pub async fn get(&self, path: &str) -> Result<HueResponse, HueError> {
@@ -410,11 +422,20 @@ impl HueClient {
             return Err(HueError::http_status(status, context)
                 .with_diagnostics(self.error_body_diagnostics(&body)));
         }
+        let server_time_ms = response
+            .headers()
+            .get(reqwest::header::DATE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_http_date_ms);
         let bytes = self.read_response_body(&method, path, &mut response).await?;
         let body = String::from_utf8(bytes).map_err(|_| {
             HueError::protocol(self.redact(&format!("{method} {path} response is not valid UTF-8")))
         })?;
-        Ok(HueResponse { status, body })
+        Ok(HueResponse {
+            status,
+            body,
+            server_time_ms,
+        })
     }
 
     async fn read_response_body(
@@ -567,6 +588,104 @@ fn is_retryable(error: &HueError) -> bool {
         },
         _ => false,
     }
+}
+
+fn parse_http_date_ms(value: &str) -> Option<u64> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 29 {
+        return None;
+    }
+    if !bytes[0..3].iter().all(|byte| byte.is_ascii_alphabetic())
+        || bytes[3] != b','
+        || bytes[4] != b' '
+        || bytes[7] != b' '
+        || bytes[11] != b' '
+        || bytes[16] != b' '
+        || bytes[19] != b':'
+        || bytes[22] != b':'
+        || bytes[25] != b' '
+        || &bytes[26..29] != b"GMT"
+    {
+        return None;
+    }
+    let day = parse_digits(&bytes[5..7])?;
+    let month = match &bytes[8..11] {
+        b"Jan" => 1,
+        b"Feb" => 2,
+        b"Mar" => 3,
+        b"Apr" => 4,
+        b"May" => 5,
+        b"Jun" => 6,
+        b"Jul" => 7,
+        b"Aug" => 8,
+        b"Sep" => 9,
+        b"Oct" => 10,
+        b"Nov" => 11,
+        b"Dec" => 12,
+        _ => return None,
+    };
+    let year = parse_digits(&bytes[12..16])?;
+    let hour = parse_digits(&bytes[17..19])?;
+    let minute = parse_digits(&bytes[20..22])?;
+    let second = parse_digits(&bytes[23..25])?;
+    if year < 1970
+        || day == 0
+        || day > http_month_days(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    let days = http_days_from_civil(year, month, day);
+    let seconds = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3600)?
+        .checked_add(i64::from(minute) * 60)?
+        .checked_add(i64::from(second))?;
+    let seconds = u64::try_from(seconds).ok()?;
+    seconds.checked_mul(1000)
+}
+
+fn parse_digits(bytes: &[u8]) -> Option<u32> {
+    let mut value = 0_u32;
+    for byte in bytes {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add(u32::from(byte - b'0'))?;
+    }
+    Some(value)
+}
+
+fn http_is_leap_year(year: u32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn http_month_days(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if http_is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn http_days_from_civil(year: u32, month: u32, day: u32) -> i64 {
+    let year = i64::from(year);
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let month_offset = i64::from(if month > 2 { month - 3 } else { month + 9 });
+    let doy = (153 * month_offset + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 pub(crate) fn redact_secret(text: &str, secret: &str) -> String {

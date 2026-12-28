@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -12,8 +12,9 @@ use hue_harness::{
 };
 use hue_scheduler::{
     CancelScheduledRequest, ControlError, CreateScheduledRequest, ListScheduledRequest,
-    ScheduledJobView, SchedulerStore, TargetKind as SchedulerTargetKind, TargetSpec,
-    TargetWriteSpec, TerminalStatus, TriggerSelection, WriteSpec,
+    ScheduledJobView, SchedulerClock, SchedulerSleeper, SchedulerStore,
+    TargetKind as SchedulerTargetKind, TargetResultStatus, TargetSpec, TargetWriteSpec,
+    TerminalStatus, TriggerSelection, WriteSpec, notification_id_for_job,
 };
 use hue_tools::{
     BrightnessAdjustment, GET_LIGHT_TOOL, HUE_ADJUST_TOOL, HUE_SET_TOOL, HueReadSource,
@@ -108,6 +109,7 @@ struct BridgeState {
     active_streams: AtomicUsize,
     recall_resources: Mutex<Option<Vec<Value>>>,
     events: tokio::sync::broadcast::Sender<StreamMessage>,
+    response_delay_ms: AtomicU64,
 }
 
 impl BridgeState {
@@ -123,7 +125,12 @@ impl BridgeState {
             active_streams: AtomicUsize::new(0),
             recall_resources: Mutex::new(None),
             events,
+            response_delay_ms: AtomicU64::new(0),
         }
+    }
+
+    fn set_response_delay_ms(&self, delay_ms: u64) {
+        self.response_delay_ms.store(delay_ms, Ordering::SeqCst);
     }
 
     fn set_recall_resources(&self, resources: Vec<Value>) {
@@ -324,7 +331,10 @@ impl TestBridge {
                 .with_client_options(client_options())
                 .with_reconnect(reconnect_policy())
                 .with_write_confirmation_timeout(Duration::from_millis(1000))
-                .with_scheduler_store(scheduler_store),
+                .with_scheduler_store(scheduler_store)
+                .with_scheduler_clock(Arc::new(FixedSchedulerClock {
+                    now_ms: SCHEDULER_TEST_BRIDGE_MS,
+                })),
         )
         .expect("harness start")
     }
@@ -426,6 +436,10 @@ async fn serve_connection(
         state.active_streams.fetch_sub(1, Ordering::SeqCst);
         let _ = tls.shutdown().await;
         return Ok(());
+    }
+    let delay_ms = state.response_delay_ms.load(Ordering::SeqCst);
+    if delay_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
     }
     let (status, body) = match (method.as_str(), target.as_str()) {
         ("GET", "/clip/v2/resource") => {
@@ -589,7 +603,7 @@ async fn serve_connection(
         _ => (404, BridgeState::envelope(vec![])),
     };
     let response = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nDate: Mon, 28 Dec 2026 00:00:00 GMT\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         status,
         reason(status),
         body.len()
@@ -5725,6 +5739,269 @@ fn scheduler_methods_report_unconfigured_store() {
     assert!(cancel_error
         .to_string()
         .contains("scheduler store is not configured"));
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+const SCHEDULER_TEST_BRIDGE_MS: u64 = 1_798_416_000_000;
+
+struct TestSchedulerClock {
+    now_ms: AtomicU64,
+    real_pause: Duration,
+}
+
+impl TestSchedulerClock {
+    fn new(now_ms: u64) -> Self {
+        Self {
+            now_ms: AtomicU64::new(now_ms),
+            real_pause: Duration::ZERO,
+        }
+    }
+
+    fn with_real_pause(now_ms: u64, real_pause: Duration) -> Self {
+        Self {
+            now_ms: AtomicU64::new(now_ms),
+            real_pause,
+        }
+    }
+}
+
+impl SchedulerClock for TestSchedulerClock {
+    fn now_ms(&self) -> u64 {
+        self.now_ms.load(Ordering::SeqCst)
+    }
+}
+
+impl SchedulerSleeper for TestSchedulerClock {
+    fn sleep(&self, duration: Duration) {
+        if !self.real_pause.is_zero() {
+            std::thread::sleep(self.real_pause.min(duration));
+        }
+        let delta = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        let _ = self.now_ms.fetch_update(
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+            |current| Some(current.saturating_add(delta)),
+        );
+    }
+}
+
+struct FixedSchedulerClock {
+    now_ms: u64,
+}
+
+impl SchedulerClock for FixedSchedulerClock {
+    fn now_ms(&self) -> u64 {
+        self.now_ms
+    }
+}
+
+fn harness_with_scheduler_clock(
+    server: &TestBridge,
+    store: SchedulerStore,
+    clock: Arc<TestSchedulerClock>,
+) -> Harness {
+    Harness::start(
+        HarnessOptions::new(server.endpoint.clone(), trust_config())
+            .with_client_options(client_options())
+            .with_reconnect(reconnect_policy())
+            .with_write_confirmation_timeout(Duration::from_millis(1000))
+            .with_scheduler_store(store)
+            .with_scheduler_clock(clock.clone())
+            .with_scheduler_sleeper(clock),
+    )
+    .expect("harness with scheduler clock")
+}
+
+fn spawn_scheduled_light_responder(
+    server: &TestBridge,
+) -> JoinHandle<()> {
+    let state = server.state.clone();
+    std::thread::spawn(move || {
+        wait_until("scheduled light PUT", Duration::from_secs(5), || {
+            state.count_requests("PUT", "/clip/v2/resource/light/light-1") > 0
+        });
+        state.add_resource(light_json("light-1", "Desk", true, 40.0));
+        if let Some(light) = state.resource_by_type_and_id("light", "light-1") {
+            state.emit_update("evt-scheduled-light-1", vec![light]);
+        }
+    })
+}
+
+#[test]
+fn scheduler_worker_fires_due_job_once_and_persists_terminal_and_notification() {
+    let server = TestBridge::start(scheduling_resources("Desk Lamp", "active", "running"));
+    let path = temp_scheduler_path();
+    let store = SchedulerStore::new(path.clone());
+    let clock = Arc::new(TestSchedulerClock::new(SCHEDULER_TEST_BRIDGE_MS));
+    let harness = harness_with_scheduler_clock(&server, store.clone(), clock);
+    wait_connected(&harness);
+    let responder = spawn_scheduled_light_responder(&server);
+    let backend = harness.backend();
+    let request = scheduler_request(
+        "req-worker-fire",
+        TriggerSelection::new().delay(200),
+        vec![(
+            TargetSpec::from_id("light-1", Some(SchedulerTargetKind::Light))
+                .expect("light target"),
+            scheduled_light_state(),
+        )],
+    )
+    .with_include_off(true);
+    let created = backend.create_scheduled(&request).expect("create scheduled");
+    assert_eq!(created.bridge_time_ms(), SCHEDULER_TEST_BRIDGE_MS);
+    let job_id = created.job().summary().job_id().to_owned();
+    assert_eq!(created.job().summary().status().as_str(), "pending");
+    wait_until("scheduled job fired", Duration::from_secs(5), || {
+        store
+            .load()
+            .ok()
+            .and_then(|data| {
+                data.job(&job_id)
+                    .map(|job| job.status().as_str() == "fired")
+            })
+            .unwrap_or(false)
+    });
+    responder.join().expect("scheduled responder");
+    let data = store.load().expect("load scheduler store");
+    let job = data.job(&job_id).expect("fired job");
+    assert_eq!(job.status().as_str(), "fired");
+    let terminal = job.terminal_result().expect("terminal result");
+    assert_eq!(terminal.status(), TerminalStatus::Fired);
+    assert_eq!(terminal.targets().len(), 1);
+    assert_eq!(terminal.targets()[0].light_id(), "light-1");
+    assert_eq!(
+        terminal.targets()[0].status(),
+        TargetResultStatus::AppliedVerified
+    );
+    assert_eq!(terminal.targets()[0].transition_duration_ms(), Some(5000));
+    assert_eq!(data.notifications().len(), 1);
+    let notification = &data.notifications()[0];
+    assert_eq!(notification.notification_id(), notification_id_for_job(&job_id));
+    assert_eq!(notification.job_id(), &job_id);
+    assert_eq!(notification.status(), TerminalStatus::Fired);
+    assert!(!notification.is_delivered());
+    let put_count = server
+        .state
+        .count_requests("PUT", "/clip/v2/resource/light/light-1");
+    assert_eq!(put_count, 1);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1"),
+        1
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn scheduler_worker_starts_non_blocking_and_shuts_down_cleanly() {
+    let server = TestBridge::start(scheduling_resources("Desk Lamp", "active", "running"));
+    let path = temp_scheduler_path();
+    let store = SchedulerStore::new(path.clone());
+    let started = Instant::now();
+    let harness = Harness::start(
+        HarnessOptions::new(server.endpoint.clone(), trust_config())
+            .with_client_options(client_options())
+            .with_reconnect(reconnect_policy())
+            .with_write_confirmation_timeout(Duration::from_millis(1000))
+            .with_scheduler_store(store.clone())
+            .with_scheduler_clock(Arc::new(FixedSchedulerClock {
+                now_ms: SCHEDULER_TEST_BRIDGE_MS,
+            })),
+    )
+    .expect("harness with scheduler");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let request = scheduler_request(
+        "req-worker-idle",
+        TriggerSelection::new().delay(3_600_000),
+        vec![(
+            TargetSpec::from_id("light-1", Some(SchedulerTargetKind::Light))
+                .expect("light target"),
+            scheduled_light_state(),
+        )],
+    );
+    let created = backend.create_scheduled(&request).expect("create scheduled");
+    let job_id = created.job().summary().job_id().to_owned();
+    let shutdown_started = Instant::now();
+    harness.shutdown().expect("shutdown");
+    assert!(shutdown_started.elapsed() < Duration::from_secs(2));
+    let data = store.load().expect("load pending store");
+    assert_eq!(
+        data.job(&job_id).expect("pending job").status().as_str(),
+        "pending"
+    );
+    assert!(data.notifications().is_empty());
+    server.stop();
+}
+
+#[test]
+fn scheduler_worker_is_absent_without_scheduler_store() {
+    let server = TestBridge::start(scheduling_resources("Desk Lamp", "active", "running"));
+    let harness = server.harness();
+    wait_connected(&harness);
+    let started = Instant::now();
+    harness.shutdown().expect("shutdown");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    server.stop();
+}
+
+#[test]
+fn scheduler_worker_and_tool_caller_overlap_through_bridge_pool() {
+    let server = TestBridge::start(scheduling_resources("Desk Lamp", "active", "running"));
+    let path = temp_scheduler_path();
+    let store = SchedulerStore::new(path.clone());
+    let clock = Arc::new(TestSchedulerClock::with_real_pause(
+        SCHEDULER_TEST_BRIDGE_MS,
+        Duration::from_millis(20),
+    ));
+    let harness = harness_with_scheduler_clock(&server, store.clone(), clock);
+    wait_connected(&harness);
+    let responder = spawn_scheduled_light_responder(&server);
+    server.state.set_response_delay_ms(400);
+    let backend = harness.backend();
+    let request = scheduler_request(
+        "req-worker-concurrency",
+        TriggerSelection::new().delay(200),
+        vec![(
+            TargetSpec::from_id("light-1", Some(SchedulerTargetKind::Light))
+                .expect("light target"),
+            scheduled_light_state(),
+        )],
+    )
+    .with_include_off(true);
+    let created = backend.create_scheduled(&request).expect("create scheduled");
+    let job_id = created.job().summary().job_id().to_owned();
+    wait_until("scheduled PUT in flight", Duration::from_secs(5), || {
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-1")
+            > 0
+    });
+    let started = Instant::now();
+    let outcome = harness
+        .tool_executor()
+        .execute_json(GET_LIGHT_TOOL, &json!({"id": "light-1"}).to_string());
+    let elapsed = started.elapsed();
+    assert!(!outcome.is_error(), "tool outcome: {}", outcome.content());
+    assert!(
+        elapsed < Duration::from_millis(650),
+        "tool call did not overlap scheduled worker bridge call: {elapsed:?}"
+    );
+    wait_until("scheduled job fired", Duration::from_secs(5), || {
+        store
+            .load()
+            .ok()
+            .and_then(|data| {
+                data.job(&job_id)
+                    .map(|job| job.status().as_str() == "fired")
+            })
+            .unwrap_or(false)
+    });
+    responder.join().expect("scheduled responder");
     harness.shutdown().expect("shutdown");
     server.stop();
 }

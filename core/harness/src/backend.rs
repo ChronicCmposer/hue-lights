@@ -5,7 +5,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use hue_scheduler::{
     CancelScheduledRequest, CancelScheduledResult, ControlError, CreateScheduledRequest,
     CreateScheduledResult, HostError, ListScheduledRequest, ListScheduledResult,
-    SchedulerControl,
+    ScheduledWriteExecutor, ScheduledWriteOutcome, ScheduledWriteRequest, SchedulerControl,
+    TargetResult, TargetResultStatus, VerificationCheck, parse_utc_timestamp,
 };
 use hue_tools::{
     BrightnessAdjustment, Freshness, HueBackend, HueReadResult, HueReadSource, HueResult,
@@ -604,6 +605,167 @@ pub(crate) fn capture_scheduler_baseline(
         lights.insert(light_id.clone(), observed);
     }
     Ok(lights)
+}
+
+pub(crate) fn read_scheduler_observed_state(
+    store: &Store,
+    service: &HueService,
+    light_ids: &[String],
+    max_age_ms: u64,
+) -> HueResult<BTreeMap<String, Value>> {
+    let cutoff = store
+        .now()
+        .checked_sub(Duration::from_millis(max_age_ms))
+        .unwrap_or(UNIX_EPOCH);
+    let threshold = crate::state_log::format_timestamp(cutoff);
+    let mut lights = BTreeMap::new();
+    for light_id in light_ids {
+        let id = ResourceId::parse(light_id)
+            .map_err(|error| HueError::validation(error.context().to_owned()))?;
+        let key = ResourceKey::new(ResourceType::Light.as_str(), id);
+        let fields = match store.select(|state| {
+            state.resource(&key).and_then(|snapshot| {
+                let updated_at = snapshot.updated_at();
+                if updated_at.is_empty() || updated_at < threshold.as_str() {
+                    None
+                } else {
+                    Some(observed_state(snapshot))
+                }
+            })
+        }) {
+            Some(fields) => fields,
+            None => {
+                let snapshot = fetch_snapshot(service, &key)?;
+                let fields = observed_state(&snapshot);
+                store
+                    .dispatch(StoreAction::ResourcesStored {
+                        replace: false,
+                        snapshots: vec![snapshot],
+                    })
+                    .map_err(map_state_log_error)?;
+                fields
+            }
+        };
+        lights.insert(light_id.clone(), Value::Object(fields));
+    }
+    Ok(lights)
+}
+
+fn parse_optional_timestamp(value: Option<&str>) -> Option<u64> {
+    value.and_then(|text| parse_utc_timestamp(text).ok())
+}
+
+fn scheduler_target_status(status: WriteStatus, skipped: bool) -> TargetResultStatus {
+    if skipped {
+        return TargetResultStatus::SkippedOff;
+    }
+    match status {
+        WriteStatus::AppliedVerified => TargetResultStatus::AppliedVerified,
+        WriteStatus::AppliedUnverified => TargetResultStatus::AppliedUnverified,
+        WriteStatus::Partial => TargetResultStatus::Partial,
+        WriteStatus::Rejected | WriteStatus::TransportError => TargetResultStatus::Rejected,
+    }
+}
+
+fn scheduled_target_result(
+    result: TargetWriteResult,
+    transition_duration_ms: Option<u32>,
+) -> TargetResult {
+    let light_id = result.resource_id().as_str().to_owned();
+    let written_at_ms = parse_optional_timestamp(result.written_at());
+    let confirmed_at_ms = parse_optional_timestamp(result.confirmed_at());
+    let status = scheduler_target_status(result.status(), result.skipped());
+    let mut diagnostics = result.diagnostics().to_vec();
+    if diagnostics.is_empty() {
+        if let Some(error) = result.error() {
+            diagnostics.push(error.context().to_owned());
+        }
+    }
+    let base_ms = written_at_ms.unwrap_or(0);
+    let attempts = result
+        .verification_attempts()
+        .iter()
+        .map(|attempt| {
+            VerificationCheck::new(
+                base_ms.saturating_add(attempt.at_ms()),
+                attempt.observed().clone(),
+            )
+        })
+        .collect();
+    let transition_duration_ms = match status {
+        TargetResultStatus::AppliedVerified | TargetResultStatus::AppliedUnverified => {
+            transition_duration_ms.filter(|duration| *duration > 0)
+        }
+        _ => None,
+    };
+    let transition_ends_at_ms = written_at_ms.and_then(|written| {
+        transition_duration_ms
+            .map(|duration| written.saturating_add(u64::from(duration)))
+    });
+    let mut mapped = TargetResult::new(light_id, status)
+        .with_skipped(result.skipped())
+        .with_changed_fields(result.changed_fields().to_vec())
+        .with_diagnostics(diagnostics)
+        .with_verified(result.verified(), attempts)
+        .with_timing(
+            written_at_ms,
+            confirmed_at_ms,
+            transition_duration_ms,
+            transition_ends_at_ms,
+        );
+    if !result.pre_state().is_null() {
+        mapped = mapped.with_pre_state(result.pre_state().clone());
+    }
+    if !result.post_state().is_null() {
+        mapped = mapped.with_post_state(result.post_state().clone());
+    }
+    mapped
+}
+
+impl ScheduledWriteExecutor for HueStoreBackend {
+    fn execute_scheduled_write(
+        &self,
+        request: &ScheduledWriteRequest,
+    ) -> Result<ScheduledWriteOutcome, HostError> {
+        let mut targets = Vec::with_capacity(request.writes().len());
+        let mut durations = BTreeMap::new();
+        for write in request.writes() {
+            let id = ResourceId::parse(write.light_id())
+                .map_err(|error| HostError::new(error.context().to_owned()))?;
+            let duration_ms = write
+                .state()
+                .dynamics()
+                .and_then(DynamicsState::duration_ms);
+            durations.insert(write.light_id().to_owned(), duration_ms);
+            targets.push(TargetWrite::new(
+                TargetSelector::from_id(id, Some(TargetKind::Light)),
+                write.state().clone(),
+            ));
+        }
+        let settings = request.verification();
+        let verification = if settings.is_enabled() {
+            Verification::enabled_with(
+                hue_tools::DEFAULT_VERIFY_POLL_MS,
+                Some(settings.max_ms()),
+            )
+        } else {
+            Verification::disabled()
+        };
+        let results = self
+            .set_targets_with_verification(&targets, verification)
+            .map_err(|error| HostError::new(error.context().to_owned()))?;
+        let mapped = results
+            .into_iter()
+            .map(|result| {
+                let duration_ms = durations
+                    .get(result.resource_id().as_str())
+                    .copied()
+                    .flatten();
+                scheduled_target_result(result, duration_ms)
+            })
+            .collect();
+        Ok(ScheduledWriteOutcome::new(mapped))
+    }
 }
 
 enum WritePlan {

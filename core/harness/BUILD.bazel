@@ -14,7 +14,7 @@ build_info(
 )
 
 rust_library(
-    name = "harness_lib",
+    name = "hue_harness",
     srcs = [
         "src/actions.rs",
         "src/backend.rs",
@@ -24,6 +24,7 @@ rust_library(
         "src/listener.rs",
         "src/reducer.rs",
         "src/scheduler_host.rs",
+        "src/scheduler_worker.rs",
         "src/service.rs",
         "src/state.rs",
         "src/state_log.rs",
@@ -52,7 +53,7 @@ rust_test(
     crate_root = "tests/store_test.rs",
     edition = "2024",
     deps = [
-        ":harness_lib",
+        ":hue_harness",
         "//core/libhue:libhue",
         "//third_party/serde_json:serde_json",
     ],
@@ -66,7 +67,7 @@ rust_test(
     crate_root = "tests/backend_test.rs",
     edition = "2024",
     deps = [
-        ":harness_lib",
+        ":hue_harness",
         "//core/libhue:libhue",
         "//core/scheduler:scheduler",
         "//core/tools:tools",
@@ -85,7 +86,7 @@ rust_test(
     crate_root = "tests/startup_test.rs",
     edition = "2024",
     deps = [
-        ":harness_lib",
+        ":hue_harness",
         "//core/libhue:libhue",
         "//third_party/tokio:tokio",
     ],
@@ -123,7 +124,7 @@ rust_test(
     crate_root = "tests/live_test.rs",
     edition = "2024",
     deps = [
-        ":harness_lib",
+        ":hue_harness",
         "//core/tools:tools",
         "//third_party/serde_json:serde_json",
         "//third_party/tokio:tokio",
@@ -151,7 +152,7 @@ rust_library(
         "HOST_BUILD_INFO_RS": "$(execpath :build_info_rs)",
     },
     deps = [
-        ":harness_lib",
+        ":hue_harness",
         "//core/libhue:libhue",
         "//core/tools:tools",
         "//third_party/serde_json:serde_json",
@@ -189,7 +190,7 @@ rust_test(
     },
     rustc_flags = ["-Clink-arg=-Wl,--allow-multiple-definition"],
     deps = [
-        ":harness_lib",
+        ":hue_harness",
         ":host",
         "//core/libhue:libhue",
         "//core/tools:tools",

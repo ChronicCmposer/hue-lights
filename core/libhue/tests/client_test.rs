@@ -54,6 +54,7 @@ struct MockResponse {
     status: u16,
     body: String,
     delay: Duration,
+    date: Option<String>,
 }
 
 impl MockResponse {
@@ -62,6 +63,7 @@ impl MockResponse {
             status: 200,
             body: body.into(),
             delay: Duration::ZERO,
+            date: None,
         }
     }
 
@@ -70,6 +72,7 @@ impl MockResponse {
             status,
             body: body.into(),
             delay: Duration::ZERO,
+            date: None,
         }
     }
 
@@ -78,7 +81,13 @@ impl MockResponse {
             status,
             body: body.into(),
             delay,
+            date: None,
         }
+    }
+
+    fn with_date(mut self, date: impl Into<String>) -> Self {
+        self.date = Some(date.into());
+        self
     }
 }
 
@@ -339,10 +348,16 @@ async fn serve_connection(
     if !response.delay.is_zero() {
         tokio::time::sleep(response.delay).await;
     }
+    let date_header = response
+        .date
+        .as_deref()
+        .map(|date| format!("Date: {date}\r\n"))
+        .unwrap_or_default();
     let payload = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
         response.status,
         reason(response.status),
+        date_header,
         response.body.len(),
         response.body
     );
@@ -401,6 +416,30 @@ fn client_sends_app_key_header_and_returns_response_body() {
         assert!(encoding.contains("gzip"));
         assert!(encoding.contains("br"));
         assert!(encoding.contains("deflate"));
+        server.stop().await;
+    });
+}
+
+#[test]
+fn client_extracts_server_time_from_http_date_header() {
+    runtime().block_on(async {
+        let server = MockBridge::start(vec![
+            MockResponse::ok("{}"),
+            MockResponse::ok("{}").with_date("Mon, 28 Dec 2026 00:00:00 GMT"),
+            MockResponse::ok("{}").with_date("Mon, 28 Dec 2026 00:00:00 UTC"),
+        ])
+        .await;
+        let trust = trust_for(BRIDGE_CERT_DER, APP_KEY);
+        let client = HueClient::with_options(server.endpoint.clone(), trust, fast_options())
+            .expect("client");
+        let response = client.get("/clip/v2/resource/bridge").await.expect("response");
+        assert_eq!(response.server_time_ms(), None);
+        assert_eq!(client.bridge_time_ms().await.expect("bridge time"), 1_798_416_000_000);
+        let missing = client.bridge_time_ms().await.expect_err("missing date");
+        assert_eq!(missing.category(), ErrorCategory::Protocol);
+        assert!(missing.context().contains("Date header"));
+        let invalid = client.bridge_time_ms().await.expect_err("invalid date");
+        assert_eq!(invalid.category(), ErrorCategory::Protocol);
         server.stop().await;
     });
 }

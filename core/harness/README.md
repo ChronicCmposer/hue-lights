@@ -2,7 +2,7 @@
 
 This package builds three related pieces:
 
-- `//core/harness:harness_lib` (`hue_harness`): the NgRx-style state store, Hue
+- `//core/harness:hue_harness` (`hue_harness`): the NgRx-style state store, Hue
   backend adapter, background SSE listener, startup resolution, and
   state-update log.
 - `//core/harness:host` (`hue_host`): the command-line host that wraps the

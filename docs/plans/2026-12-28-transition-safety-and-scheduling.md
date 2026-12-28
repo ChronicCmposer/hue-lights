@@ -193,7 +193,7 @@ Settled by design grilling on 2026-12-28 (Q1-Q18), then confirmed by the user.
 - [x] P3.5 Add tests in `core/harness/tests/backend_test.rs` covering acceptance tests 2, 4, 5, and
   7, accepted 6,000,000 transition timing, and `verify: false`/omitted write observed accuracy and
   timing.
-- [x] P3.6 Verify: `bazel build //core/harness:harness_lib --jobs=1` and
+- [x] P3.6 Verify: `bazel build //core/harness:hue_harness --jobs=1` and
   `bazel test //core/harness:backend_test //core/harness:store_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
 - [x] P3.7 Review and log defects; commit locally.
 
@@ -241,7 +241,7 @@ Settled by design grilling on 2026-12-28 (Q1-Q18), then confirmed by the user.
   `core/harness/tests/backend_test.rs` (as needed for new store read methods): definitions,
   compact/detail shapes, freshness/stale/`fresh`/`max_age_ms`, allowlist rejection, missing ids,
   and secret redaction.
-- [x] P5.4 Verify: `bazel build //core/tools:tools //core/harness:harness_lib --jobs=1` and
+- [x] P5.4 Verify: `bazel build //core/tools:tools //core/harness:hue_harness --jobs=1` and
   `bazel test //core/tools:read_tools_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
 - [x] P5.5 Review and log defects; commit locally.
 
@@ -265,7 +265,7 @@ Settled by design grilling on 2026-12-28 (Q1-Q18), then confirmed by the user.
   `core/harness/tests/backend_test.rs`: happy-path create/update/delete, event-confirmed
   verification, `verify: false`, rejected bridge response (`ok: false`), invalid configuration
   rejected pre-flight without a request, scene create/delete, and default verify cap behavior.
-- [x] P6.5 Verify: `bazel build //core/tools:tools //core/harness:harness_lib --jobs=1` and
+- [x] P6.5 Verify: `bazel build //core/tools:tools //core/harness:hue_harness --jobs=1` and
   `bazel test //core/tools:mutation_tools_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
 - [x] P6.6 Review and log defects; commit locally.
 
@@ -304,13 +304,13 @@ Settled by design grilling on 2026-12-28 (Q1-Q18), then confirmed by the user.
 
 - 2026-12-28: Phase P2 complete (P2.1-P2.7). Verification: `bazel build //core/tools/tools --jobs=1` passed; `bazel test //core/tools:read_tools_test //core/tools:mutation_tools_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 4/4; compatibility check `bazel build //core/... //tools/... --jobs=1` passed 50 targets. Review found no defects; no open Critical or High defect. Phase P3 may proceed.
 
-- 2026-12-28: Phase P3 complete (P3.1-P3.7). Verification: `bazel build //core/harness:harness_lib --jobs=1` passed; `bazel test //core/harness:backend_test //core/harness:store_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 4/4. Review found no code defects; obsolete advisory-success tests were updated to the rejected-write contract. No open Critical or High defect; Phase P4 may proceed.
+- 2026-12-28: Phase P3 complete (P3.1-P3.7). Verification: `bazel build //core/harness:hue_harness --jobs=1` passed; `bazel test //core/harness:backend_test //core/harness:store_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 4/4. Review found no code defects; obsolete advisory-success tests were updated to the rejected-write contract. No open Critical or High defect; Phase P4 may proceed.
 
 - 2026-12-28: Phase P4 complete (P4.1-P4.7). Verification: `bazel build //core/libhue:libhue --jobs=1` passed; `bazel test //core/libhue:models_test //core/libhue:resource_test //core/libhue:mutation_test //core/libhue:state_test //core/libhue:event_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 7/7; `bazel test //core/libhue/... --jobs=1 --nocache_test_results --test_output=errors` passed 10/10; compatibility `bazel build //core/... //tools/... --jobs=1` passed 50 targets. Review found no code defects; defect P4-01 fixed the Phase P4.6 build target typo. No open Critical or High defect; Phase P5 may proceed.
 
-- 2026-12-28: Phase P5 complete (P5.1-P5.5). Verification: `bazel build //core/tools:tools //core/harness:harness_lib --jobs=1` passed; `bazel test //core/tools:read_tools_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 4/4; `bazel test //core/tools:mutation_tools_test //core/harness:store_test --jobs=1 --nocache_test_results --test_output=errors` passed 2/2; compatibility `bazel build //core/... //tools/... --jobs=1` passed 50 targets. Review found no code defects; defect P5-01 fixed the Phase P5.4 build target typo. No open Critical or High defect; Phase P6 may proceed.
+- 2026-12-28: Phase P5 complete (P5.1-P5.5). Verification: `bazel build //core/tools:tools //core/harness:hue_harness --jobs=1` passed; `bazel test //core/tools:read_tools_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 4/4; `bazel test //core/tools:mutation_tools_test //core/harness:store_test --jobs=1 --nocache_test_results --test_output=errors` passed 2/2; compatibility `bazel build //core/... //tools/... --jobs=1` passed 50 targets. Review found no code defects; defect P5-01 fixed the Phase P5.4 build target typo. No open Critical or High defect; Phase P6 may proceed.
 
-- 2026-12-28: Phase P6 complete (P6.1-P6.6). Verification: `bazel build //core/tools:tools //core/harness:harness_lib --jobs=1` passed; `bazel test //core/tools:mutation_tools_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 4/4; extra read/store/mutation checks and compatibility `bazel build //core/... //tools/... --jobs=1` passed. Review found no open code defects; defect P6-01 fixed the Phase P6.5 build target typo. No open Critical or High defect; Phase P7 may proceed.
+- 2026-12-28: Phase P6 complete (P6.1-P6.6). Verification: `bazel build //core/tools:tools //core/harness:hue_harness --jobs=1` passed; `bazel test //core/tools:mutation_tools_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 4/4; extra read/store/mutation checks and compatibility `bazel build //core/... //tools/... --jobs=1` passed. Review found no open code defects; defect P6-01 fixed the Phase P6.5 build target typo. No open Critical or High defect; Phase P7 may proceed.
 
 - 2026-12-28: Phase P7 complete (P7.1-P7.5). Verification: `bazel build //core/... --jobs=1` passed; `bazel test //core/harness:host_test //core/harness:host_binary_test //core/harness:e2e_test //core/harness:startup_test //core/harness:store_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 8/8. Host and e2e assertions now check 28 model tools and the new scheduling/diagnostic tool names and descriptions; new hermetic e2e coverage lists smart scenes, behavior instances, behavior scripts, and diagnostic resources; READMEs document the transition cap, rejected/partial semantics, HTTP body diagnostics, flat 5000 ms verification, new tools and allowlist, scheduling validation fallback, and unchanged startup snapshot. Review found no code defects (no P7 defect entries); no open Critical or High defect. Phase P8 may proceed.
 

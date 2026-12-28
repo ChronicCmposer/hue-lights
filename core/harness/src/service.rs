@@ -214,6 +214,10 @@ impl HueService {
         self.call(|client, runtime| runtime.block_on(client.bridge_info()))
     }
 
+    pub fn bridge_time_ms(&self) -> Result<u64, HueError> {
+        self.call(|client, runtime| runtime.block_on(client.bridge_time_ms()))
+    }
+
     pub fn set_light(
         &self,
         id: ResourceId,

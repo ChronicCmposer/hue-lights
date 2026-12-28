@@ -1,13 +1,14 @@
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
 
 use hue_scheduler::{
-    Baseline, BridgeTime, BridgeTimeSource, HostError, ResolvedTarget, ResolvedTargets,
-    TargetResolver, TargetSpec,
+    Baseline, BridgeTime, BridgeTimeSource, HostError, ObservedState, ObservedStateReader,
+    ObservedStateRequest, ResolvedTarget, ResolvedTargets, TargetResolver, TargetSpec,
 };
 use libhue::HueError;
 
-use crate::backend::{capture_scheduler_baseline, resolve_scheduler_targets};
+use crate::backend::{
+    capture_scheduler_baseline, read_scheduler_observed_state, resolve_scheduler_targets,
+};
 use crate::service::HueService;
 use crate::store::Store;
 
@@ -28,9 +29,7 @@ fn host_error(error: HueError) -> HostError {
 
 impl BridgeTimeSource for SchedulerHost {
     fn bridge_time(&self) -> Result<BridgeTime, HostError> {
-        let now = self.store.now();
-        let now_ms = u64::try_from(now.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis())
-            .unwrap_or(u64::MAX);
+        let now_ms = self.service.bridge_time_ms().map_err(host_error)?;
         let bridge = match self.store.select(|state| state.bridge_info().ok()) {
             Some(bridge) => bridge,
             None => self.service.bridge_info().map_err(host_error)?,
@@ -40,6 +39,27 @@ impl BridgeTimeSource for SchedulerHost {
             .map(|zone| zone.time_zone().to_owned())
             .ok_or_else(|| HostError::new("bridge time zone is unavailable"))?;
         Ok(BridgeTime::new(now_ms, time_zone))
+    }
+}
+
+impl ObservedStateReader for SchedulerHost {
+    fn read_observed_state(&self, light_ids: &[String]) -> Result<ObservedState, HostError> {
+        let request = ObservedStateRequest::new(light_ids.to_vec());
+        self.read_observed_state_bounded(&request)
+    }
+
+    fn read_observed_state_bounded(
+        &self,
+        request: &ObservedStateRequest,
+    ) -> Result<ObservedState, HostError> {
+        let lights = read_scheduler_observed_state(
+            &self.store,
+            &self.service,
+            request.light_ids(),
+            request.max_age_ms(),
+        )
+        .map_err(host_error)?;
+        Ok(ObservedState::new(lights))
     }
 }
 

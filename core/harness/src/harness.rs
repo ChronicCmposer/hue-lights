@@ -2,7 +2,10 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use hue_scheduler::{BridgeTimeSource, SchedulerControl, SchedulerStore, TargetResolver};
+use hue_scheduler::{
+    BridgeTimeSource, EngineHost, ObservedStateReader, ScheduledWriteExecutor, SchedulerClock,
+    SchedulerControl, SchedulerEngine, SchedulerSleeper, SchedulerStore, TargetResolver,
+};
 use hue_tools::HueBackend;
 use libhue::{BridgeEndpoint, BridgeTrustConfig, HueClient, HueClientOptions, HueError, RetryPolicy};
 
@@ -15,6 +18,9 @@ use crate::listener::SseListenerHandle;
 use crate::service::HueService;
 use crate::state::SeedStatus;
 use crate::scheduler_host::SchedulerHost;
+use crate::scheduler_worker::{
+    SchedulerWorker, SystemSchedulerClock, ThreadSchedulerSleeper,
+};
 use crate::state_log::{Clock, StateUpdateLogger, SystemClock};
 use crate::store::Store;
 use crate::tool_metrics::{
@@ -34,6 +40,9 @@ pub struct HarnessOptions {
     metrics_logger: Option<Arc<dyn ToolMetricsLogger>>,
     metrics_warning: ToolMetricsWarning,
     scheduler_store: Option<SchedulerStore>,
+    scheduler_clock: Arc<dyn SchedulerClock>,
+    scheduler_sleeper: Arc<dyn SchedulerSleeper>,
+    scheduler_executor: Option<Arc<dyn ScheduledWriteExecutor>>,
 }
 
 impl HarnessOptions {
@@ -50,6 +59,9 @@ impl HarnessOptions {
             metrics_logger: None,
             metrics_warning: default_tool_metrics_warning(),
             scheduler_store: None,
+            scheduler_clock: Arc::new(SystemSchedulerClock),
+            scheduler_sleeper: Arc::new(ThreadSchedulerSleeper),
+            scheduler_executor: None,
         }
     }
 
@@ -97,6 +109,24 @@ impl HarnessOptions {
         self.scheduler_store = Some(scheduler_store);
         self
     }
+
+    pub fn with_scheduler_clock(mut self, clock: Arc<dyn SchedulerClock>) -> Self {
+        self.scheduler_clock = clock;
+        self
+    }
+
+    pub fn with_scheduler_sleeper(mut self, sleeper: Arc<dyn SchedulerSleeper>) -> Self {
+        self.scheduler_sleeper = sleeper;
+        self
+    }
+
+    pub fn with_scheduler_executor(
+        mut self,
+        executor: Arc<dyn ScheduledWriteExecutor>,
+    ) -> Self {
+        self.scheduler_executor = Some(executor);
+        self
+    }
 }
 
 pub struct Harness {
@@ -105,6 +135,7 @@ pub struct Harness {
     backend: Arc<HueStoreBackend>,
     listener: Option<SseListenerHandle>,
     executor: ToolExecutor,
+    scheduler_worker: Option<SchedulerWorker>,
 }
 
 impl Harness {
@@ -158,18 +189,20 @@ impl Harness {
                 return Err(error);
             }
         };
-        let scheduler = match options.scheduler_store {
-            Some(scheduler_store) => {
-                let host = Arc::new(SchedulerHost::new(store.clone(), service.clone()));
+        let scheduler_host = options.scheduler_store.as_ref().map(|_| {
+            Arc::new(SchedulerHost::new(store.clone(), service.clone()))
+        });
+        let scheduler = match (&options.scheduler_store, &scheduler_host) {
+            (Some(scheduler_store), Some(host)) => {
                 let bridge_time: Arc<dyn BridgeTimeSource> = host.clone();
-                let target_resolver: Arc<dyn TargetResolver> = host;
+                let target_resolver: Arc<dyn TargetResolver> = host.clone();
                 Some(Arc::new(SchedulerControl::new(
-                    scheduler_store,
+                    scheduler_store.clone(),
                     bridge_time,
                     target_resolver,
                 )))
             }
-            None => None,
+            _ => None,
         };
         let backend = Arc::new(HueStoreBackend::new(
             store.clone(),
@@ -179,6 +212,43 @@ impl Harness {
             call_metrics.clone(),
             scheduler,
         ));
+        let scheduler_worker = match (&options.scheduler_store, &scheduler_host) {
+            (Some(scheduler_store), Some(host)) => {
+                let resolver: Arc<dyn TargetResolver> = host.clone();
+                let observed: Arc<dyn ObservedStateReader> = host.clone();
+                let write_executor: Arc<dyn ScheduledWriteExecutor> =
+                    match options.scheduler_executor.clone() {
+                        Some(executor) => executor,
+                        None => backend.clone(),
+                    };
+                let clock = options.scheduler_clock.clone();
+                let sleeper = options.scheduler_sleeper.clone();
+                let engine_host = EngineHost::new(
+                    resolver,
+                    observed,
+                    write_executor,
+                    clock,
+                    sleeper.clone(),
+                );
+                let engine = SchedulerEngine::new(scheduler_store.clone(), engine_host);
+                if let Err(error) = engine.recover() {
+                    let _ = listener.shutdown();
+                    let _ = service.shutdown();
+                    return Err(HueError::config(format!(
+                        "scheduler recovery failed: {error}"
+                    )));
+                }
+                match SchedulerWorker::start(engine, sleeper) {
+                    Ok(worker) => Some(worker),
+                    Err(error) => {
+                        let _ = listener.shutdown();
+                        let _ = service.shutdown();
+                        return Err(error);
+                    }
+                }
+            }
+            _ => None,
+        };
         let executor = ToolExecutor::new(
             backend.clone(),
             call_metrics,
@@ -192,6 +262,7 @@ impl Harness {
             backend,
             listener: Some(listener),
             executor,
+            scheduler_worker,
         })
     }
 
@@ -208,11 +279,16 @@ impl Harness {
     }
 
     pub fn shutdown(mut self) -> Result<(), HueError> {
+        let worker_result = match self.scheduler_worker.take() {
+            Some(mut worker) => worker.shutdown(),
+            None => Ok(()),
+        };
         let listener_result = match self.listener.take() {
             Some(listener) => listener.shutdown(),
             None => Ok(()),
         };
         let service_result = self.service.shutdown();
+        worker_result?;
         listener_result?;
         service_result?;
         Ok(())
@@ -221,6 +297,9 @@ impl Harness {
 
 impl Drop for Harness {
     fn drop(&mut self) {
+        if let Some(mut worker) = self.scheduler_worker.take() {
+            let _ = worker.shutdown();
+        }
         if let Some(listener) = self.listener.take() {
             let _ = listener.shutdown();
         }
