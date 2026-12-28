@@ -15,6 +15,7 @@ use hue_harness_core::{
     FileStateLogger, FileToolMetricsLogger, Harness, HarnessOptions, StateUpdateLogger,
     ToolExecutor, ToolMetricsLogger, ToolMetricsWarning, resolve_startup_with_discovery,
 };
+use hue_scheduler::SchedulerStore;
 use libhue::{
     APPLICATION_KEY_ENV, BridgeEndpoint, BridgeTrustConfig, HueError, discover_bridge,
 };
@@ -23,8 +24,8 @@ pub use args::{CliError, Command, RunOptions, USAGE, help_text, parse_args, vers
 pub use output::{HostStreams, SharedWriter};
 pub use snapshot::{build_snapshot, snapshot_from_state};
 pub use state_path::{
-    APP_DIR, METRICS_LOG_FILE, STATE_LOG_ENV, STATE_LOG_FILE, resolve_metrics_log_path,
-    resolve_state_log_path,
+    APP_DIR, METRICS_LOG_FILE, SCHEDULER_FILE, STATE_LOG_ENV, STATE_LOG_FILE,
+    resolve_metrics_log_path, resolve_scheduler_store_path, resolve_state_log_path,
 };
 
 mod build_info {
@@ -389,8 +390,16 @@ where
                 None
             }
         };
-    let mut harness_options =
-        HarnessOptions::new(endpoint, trust.clone()).with_logger(logger);
+    let scheduler_path = match resolve_scheduler_store_path(env) {
+        Ok(path) => path,
+        Err(message) => {
+            write_error(&stderr, &secrets, &format!("startup failed: {message}"));
+            return 1;
+        }
+    };
+    let mut harness_options = HarnessOptions::new(endpoint, trust.clone())
+        .with_logger(logger)
+        .with_scheduler_store(SchedulerStore::new(scheduler_path));
     if let Some(metrics_logger) = metrics_logger {
         let warning_stderr = stderr.clone();
         let warning_secrets = [config.api_token.clone(), app_key.clone()];

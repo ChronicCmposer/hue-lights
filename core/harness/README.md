@@ -3,11 +3,12 @@
 This package builds three related pieces:
 
 - `//core/harness:hue_harness_core` (`hue_harness_core`): the NgRx-style state
-  store, Hue backend adapter, background SSE listener, startup resolution, and
+  store, Hue backend adapter, bounded parallel bridge worker pool, background
+  SSE listener, scheduler host adapter and worker, startup resolution, and
   state-update log.
 - `//core/harness:hue_harness_host` (`hue_harness_host`): the command-line host
-  adapter that wraps the pinned `libharness` shared session C ABI and exposes
-  the `hue_tools` tool definitions.
+  adapter that wraps the pinned `libharness` shared session C ABI, resolves the
+  scheduler store path, and exposes the 30 `hue_tools` tool definitions.
 - `//core/harness:hue_harness` (`hue_harness`): the stripped `hue-harness`
   executable built from `src/main.rs`.
 
@@ -60,8 +61,11 @@ The host runs startup in this order:
    `HUE_APPLICATION_KEY`.
 4. Bridge resolution: `--bridge`, then `HUE_BRIDGE_HOST`, then SSDP discovery.
 5. State-log path resolution and `FileStateLogger::open`, then metrics path
-   resolution beside the state log and best-effort `FileToolMetricsLogger::open`.
-6. Authenticated seed and background listener start (`Harness::start`).
+   resolution beside the state log and best-effort `FileToolMetricsLogger::open`,
+   then scheduler store path resolution.
+6. `Harness::start`: acquire the exclusive scheduler owner lock, run the
+   authenticated seed, start the background listener, recover the scheduler
+   store, and start the scheduler worker.
 7. Startup snapshot build and handoff to the shared session runner with the
    snapshot as `initial_context`.
 8. Shared session runner (`libharness_session_run`) in one-shot or interactive
@@ -85,8 +89,9 @@ the listener retries in the background.
 | `HUE_BRIDGE_HOST` | bridge resolution | Optional `host[:port]` override used when `--bridge` is absent |
 | `HUE_STATE_LOG` | state log | Non-empty override path for the state-update JSONL log |
 | `XDG_STATE_HOME` | state log | Default log at `$XDG_STATE_HOME/hue-lights/state-updates.jsonl` |
-| `HOME` | state log, config | Fallback log at `$HOME/.local/state/hue-lights/state-updates.jsonl`; fallback config at `$HOME/.config/hue-lights/config.json` |
+| `HOME` | state log, config, scheduler store | Fallback log at `$HOME/.local/state/hue-lights/state-updates.jsonl`; fallback config at `$HOME/.config/hue-lights/config.json`; fallback scheduler store at `$HOME/.local/share/hue-lights/scheduler.json` |
 | `XDG_CONFIG_HOME` | config | Default config at `$XDG_CONFIG_HOME/hue-lights/config.json` |
+| `XDG_DATA_HOME` | scheduler store | Default scheduler store at `$XDG_DATA_HOME/hue-lights/scheduler.json` |
 | `HUE_LIVE_BRIDGE` | live tests | Set to `1` to enable opt-in live-bridge tests |
 | `HUE_LIVE_MUTATE` | live tests | Set to `1` with `HUE_LIVE_BRIDGE=1` to enable state-restoring live mutations |
 
@@ -235,7 +240,11 @@ still write one record with `put_count` and phase timings at `0`.
 ## Backend cache behavior
 
 `HueStoreBackend` implements `hue_tools::HueBackend` over the store and a
-single-threaded `HueService` that owns the async Hue client runtime.
+bounded parallel `HueService` pool (4 workers by default, up to 16, sharing a
+bounded command queue of 32 pending calls). Each worker owns its async Hue
+client runtime; independent tool calls and scheduler jobs may overlap while
+each composite write keeps its own sequential ordering, and shutdown drains
+and joins every worker.
 
 | Backend method | Behavior |
 | --- | --- |
@@ -359,8 +368,43 @@ thread with its own Tokio runtime. The listener opens the SSE stream, dispatches
 the listener disconnected and retry with the reconnect `RetryPolicy` (default 3
 attempts, 200 ms base delay, 2 s maximum). After a connected stream ends, the
 listener marks the store for reseed (`SeedStarted`) before reconnecting.
-`Harness::shutdown` cancels the listener, joins it, and shuts down the service
-thread; `Drop` performs the same cleanup on a best-effort basis.
+`Harness::shutdown` stops and joins the scheduler worker first, cancels and
+joins the listener, drains and joins the service pool, and drops the scheduler
+owner lock; `Drop` performs the same cleanup on a best-effort basis.
+
+## Scheduler store and worker
+
+The host resolves the durable scheduler store to
+`$XDG_DATA_HOME/hue-lights/scheduler.json`, falling back to
+`$HOME/.local/share/hue-lights/scheduler.json`; if neither variable is set,
+startup fails with a redacted `startup failed:` error before any seed or model
+request. `Harness::start` acquires the non-blocking exclusive owner lock
+(`scheduler.json.owner.lock`) before the seed, so only one harness process owns
+a scheduler store and a busy lock fails startup redacted. If recovery or any
+later startup step fails, the lock, listener, service pool, and store are
+released. `Harness::shutdown` stops and joins the scheduler worker before
+dropping the owner lock.
+
+When a scheduler store is configured, `Harness::start` also constructs
+`SchedulerControl` over the existing backend and wires it into
+`HueStoreBackend`, so `hue_set_at`, `hue_list_scheduled`, and
+`hue_cancel_scheduled` work through the `HueBackend` trait. It recovers overdue
+and interrupted jobs before starting one dedicated `hue-scheduler` worker
+thread off the libharness session thread. The worker drives the
+runtime-agnostic `hue_scheduler` engine through injected bridge-time,
+target-resolver, transition-tracker, observed-state, write-executor,
+clock, and sleeper adapters; bridge work is submitted through the parallel
+`HueService` pool and no scheduler store lock is held across bridge I/O. See
+`core/scheduler/README.md` for the scheduler model, store, control plane,
+engine, and injected host contracts.
+
+`HarnessOptions` exposes scheduler store, clock, sleeper, and scheduled-write
+executor setters for deterministic tests. Without a scheduler store, the
+control plane is absent and no scheduler worker starts.
+
+The host passes the scheduler store path and `SchedulerStore` from
+`core/harness/src/host/state_path.rs` and `host/mod.rs`; open, lock, recovery,
+and resolution failures all surface as redacted startup failures.
 
 ## Host command-line interface
 
@@ -480,7 +524,7 @@ build-info constants used by `--version`, and passes the path returned by
 `config_path`. The resolved path is reported as `configPath`; config contents
 are never included. `libharness` auto-registers the read-only `build_info` tool
 in the shared session, so the tool definitions sent to the model contain
-`build_info` in addition to the 27 `hue_tools` definitions, for 28 model tools. Its output is
+`build_info` in addition to the 30 `hue_tools` definitions, for 31 model tools. Its output is
 `{"version", "commit", "configPath", "libharness": {"version", "commit"}}`, and
 the tool description is `Return build and configuration information for this
 harness.` The tool takes an empty object and reports no secrets. Normal binary execution
@@ -540,4 +584,10 @@ pinned archive and verifies its version, commit, `libharness_session_run`, and
 - Read `as_of` is conservative: it is the oldest snapshot timestamp across the
   resource types read for the result, and for a filtered light list it covers
   all cached lights before filtering, so it can be older than the returned rows.
+- The scheduler store has one owning harness per user store; a second harness
+  fails startup while the owner lock is held.
+- Scheduled jobs fire only while a harness worker is running; an overdue time
+  job or anchored job is marked `missed` on recovery rather than fired late.
+  Pending jobs are capped at 32, delays at 24 hours, and terminal history at
+  100 jobs.
 - The `libharness` release pin targets `linux/aarch64` musl only.

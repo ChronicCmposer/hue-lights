@@ -154,6 +154,7 @@ rust_library(
     deps = [
         ":hue_harness_core",
         "//core/libhue:libhue",
+        "//core/scheduler:scheduler",
         "//core/tools:tools",
         "//third_party/serde_json:serde_json",
         "//third_party/tokio:tokio",
@@ -193,6 +194,7 @@ rust_test(
         ":hue_harness_core",
         ":hue_harness_host",
         "//core/libhue:libhue",
+        "//core/scheduler:scheduler",
         "//core/tools:tools",
         "//third_party/ring:ring",
         "//third_party/rustls:rustls",

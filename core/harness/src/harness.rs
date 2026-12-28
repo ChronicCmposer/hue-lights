@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use hue_scheduler::{
     BridgeTimeSource, EngineHost, ObservedStateReader, ScheduledWriteExecutor, SchedulerClock,
-    SchedulerControl, SchedulerEngine, SchedulerSleeper, SchedulerStore, TargetResolver,
-    TransitionTracker,
+    SchedulerControl, SchedulerEngine, SchedulerOwnerLock, SchedulerSleeper, SchedulerStore,
+    TargetResolver, TransitionTracker,
 };
 use hue_tools::HueBackend;
 use libhue::{BridgeEndpoint, BridgeTrustConfig, HueClient, HueClientOptions, HueError, RetryPolicy};
@@ -137,6 +137,7 @@ pub struct Harness {
     listener: Option<SseListenerHandle>,
     executor: ToolExecutor,
     scheduler_worker: Option<SchedulerWorker>,
+    scheduler_owner_lock: Option<SchedulerOwnerLock>,
 }
 
 impl Harness {
@@ -146,6 +147,18 @@ impl Harness {
             options.trust.clone(),
             options.client_options.clone(),
         )?);
+        let scheduler_owner_lock = match options.scheduler_store.as_ref() {
+            Some(store) => match store.acquire_owner_lock() {
+                Ok(lock) => Some(lock),
+                Err(error) => {
+                    let _ = service.shutdown();
+                    return Err(HueError::config(format!(
+                        "scheduler owner lock failed: {error}"
+                    )));
+                }
+            },
+            None => None,
+        };
         let effects = Arc::new(HueEffects::new(service.clone()));
         let call_metrics = Arc::new(CallMetricsState::default());
         let store = Store::with_effects_and_optional_logger(
@@ -272,6 +285,7 @@ impl Harness {
             listener: Some(listener),
             executor,
             scheduler_worker,
+            scheduler_owner_lock,
         })
     }
 
@@ -292,11 +306,13 @@ impl Harness {
             Some(mut worker) => worker.shutdown(),
             None => Ok(()),
         };
+        let owner_lock = self.scheduler_owner_lock.take();
         let listener_result = match self.listener.take() {
             Some(listener) => listener.shutdown(),
             None => Ok(()),
         };
         let service_result = self.service.shutdown();
+        drop(owner_lock);
         worker_result?;
         listener_result?;
         service_result?;
@@ -309,6 +325,7 @@ impl Drop for Harness {
         if let Some(mut worker) = self.scheduler_worker.take() {
             let _ = worker.shutdown();
         }
+        let _ = self.scheduler_owner_lock.take();
         if let Some(listener) = self.listener.take() {
             let _ = listener.shutdown();
         }

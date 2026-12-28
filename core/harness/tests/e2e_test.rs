@@ -5,7 +5,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use libhue::BridgeEndpoint;
 use rustls::ServerConfig;
@@ -21,7 +21,7 @@ const APP_KEY: &str = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEF";
 const MODEL_TOKEN: &str = "e2e-model-token-value";
 const SYSTEM_PROMPT: &str = "E2E_SYSTEM_PROMPT";
 
-const NEW_SCHEDULING_TOOL_NAMES: [&str; 16] = [
+const NEW_SCHEDULING_TOOL_NAMES: [&str; 19] = [
     "hue_list_smart_scenes",
     "hue_get_smart_scene",
     "hue_create_smart_scene",
@@ -38,10 +38,13 @@ const NEW_SCHEDULING_TOOL_NAMES: [&str; 16] = [
     "hue_delete_scene",
     "hue_list_resources",
     "hue_get_resource",
+    "hue_set_at",
+    "hue_list_scheduled",
+    "hue_cancel_scheduled",
 ];
 
 fn assert_model_tool_definitions(tools: &[Value]) {
-    assert_eq!(tools.len(), 28);
+    assert_eq!(tools.len(), 31);
     let find = |name: &str| -> &Value {
         tools
             .iter()
@@ -193,11 +196,16 @@ fn write_config(dir: &TempDir, base_url: &str) -> PathBuf {
     path
 }
 
-fn bridge_env<'a>(fingerprint: &'a str, log_path: &'a str) -> Vec<(&'a str, &'a str)> {
+fn bridge_env<'a>(
+    fingerprint: &'a str,
+    log_path: &'a str,
+    data_dir: &'a str,
+) -> Vec<(&'a str, &'a str)> {
     vec![
         ("HUE_BRIDGE_CERT_SHA256", fingerprint),
         ("HUE_APPLICATION_KEY", APP_KEY),
         ("HUE_STATE_LOG", log_path),
+        ("XDG_DATA_HOME", data_dir),
     ]
 }
 
@@ -753,14 +761,18 @@ async fn serve_connection(
             }
         });
         loop {
-            match events.recv().await {
-                Ok(StreamMessage::Data(chunk)) => {
+            match tokio::time::timeout(Duration::from_secs(1), events.recv()).await {
+                Ok(Ok(StreamMessage::Data(chunk))) => {
                     writer.write_all(chunk.as_bytes()).await?;
                     writer.flush().await?;
                 }
-                Ok(StreamMessage::Close)
-                | Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Ok(Ok(StreamMessage::Close))
+                | Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                Err(_) => {
+                    writer.write_all(b": keepalive\n\n").await?;
+                    writer.flush().await?;
+                }
             }
         }
         reader_task.abort();
@@ -854,9 +866,10 @@ async fn serve_connection(
         _ => (404, BridgeState::envelope(Vec::new())),
     };
     let response = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nDate: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         status,
         reason(status),
+        http_date_now(),
         response_body.len()
     );
     tls.write_all(response.as_bytes()).await?;
@@ -864,6 +877,47 @@ async fn serve_connection(
     tls.flush().await?;
     let _ = tls.shutdown().await;
     Ok(())
+}
+
+fn http_date_now() -> String {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let days = (seconds / 86_400) as i64;
+    let day_seconds = seconds % 86_400;
+    let hour = day_seconds / 3_600;
+    let minute = (day_seconds % 3_600) / 60;
+    let second = day_seconds % 60;
+    let shifted = days + 719_468;
+    let era = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    } / 146_097;
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year_base = year_of_era + era * 400;
+    let day_of_year =
+        day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    let year = if month <= 2 { year_base + 1 } else { year_base };
+    let weekdays = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    let weekday = weekdays[(days.rem_euclid(7)) as usize];
+    let months = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    format!(
+        "{weekday}, {day:02} {} {year:04} {hour:02}:{minute:02}:{second:02} GMT",
+        months[(month - 1) as usize]
+    )
 }
 
 fn bridge_json() -> Value {
@@ -1119,7 +1173,9 @@ fn one_shot_tool_roundtrip_mutates_light_and_consumes_results() {
     let config = write_config(&temp, model.base_url());
     let log_path = temp.path().join("state.jsonl");
     let log_text = log_path.to_string_lossy().into_owned();
-    let envs = bridge_env(&fingerprint, &log_text);
+    let data_dir = temp.path().join("xdg-data");
+    let data_text = data_dir.to_string_lossy().into_owned();
+    let envs = bridge_env(&fingerprint, &log_text, &data_text);
     let args = vec![
         "--config".to_owned(),
         config.display().to_string(),
@@ -1261,7 +1317,9 @@ fn one_shot_lists_scheduling_and_diagnostic_resources() {
     let config = write_config(&temp, model.base_url());
     let log_path = temp.path().join("state.jsonl");
     let log_text = log_path.to_string_lossy().into_owned();
-    let envs = bridge_env(&fingerprint, &log_text);
+    let data_dir = temp.path().join("xdg-data");
+    let data_text = data_dir.to_string_lossy().into_owned();
+    let envs = bridge_env(&fingerprint, &log_text, &data_text);
     let args = vec![
         "--config".to_owned(),
         config.display().to_string(),
@@ -1371,7 +1429,8 @@ fn build_info_reports_resolved_default_config_path() {
     let log_path = xdg.path().join("state.jsonl");
     let log_text = log_path.to_string_lossy().into_owned();
     let xdg_text = xdg.path().to_string_lossy().into_owned();
-    let mut envs = bridge_env(&fingerprint, &log_text);
+    let data_text = xdg.path().join("xdg-data").to_string_lossy().into_owned();
+    let mut envs = bridge_env(&fingerprint, &log_text, &data_text);
     envs.push(("XDG_CONFIG_HOME", &xdg_text));
     let args = vec![
         "--bridge".to_owned(),
@@ -1458,7 +1517,9 @@ fn repl_group_and_scene_operations_consume_tool_results() {
     let config = write_config(&temp, model.base_url());
     let log_path = temp.path().join("state.jsonl");
     let log_text = log_path.to_string_lossy().into_owned();
-    let envs = bridge_env(&fingerprint, &log_text);
+    let data_dir = temp.path().join("xdg-data");
+    let data_text = data_dir.to_string_lossy().into_owned();
+    let envs = bridge_env(&fingerprint, &log_text, &data_text);
     let args = vec![
         "--config".to_owned(),
         config.display().to_string(),
@@ -1622,7 +1683,9 @@ fn sse_updates_are_visible_to_tool_calls_without_live_fetch() {
     });
     let config = write_config(&temp, model.base_url());
     let log_text = log_path.to_string_lossy().into_owned();
-    let envs = bridge_env(&fingerprint, &log_text);
+    let data_dir = temp.path().join("xdg-data");
+    let data_text = data_dir.to_string_lossy().into_owned();
+    let envs = bridge_env(&fingerprint, &log_text, &data_text);
     let args = vec![
         "--config".to_owned(),
         config.display().to_string(),
@@ -1702,7 +1765,9 @@ fn live_fallback_fetches_when_event_stream_is_unavailable() {
     });
     let config = write_config(&temp, model.base_url());
     let log_text = log_path.to_string_lossy().into_owned();
-    let envs = bridge_env(&fingerprint, &log_text);
+    let data_dir = temp.path().join("xdg-data");
+    let data_text = data_dir.to_string_lossy().into_owned();
+    let envs = bridge_env(&fingerprint, &log_text, &data_text);
     let args = vec![
         "--config".to_owned(),
         config.display().to_string(),
@@ -1790,7 +1855,9 @@ fn mutation_failure_returns_error_envelope_and_preserves_cache() {
     let config = write_config(&temp, model.base_url());
     let log_path = temp.path().join("state.jsonl");
     let log_text = log_path.to_string_lossy().into_owned();
-    let envs = bridge_env(&fingerprint, &log_text);
+    let data_dir = temp.path().join("xdg-data");
+    let data_text = data_dir.to_string_lossy().into_owned();
+    let envs = bridge_env(&fingerprint, &log_text, &data_text);
     let args = vec![
         "--config".to_owned(),
         config.display().to_string(),
@@ -1873,7 +1940,9 @@ fn repl_missing_light_reports_not_found_and_continues() {
     let config = write_config(&temp, model.base_url());
     let log_path = temp.path().join("state.jsonl");
     let log_text = log_path.to_string_lossy().into_owned();
-    let envs = bridge_env(&fingerprint, &log_text);
+    let data_dir = temp.path().join("xdg-data");
+    let data_text = data_dir.to_string_lossy().into_owned();
+    let envs = bridge_env(&fingerprint, &log_text, &data_text);
     let args = vec![
         "--config".to_owned(),
         config.display().to_string(),
@@ -1937,5 +2006,175 @@ fn repl_missing_light_reports_not_found_and_continues() {
         failed["delta"]["fetches"]["light/light-missing"]["after"]["state"],
         "failed"
     );
+    assert_no_secrets(&output, &log_contents);
+}
+
+#[test]
+fn scheduled_tools_create_list_cancel_persist_and_never_fire() {
+    let temp = TempDir::new("scheduled-tools");
+    let fingerprint = cert_fingerprint(SERVER_CERT_DER);
+    let bridge = TestBridge::start(e2e_resources());
+    let log_path = temp.path().join("state.jsonl");
+    let log_text = log_path.to_string_lossy().into_owned();
+    let data_dir = temp.path().join("xdg-data");
+    let data_text = data_dir.to_string_lossy().into_owned();
+    let envs = bridge_env(&fingerprint, &log_text, &data_text);
+
+    let create_model = MockModel::start(|index, _| match index {
+        0 => ResponseSpec::sse(tool_call_events(&[(
+            "call-set-at",
+            "hue_set_at",
+            r#"{"targets":[{"target":{"id":"light-a"},"state":{"on":{"on":true},"dimming":{"brightness":65}}}],"delay_ms":3600000,"request_id":"req-e2e-schedule-1"}"#,
+        )])),
+        _ => ResponseSpec::sse(text_events("Scheduled.")),
+    });
+    let create_config = write_config(&temp, create_model.base_url());
+    let create_args = vec![
+        "--config".to_owned(),
+        create_config.display().to_string(),
+        "--bridge".to_owned(),
+        bridge.endpoint.to_string(),
+        "Turn on Alpha later".to_owned(),
+    ];
+    let output = run_binary(&create_args, None, &envs);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr_text(&output));
+    let create_stdout = stdout_text(&output);
+    assert!(create_stdout.contains("Scheduled."), "{create_stdout}");
+    assert!(create_stdout.contains("[hue_set_at]"), "{create_stdout}");
+    assert!(stderr_text(&output).is_empty(), "{}", stderr_text(&output));
+    let create_requests = create_model.requests();
+    assert_eq!(create_requests.len(), 2);
+    let first_messages = create_requests[0].messages();
+    let first_snapshot = first_messages[1]["content"]
+        .as_str()
+        .expect("snapshot");
+    assert!(first_snapshot.starts_with("Lights:\n"));
+    assert!(first_snapshot.contains("Alpha Lamp"));
+    assert!(first_snapshot.contains("\nGroups:\n"));
+    assert!(first_snapshot.contains("Living Room"));
+    assert!(!first_snapshot.contains("scheduler"));
+    let created_results = tool_envelopes(&create_requests[1]);
+    assert_eq!(created_results.len(), 1);
+    assert_eq!(created_results[0]["ok"], true);
+    let created = &created_results[0]["result"];
+    assert_eq!(created["created"], true);
+    assert_eq!(created["job_id"], "job-000000000001");
+    assert_eq!(created["request_id"], "req-e2e-schedule-1");
+    assert_eq!(created["status"], "pending");
+    assert_eq!(
+        created["trigger"],
+        json!({"type": "delay", "delay_ms": 3600000})
+    );
+    assert_eq!(created["bridge_time_zone"], "UTC");
+    assert_eq!(
+        created["scheduled_at_ms"].as_u64().expect("scheduled at")
+            - created["bridge_time_ms"].as_u64().expect("bridge time"),
+        3600000
+    );
+    assert_eq!(created["pre_state"]["light-a"]["on"]["on"], false);
+    assert_eq!(
+        bridge
+            .state
+            .count_requests("PUT", "/clip/v2/resource/light/light-a"),
+        0
+    );
+    let store_path = data_dir.join("hue-lights").join("scheduler.json");
+    let store_text = std::fs::read_to_string(&store_path).expect("scheduler store");
+    assert!(store_text.contains("req-e2e-schedule-1"), "{store_text}");
+    assert!(store_text.contains("job-000000000001"), "{store_text}");
+    assert!(
+        !store_text.contains(MODEL_TOKEN) && !store_text.contains(APP_KEY),
+        "{store_text}"
+    );
+
+    let list_model = MockModel::start(|index, _| match index {
+        0 => ResponseSpec::sse(tool_call_events(&[(
+            "call-list",
+            "hue_list_scheduled",
+            "{}",
+        )])),
+        1 => ResponseSpec::sse(tool_call_events(&[(
+            "call-cancel",
+            "hue_cancel_scheduled",
+            r#"{"job_id":"job-000000000001"}"#,
+        )])),
+        2 => ResponseSpec::sse(tool_call_events(&[(
+            "call-list-detail",
+            "hue_list_scheduled",
+            r#"{"detail":true}"#,
+        )])),
+        _ => ResponseSpec::sse(text_events("Cancelled.")),
+    });
+    let list_config = write_config(&temp, list_model.base_url());
+    let list_args = vec![
+        "--config".to_owned(),
+        list_config.display().to_string(),
+        "--bridge".to_owned(),
+        bridge.endpoint.to_string(),
+        "List and cancel".to_owned(),
+    ];
+    let output = run_binary(&list_args, None, &envs);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr_text(&output));
+    let list_stdout = stdout_text(&output);
+    assert!(list_stdout.contains("Cancelled."), "{list_stdout}");
+    assert!(list_stdout.contains("[hue_list_scheduled]"), "{list_stdout}");
+    assert!(list_stdout.contains("[hue_cancel_scheduled]"), "{list_stdout}");
+    assert!(stderr_text(&output).is_empty(), "{}", stderr_text(&output));
+    let requests = list_model.requests();
+    assert_eq!(requests.len(), 4);
+    let listed = tool_envelopes(&requests[1]);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["ok"], true);
+    assert_eq!(listed[0]["result"]["detail"], false);
+    let jobs = listed[0]["result"]["jobs"].as_array().expect("jobs");
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0]["job_id"], "job-000000000001");
+    assert_eq!(jobs[0]["request_id"], "req-e2e-schedule-1");
+    assert_eq!(jobs[0]["status"], "pending");
+
+    let cancelled_results = tool_envelopes(&requests[2]);
+    assert_eq!(cancelled_results.len(), 2);
+    let cancelled = cancelled_results.last().expect("cancel result");
+    assert_eq!(cancelled["ok"], true);
+    assert_eq!(cancelled["result"]["job_id"], "job-000000000001");
+    assert_eq!(
+        cancelled["result"]["cancelled_job_ids"],
+        json!(["job-000000000001"])
+    );
+    assert_eq!(cancelled["result"]["cascade_cancelled_ids"], json!([]));
+    assert_eq!(
+        cancelled["result"]["cancelled_jobs"][0]["status"],
+        "cancelled"
+    );
+
+    let detailed_results = tool_envelopes(&requests[3]);
+    assert_eq!(detailed_results.len(), 3);
+    let detailed = detailed_results.last().expect("detail result");
+    assert_eq!(detailed["ok"], true);
+    assert_eq!(detailed["result"]["detail"], true);
+    let detailed_jobs = detailed["result"]["jobs"]
+        .as_array()
+        .expect("detailed jobs");
+    assert_eq!(detailed_jobs.len(), 1);
+    assert_eq!(detailed_jobs[0]["job_id"], "job-000000000001");
+    assert_eq!(detailed_jobs[0]["status"], "cancelled");
+    assert!(detailed_jobs[0]["write_spec"].is_object());
+    assert!(detailed_jobs[0]["pre_state"].is_object());
+    assert_eq!(
+        bridge
+            .state
+            .requests()
+            .iter()
+            .filter(|request| request.method == "PUT")
+            .count(),
+        0
+    );
+    let store_text = std::fs::read_to_string(&store_path).expect("scheduler store");
+    assert!(store_text.contains("cancelled"), "{store_text}");
+    assert!(
+        !store_text.contains(MODEL_TOKEN) && !store_text.contains(APP_KEY),
+        "{store_text}"
+    );
+    let log_contents = std::fs::read_to_string(&log_path).expect("state log");
     assert_no_secrets(&output, &log_contents);
 }

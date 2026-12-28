@@ -26,7 +26,7 @@ const SERVER_KEY_PKCS8_DER: &[u8] = include_bytes!("fixtures/tls/localhost-key.p
 const APP_KEY: &str = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEF";
 const MODEL_TOKEN: &str = "binary-model-token";
 
-const NEW_SCHEDULING_TOOL_NAMES: [&str; 16] = [
+const NEW_SCHEDULING_TOOL_NAMES: [&str; 19] = [
     "hue_list_smart_scenes",
     "hue_get_smart_scene",
     "hue_create_smart_scene",
@@ -43,10 +43,13 @@ const NEW_SCHEDULING_TOOL_NAMES: [&str; 16] = [
     "hue_delete_scene",
     "hue_list_resources",
     "hue_get_resource",
+    "hue_set_at",
+    "hue_list_scheduled",
+    "hue_cancel_scheduled",
 ];
 
 fn assert_model_tool_definitions(tools: &[Value]) {
-    assert_eq!(tools.len(), 28);
+    assert_eq!(tools.len(), 31);
     let find = |name: &str| -> &Value {
         tools
             .iter()
@@ -645,12 +648,14 @@ fn write_binary_colored_config(dir: &TempDir, base_url: &str) -> PathBuf {
 fn binary_env<'a>(
     fingerprint: &'a str,
     log_path: &'a str,
+    data_dir: &'a str,
     home: Option<&'a str>,
 ) -> Vec<(&'a str, &'a str)> {
     let mut envs = vec![
         ("HUE_BRIDGE_CERT_SHA256", fingerprint),
         ("HUE_APPLICATION_KEY", APP_KEY),
         ("HUE_STATE_LOG", log_path),
+        ("XDG_DATA_HOME", data_dir),
     ];
     if let Some(home) = home {
         envs.push(("HOME", home));
@@ -745,7 +750,9 @@ fn binary_one_shot_and_repl_use_loopback_services_and_inject_snapshot() {
     let config = write_binary_config(&temp, &model.base_url);
     let log_path = temp.path().join("state.jsonl");
     let log_text = log_path.to_string_lossy().into_owned();
-    let envs = binary_env(&fingerprint, &log_text, None);
+    let data_dir = temp.path().join("xdg-data");
+    let data_text = data_dir.to_string_lossy().into_owned();
+    let envs = binary_env(&fingerprint, &log_text, &data_text, None);
     let base_args = vec![
         "--config".to_owned(),
         config.display().to_string(),
@@ -1047,7 +1054,9 @@ fn pty_default_binary_editor_modes_multiline_search_history_clear_exit() {
     let config = write_binary_colored_config(&temp, &model.base_url);
     let log_path = temp.path().join("state.jsonl");
     let log_text = log_path.to_string_lossy().into_owned();
-    let mut envs = binary_env(&fingerprint, &log_text, None);
+    let data_dir = temp.path().join("xdg-data");
+    let data_text = data_dir.to_string_lossy().into_owned();
+    let mut envs = binary_env(&fingerprint, &log_text, &data_text, None);
     envs.push(("TERM", "xterm-256color"));
     let args = vec![
         "--config".to_owned(),
@@ -1158,7 +1167,9 @@ fn pty_terminal_color_capability_failure_uses_shared_error() {
     let config = write_binary_colored_config(&temp, &model.base_url);
     let log_path = temp.path().join("state.jsonl");
     let log_text = log_path.to_string_lossy().into_owned();
-    let mut envs = binary_env(&fingerprint, &log_text, None);
+    let data_dir = temp.path().join("xdg-data");
+    let data_text = data_dir.to_string_lossy().into_owned();
+    let mut envs = binary_env(&fingerprint, &log_text, &data_text, None);
     envs.push(("TERM", "dumb"));
     let args = vec![
         "--config".to_owned(),
@@ -1189,7 +1200,9 @@ fn pty_single_sigint_shows_graceful_notice_and_restores_terminal() {
     let config = write_binary_config(&temp, &model.base_url);
     let log_path = temp.path().join("state.jsonl");
     let log_text = log_path.to_string_lossy().into_owned();
-    let mut envs = binary_env(&fingerprint, &log_text, None);
+    let data_dir = temp.path().join("xdg-data");
+    let data_text = data_dir.to_string_lossy().into_owned();
+    let mut envs = binary_env(&fingerprint, &log_text, &data_text, None);
     envs.push(("TERM", "xterm-256color"));
     let args = vec![
         "--config".to_owned(),
@@ -1234,7 +1247,9 @@ fn pty_forced_signal_exits_130_and_restores_terminal() {
     let config = write_binary_config(&temp, &model.base_url);
     let log_path = temp.path().join("state.jsonl");
     let log_text = log_path.to_string_lossy().into_owned();
-    let mut envs = binary_env(&fingerprint, &log_text, None);
+    let data_dir = temp.path().join("xdg-data");
+    let data_text = data_dir.to_string_lossy().into_owned();
+    let mut envs = binary_env(&fingerprint, &log_text, &data_text, None);
     envs.push(("TERM", "xterm-256color"));
     let args = vec![
         "--config".to_owned(),

@@ -9,9 +9,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use hue_harness_host::{
-    Command, HostStreams, METRICS_LOG_FILE, RunOptions, SharedWriter, STATE_LOG_ENV,
-    build_snapshot, parse_args, resolve_metrics_log_path, resolve_state_log_path, run_host,
+    Command, HostStreams, METRICS_LOG_FILE, RunOptions, SCHEDULER_FILE, SharedWriter,
+    STATE_LOG_ENV, build_snapshot, parse_args, resolve_metrics_log_path,
+    resolve_scheduler_store_path, resolve_state_log_path, run_host,
 };
+use hue_scheduler::SchedulerStore;
 use libhue::{
     BridgeEndpoint, GroupedLightResource, HueError, LightResource, RoomResource, ZoneResource,
     build_group_views,
@@ -62,7 +64,7 @@ impl Drop for TempDir {
     }
 }
 
-const NEW_SCHEDULING_TOOL_NAMES: [&str; 16] = [
+const NEW_SCHEDULING_TOOL_NAMES: [&str; 19] = [
     "hue_list_smart_scenes",
     "hue_get_smart_scene",
     "hue_create_smart_scene",
@@ -79,10 +81,13 @@ const NEW_SCHEDULING_TOOL_NAMES: [&str; 16] = [
     "hue_delete_scene",
     "hue_list_resources",
     "hue_get_resource",
+    "hue_set_at",
+    "hue_list_scheduled",
+    "hue_cancel_scheduled",
 ];
 
 fn assert_model_tool_definitions(tools: &[Value]) {
-    assert_eq!(tools.len(), 28);
+    assert_eq!(tools.len(), 31);
     let find = |name: &str| -> &Value {
         tools
             .iter()
@@ -274,10 +279,17 @@ fn default_spec<'a>(base_url: &'a str) -> ConfigSpec<'a> {
 fn host_env(log_path: &Path) -> impl Fn(&str) -> Option<String> + use<> {
     let fingerprint = cert_fingerprint(SERVER_CERT_DER);
     let log_text = log_path.to_string_lossy().into_owned();
+    let data_text = log_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("xdg-data")
+        .to_string_lossy()
+        .into_owned();
     let entries = vec![
         ("HUE_BRIDGE_CERT_SHA256", fingerprint),
         ("HUE_APPLICATION_KEY", APP_KEY.to_owned()),
         (STATE_LOG_ENV, log_text),
+        ("XDG_DATA_HOME", data_text),
     ];
     let map: BTreeMap<String, String> = entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
     move |name| map.get(name).cloned()
@@ -814,15 +826,18 @@ async fn serve_connection(
             }
         });
         loop {
-            match events.recv().await {
-                Ok(StreamMessage::Data(chunk)) => {
+            match tokio::time::timeout(Duration::from_secs(1), events.recv()).await {
+                Ok(Ok(StreamMessage::Data(chunk))) => {
                     writer.write_all(chunk.as_bytes()).await?;
                     writer.flush().await?;
                 }
-                Ok(StreamMessage::Close) | Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    break;
+                Ok(Ok(StreamMessage::Close))
+                | Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                Err(_) => {
+                    writer.write_all(b": keepalive\n\n").await?;
+                    writer.flush().await?;
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
             }
         }
         reader_task.abort();
@@ -1202,6 +1217,33 @@ fn state_log_path_resolution_prefers_override_then_xdg_then_home() {
 }
 
 #[test]
+fn scheduler_store_path_resolution_prefers_xdg_data_then_home() {
+    let none = env_lookup(&[]);
+    assert!(resolve_scheduler_store_path(&none).is_err());
+
+    let xdg = env_lookup(&[
+        ("XDG_DATA_HOME", "/xdg/data"),
+        ("HOME", "/home/user"),
+    ]);
+    assert_eq!(
+        resolve_scheduler_store_path(&xdg).expect("xdg"),
+        PathBuf::from("/xdg/data")
+            .join("hue-lights")
+            .join(SCHEDULER_FILE)
+    );
+
+    let home = env_lookup(&[("XDG_DATA_HOME", ""), ("HOME", "/home/user")]);
+    assert_eq!(
+        resolve_scheduler_store_path(&home).expect("home"),
+        PathBuf::from("/home/user")
+            .join(".local")
+            .join("share")
+            .join("hue-lights")
+            .join(SCHEDULER_FILE)
+    );
+}
+
+#[test]
 fn metrics_log_path_is_beside_resolved_state_log() {
     assert_eq!(
         resolve_metrics_log_path(Path::new("/var/log/custom.jsonl")),
@@ -1400,6 +1442,8 @@ fn bridge_override_env_and_discovery_resolution_and_fail_fast() {
     let bridge = TestBridge::start(snapshot_resources());
     let config = write_config(&temp, "config.json", &default_spec(model.base_url()));
     let log_path = temp.path().join("state.jsonl");
+    let data_root = temp.path().join("xdg-data");
+    let data_text = data_root.to_string_lossy().into_owned();
     let fingerprint = cert_fingerprint(SERVER_CERT_DER);
 
     let explicit_env = env_lookup(&[
@@ -1407,6 +1451,7 @@ fn bridge_override_env_and_discovery_resolution_and_fail_fast() {
         ("HUE_APPLICATION_KEY", APP_KEY),
         ("HUE_BRIDGE_HOST", "127.0.0.1:1"),
         (STATE_LOG_ENV, log_path.to_str().expect("path")),
+        ("XDG_DATA_HOME", &data_text),
     ]);
     let args = host_args(&config, &bridge, None);
     let (code, stdout, stderr) = run_capture(&args, "", &explicit_env, no_discovery);
@@ -1424,6 +1469,7 @@ fn bridge_override_env_and_discovery_resolution_and_fail_fast() {
         ("HUE_APPLICATION_KEY", APP_KEY),
         ("HUE_BRIDGE_HOST", &env_host),
         (STATE_LOG_ENV, log_path.to_str().expect("path")),
+        ("XDG_DATA_HOME", &data_text),
     ]);
     let args = vec![
         "--config".to_owned(),
@@ -1437,6 +1483,7 @@ fn bridge_override_env_and_discovery_resolution_and_fail_fast() {
         ("HUE_BRIDGE_CERT_SHA256", &fingerprint),
         ("HUE_APPLICATION_KEY", APP_KEY),
         (STATE_LOG_ENV, log_path.to_str().expect("path")),
+        ("XDG_DATA_HOME", &data_text),
     ]);
     let discovery_called = Arc::new(AtomicBool::new(false));
     let called_for_closure = discovery_called.clone();
@@ -1503,6 +1550,101 @@ fn unwritable_state_log_fails_startup_before_seed() {
     assert!(stderr.contains("state update log"));
     assert_eq!(bridge.state.count_requests("GET", "/clip/v2/resource"), 0);
     assert_eq!(model.request_count(), 0);
+}
+
+#[test]
+fn missing_scheduler_data_directory_fails_startup_before_seed() {
+    let temp = TempDir::new("missing-scheduler-data");
+    let model = MockOpenAi::start(|_, _| ResponseSpec::sse(text_events("unused", "stop")));
+    let bridge = TestBridge::start(snapshot_resources());
+    let config = write_config(&temp, "config.json", &default_spec(model.base_url()));
+    let log_path = temp.path().join("state.jsonl");
+    let fingerprint = cert_fingerprint(SERVER_CERT_DER);
+    let env = env_lookup(&[
+        ("HUE_BRIDGE_CERT_SHA256", &fingerprint),
+        ("HUE_APPLICATION_KEY", APP_KEY),
+        (STATE_LOG_ENV, log_path.to_str().expect("path")),
+    ]);
+    let args = host_args(&config, &bridge, Some("hello"));
+    let (code, stdout, stderr) = run_capture(&args, "", &env, no_discovery);
+    assert_eq!(code, 1);
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("startup failed"), "{stderr}");
+    assert!(stderr.contains("scheduler store path"), "{stderr}");
+    assert_no_secret("stderr", &stderr, MODEL_TOKEN);
+    assert_no_secret("stderr", &stderr, APP_KEY);
+    assert_eq!(bridge.state.count_requests("GET", "/clip/v2/resource"), 0);
+    assert_eq!(model.request_count(), 0);
+}
+
+#[test]
+fn scheduler_owner_lock_busy_fails_startup_before_seed() {
+    let temp = TempDir::new("scheduler-owner-busy");
+    let model = MockOpenAi::start(|_, _| ResponseSpec::sse(text_events("unused", "stop")));
+    let bridge = TestBridge::start(snapshot_resources());
+    let config = write_config(&temp, "config.json", &default_spec(model.base_url()));
+    let log_path = temp.path().join("state.jsonl");
+    let data_root = temp.path().join("xdg-data");
+    let data_text = data_root.to_string_lossy().into_owned();
+    let fingerprint = cert_fingerprint(SERVER_CERT_DER);
+    let env = env_lookup(&[
+        ("HUE_BRIDGE_CERT_SHA256", &fingerprint),
+        ("HUE_APPLICATION_KEY", APP_KEY),
+        (STATE_LOG_ENV, log_path.to_str().expect("path")),
+        ("XDG_DATA_HOME", &data_text),
+    ]);
+    let scheduler_path = data_root.join("hue-lights").join(SCHEDULER_FILE);
+    let store = SchedulerStore::new(scheduler_path);
+    let _owner = store.acquire_owner_lock().expect("owner lock");
+    let args = host_args(&config, &bridge, Some("hello"));
+    let (code, stdout, stderr) = run_capture(&args, "", &env, no_discovery);
+    assert_eq!(code, 1);
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("startup failed"), "{stderr}");
+    assert!(stderr.contains("owner lock"), "{stderr}");
+    assert_no_secret("stderr", &stderr, MODEL_TOKEN);
+    assert_no_secret("stderr", &stderr, APP_KEY);
+    assert_eq!(bridge.state.count_requests("GET", "/clip/v2/resource"), 0);
+    assert_eq!(model.request_count(), 0);
+}
+
+#[test]
+fn scheduler_startup_failure_releases_owner_lock() {
+    let temp = TempDir::new("scheduler-startup-failure");
+    let model = MockOpenAi::start(|_, _| ResponseSpec::sse(text_events("unused", "stop")));
+    let bridge = TestBridge::start(snapshot_resources());
+    let config = write_config(&temp, "config.json", &default_spec(model.base_url()));
+    let log_path = temp.path().join("state.jsonl");
+    let data_root = temp.path().join("xdg-data");
+    let data_text = data_root.to_string_lossy().into_owned();
+    let fingerprint = cert_fingerprint(SERVER_CERT_DER);
+    let env = env_lookup(&[
+        ("HUE_BRIDGE_CERT_SHA256", &fingerprint),
+        ("HUE_APPLICATION_KEY", APP_KEY),
+        (STATE_LOG_ENV, log_path.to_str().expect("path")),
+        ("XDG_DATA_HOME", &data_text),
+    ]);
+    let scheduler_path = data_root.join("hue-lights").join(SCHEDULER_FILE);
+    std::fs::create_dir_all(scheduler_path.parent().expect("scheduler parent"))
+        .expect("scheduler dir");
+    std::fs::write(&scheduler_path, "{not json").expect("write corrupt scheduler store");
+    let args = host_args(&config, &bridge, Some("hello"));
+    let (code, stdout, stderr) = run_capture(&args, "", &env, no_discovery);
+    assert_eq!(code, 1);
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("startup failed"), "{stderr}");
+    assert!(stderr.contains("scheduler recovery failed"), "{stderr}");
+    assert_no_secret("stderr", &stderr, MODEL_TOKEN);
+    assert_no_secret("stderr", &stderr, APP_KEY);
+    assert_eq!(model.request_count(), 0);
+
+    std::fs::remove_file(&scheduler_path).expect("remove corrupt scheduler store");
+    let (code, stdout, stderr) = run_capture(&args, "", &env, no_discovery);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("unused"), "{stdout}");
+    assert_no_secret("stderr", &stderr, MODEL_TOKEN);
+    assert_no_secret("stderr", &stderr, APP_KEY);
+    assert_eq!(model.request_count(), 1);
 }
 
 #[test]
@@ -1650,10 +1792,13 @@ fn state_log_uses_xdg_state_home_and_home_defaults() {
 
     let xdg_root = temp.path().join("xdg");
     let xdg_text = xdg_root.to_string_lossy().into_owned();
+    let data_root = temp.path().join("xdg-data");
+    let data_text = data_root.to_string_lossy().into_owned();
     let xdg_env = env_lookup(&[
         ("HUE_BRIDGE_CERT_SHA256", &fingerprint),
         ("HUE_APPLICATION_KEY", APP_KEY),
         ("XDG_STATE_HOME", &xdg_text),
+        ("XDG_DATA_HOME", &data_text),
     ]);
     let args = host_args(&config, &bridge, None);
     let (code, _stdout, stderr) = run_capture(&args, "", &xdg_env, no_discovery);

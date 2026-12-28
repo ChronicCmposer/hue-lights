@@ -1,6 +1,6 @@
 # core/tools
 
-`hue_tools` defines the 27 Hue model tools, their strict JSON Schemas and
+`hue_tools` defines the 30 Hue model tools, their strict JSON Schemas and
 handlers, and the `HueBackend` trait they call. It depends on `libhue` for
 resource and state types and does not depend on the host's state store. A host
 implements `HueBackend` over its own cache, live client, and error mapping.
@@ -10,19 +10,19 @@ implements `HueBackend` over its own cache, live client, and error mapping.
 | Item | Role |
 | --- | --- |
 | `Freshness` | Per-resource read freshness carrying `source`, `as_of`, and `stale` |
-| `HueBackend`, `HueResult`, `HueWriteResult` | Object-safe synchronous backend trait implemented by the host, plus the write result type with status, reason, pre/expected/post state, changed fields, affected/skipped light IDs, and `written_at` |
+| `HueBackend`, `HueResult`, `HueWriteResult` | Object-safe synchronous backend trait implemented by the host, plus the write result type with status, reason, pre/expected/post state, changed fields, affected/skipped light IDs, and `written_at`; the trait also exposes `create_scheduled`, `list_scheduled`, and `cancel_scheduled` |
 | `Verification`, `VerificationAttempt` | Per-write confirmation polling control (`poll_ms`, `max_ms`, with a flat 5000 ms default independent of transition duration) and one observed cache snapshot at each poll |
 | `WriteStatus`, `WriteReason` | Stable per-target write outcomes (`applied_verified`, `applied_unverified`, `partial`, `rejected`, `transport_error`) and reason codes (`confirmed`, `no_state_echo`, `verification_disabled`, `http_error`, `transport_error`) |
 | `SceneRecallResult`, `SceneLightResult` | Event-confirmed scene recall result with per-light verification, status, reason, observations, errors, and diagnostics |
 | `HueReadResult`, `HueReadSource` | Read value plus freshness metadata: `source` (`cache` or `live`) and `as_of` snapshot timestamp |
 | `TargetKind`, `TargetSelector`, `TargetWrite`, `TargetState`, `TargetWriteResult`, `WritePath` | Composite write inputs and per-target results for `set_targets` and `adjust_brightness`; results expose `skipped()` |
 | `BrightnessAdjustment` | Relative brightness input for `adjust_brightness`: `Factor(f64)` or `Delta(f64)` |
-| `tool_definitions()` | Returns the 27 `ToolDefinition` values in tool-table order |
+| `tool_definitions()` | Returns the 30 `ToolDefinition` values in tool-table order |
 | `ToolDefinition` | `name()`, `description()`, `parameters()`, `to_json()` for OpenAI-style function definitions |
 | `execute_tool(backend, name, arguments)` | Runs one tool with a parsed JSON value |
 | `execute_tool_json(backend, name, arguments_json)` | Runs one tool from a JSON string; empty input means `{}` |
 | `ToolOutcome` | `content()` JSON envelope and `is_error()` flag |
-| Schema constants | `BRIDGE_INFO_TOOL`, `LIST_LIGHTS_TOOL`, `GET_LIGHT_TOOL`, `SET_LIGHT_TOOL`, `LIST_GROUPS_TOOL`, `GET_GROUP_TOOL`, `SET_GROUP_TOOL`, `LIST_SCENES_TOOL`, `RECALL_SCENE_TOOL`, `LIST_SMART_SCENES_TOOL`, `GET_SMART_SCENE_TOOL`, `CREATE_SMART_SCENE_TOOL`, `UPDATE_SMART_SCENE_TOOL`, `DELETE_SMART_SCENE_TOOL`, `LIST_BEHAVIOR_SCRIPTS_TOOL`, `GET_BEHAVIOR_SCRIPT_TOOL`, `LIST_BEHAVIOR_INSTANCES_TOOL`, `GET_BEHAVIOR_INSTANCE_TOOL`, `CREATE_BEHAVIOR_INSTANCE_TOOL`, `UPDATE_BEHAVIOR_INSTANCE_TOOL`, `DELETE_BEHAVIOR_INSTANCE_TOOL`, `CREATE_SCENE_TOOL`, `DELETE_SCENE_TOOL`, `LIST_RESOURCES_TOOL`, `GET_RESOURCE_TOOL`, `HUE_SET_TOOL`, `HUE_ADJUST_TOOL`, `MAX_SET_TARGETS` |
+| Schema constants | `BRIDGE_INFO_TOOL`, `LIST_LIGHTS_TOOL`, `GET_LIGHT_TOOL`, `SET_LIGHT_TOOL`, `LIST_GROUPS_TOOL`, `GET_GROUP_TOOL`, `SET_GROUP_TOOL`, `LIST_SCENES_TOOL`, `RECALL_SCENE_TOOL`, `LIST_SMART_SCENES_TOOL`, `GET_SMART_SCENE_TOOL`, `CREATE_SMART_SCENE_TOOL`, `UPDATE_SMART_SCENE_TOOL`, `DELETE_SMART_SCENE_TOOL`, `LIST_BEHAVIOR_SCRIPTS_TOOL`, `GET_BEHAVIOR_SCRIPT_TOOL`, `LIST_BEHAVIOR_INSTANCES_TOOL`, `GET_BEHAVIOR_INSTANCE_TOOL`, `CREATE_BEHAVIOR_INSTANCE_TOOL`, `UPDATE_BEHAVIOR_INSTANCE_TOOL`, `DELETE_BEHAVIOR_INSTANCE_TOOL`, `CREATE_SCENE_TOOL`, `DELETE_SCENE_TOOL`, `LIST_RESOURCES_TOOL`, `GET_RESOURCE_TOOL`, `HUE_SET_TOOL`, `HUE_ADJUST_TOOL`, `HUE_SET_AT_TOOL`, `HUE_LIST_SCHEDULED_TOOL`, `HUE_CANCEL_SCHEDULED_TOOL`, `MAX_SET_TARGETS` |
 
 `read_tools` re-exports `execute_tool`, `execute_tool_json`, and `ToolOutcome`
 for callers that used the earlier module path. `mutation_tools`, `read_tools`,
@@ -161,6 +161,9 @@ arguments JSON returns the `validation` message `arguments must be valid JSON`.
 | `hue_get_resource` | `{"type": ...allowlist..., "id": string, "fresh"?: boolean, "max_age_ms"?: integer}` | `{"resource": EventResource, "source", "as_of"}` | Gets one read-only diagnostic resource by type and ID |
 | `hue_set` | `{"targets": [{"target": TargetSelector, "state": LightState}], "duration"?: integer, "request_id"?: string, "verify"?: boolean | VerifyWindow}` | `{"results": [{"resource_id", "resource_type", "path", "state", "verified", "observed"}]}` | Resolves targets, applies the group policy, and writes one or more targets |
 | `hue_adjust` | `{"targets": [TargetSelector], "factor"?: number, "brightness_delta"?: number, "duration"?: integer, "include_off"?: boolean, "request_id"?: string, "verify"?: boolean | VerifyWindow}` | `{"results": [AdjustResult]}` | Adjusts each resolved light's brightness relative to its confirmed cached brightness |
+| `hue_set_at` | `{"targets": [...], "duration"?: integer, "run_at"?: string, "delay_ms"?: integer, "after_transition_of"?: [string], "after_job"?: string, "on_drift"?: "abort" | "proceed", "include_off"?: boolean, "drift_tolerance"?: object, "request_id": string}` | `{"created", "job_id", "request_id", "status", "trigger", ...job detail, "bridge_time_ms", "bridge_time", "bridge_time_zone"}` | Schedules a Hue write for an absolute time, relative delay, tracked transition end, or predecessor job |
+| `hue_list_scheduled` | `{"detail"?: boolean}` | `{"detail", "jobs": [...], "bridge_time_ms", "bridge_time", "bridge_time_zone"}` | Lists scheduled jobs as compact summaries or detailed views |
+| `hue_cancel_scheduled` | `{"job_id": string}` | `{"job_id", "cancelled_job_ids", "cascade_cancelled_ids", "cancelled_jobs", "bridge_time_ms", "bridge_time", "bridge_time_zone"}` | Cancels a pending scheduled job and its pending dependents |
 
 The list tools return compact rows when `detail` is absent or `false`, and the
 original full resource shape when `detail` is `true`. The get tools always
@@ -225,6 +228,64 @@ results instead of `state`. Confirmed light and group state writes report
 `verified: true`, `status: "applied_verified"`, and the fresh `observed` state
 alongside `state`; accepted-but-unverified writes report `verified: false`,
 `status: "applied_unverified"`, and `diagnostics` with `ok: true`.
+
+### Scheduled writes
+
+`hue_set_at` schedules a Hue write without contacting the bridge until the
+trigger fires. It reuses `hue_set` target, target-state, and duration
+validation: one to `MAX_SET_TARGETS` (32) targets, target selectors by ID or
+case-insensitive exact name with optional kind, `duration` defaulting to 0 ms,
+and no `duration` together with `state.dynamics`. `request_id` is required and
+is 1 to 128 characters of letters, digits, underscore, or hyphen; a duplicate
+`request_id` returns the existing job with `created: false`, including across
+restarts.
+
+Exactly one trigger field is required:
+
+- `run_at`: ISO-8601 UTC or explicit-offset timestamp; it must not be in the
+  past and must be at most 24 hours ahead.
+- `delay_ms`: relative delay in milliseconds, at most 24 hours.
+- `after_transition_of`: non-empty unique list of up to 32 light IDs; creation
+  is fail-closed and rejects the request without creating a job unless at
+  least one listed light has an active harness-tracked transition with a known
+  expected end state.
+- `after_job`: one existing older predecessor job ID; self, unknown IDs,
+  cycles, and terminal failed, cancelled, missed, or state-drift-aborted
+  predecessors are rejected, while a fired predecessor is accepted.
+
+`on_drift` defaults to `"abort"` and accepts `"proceed"`; `include_off`
+defaults to `false` so off lights are skipped unless requested; optional
+`drift_tolerance` accepts numeric `brightness`, `mirek`, and `xy` tolerances
+within their bounded ranges. Successful creation returns the job detail plus
+`created`, `bridge_time_ms`, `bridge_time`, and `bridge_time_zone`. Job detail
+adds `write_spec`, `pre_state`, and any stored `drift_tolerance`,
+`anchor_expected_state`, `anchor_expected_end_at`, and `terminal_result` to the
+summary fields. Absolute times use the bridge's HTTP `Date` header as the UTC
+clock authority, and responses report UTC instants plus the bridge time-zone
+identifier.
+
+`hue_list_scheduled` returns all jobs oldest-first as compact summaries
+(`job_id`, `request_id`, `status`, `trigger`, timestamps, drift options,
+`include_off`, and `target_count`) or, with `detail: true`, full job detail
+views. `hue_cancel_scheduled` cancels one pending job by `job_id` and cascades
+cancellation to its pending `after_job` dependents; terminal jobs fail with
+`not_pending`, and unknown IDs fail with `not_found`. Its result lists
+`cancelled_job_ids`, `cascade_cancelled_ids`, and `cancelled_jobs` with status
+and completion time, plus the bridge time fields.
+
+Scheduled jobs are bounded to 32 pending jobs and the latest 100 terminal jobs.
+Status is `pending` while waiting, `dispatching` only during an in-flight
+attempt, and terminal `fired` (including an all-skipped job with zero bridge
+writes), `failed` after three total attempts within 30 seconds, or
+`aborted_state_drift`, `cancelled`, or `missed`. Fire-time drift aborts with
+zero writes by default; off lights are skipped unless `include_off` is true.
+A pending time job or anchored job whose expected completion passed while no
+harness was running is reported `missed` on recovery rather than fired late.
+A predecessor failure, rejection, drift abort, or cancellation fails closed by
+cancelling its pending `after_job` dependents; there is no `run_anyway`
+override. Scheduled control failures use the tool error envelope with
+categories `validation`, `not_found`, `not_pending`, `host`, or `store`, and
+`hue_set_at` echoes its `request_id` on failure.
 
 ### Scheduling and diagnostic tools
 
