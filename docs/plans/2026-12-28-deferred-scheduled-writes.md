@@ -1,6 +1,6 @@
 ---
 status: in-progress
-phase: 1
+phase: 0
 updated: 2026-12-28
 ---
 
@@ -16,6 +16,19 @@ multi-piece transition without blocking a turn open. The finished work has these
 - `hue_set_at` accepts exactly one trigger: absolute `run_at`, relative `delay_ms`,
   `after_transition_of` for harness-tracked active transitions, or `after_job` with one
   predecessor job ID.
+- The scheduler is a standalone `core/scheduler` package (`hue_scheduler`) containing the
+  durable model, store, validation, control plane, and runtime-agnostic engine. Host
+  boundaries are dependency-injected: bridge time/zone, target resolution and baseline
+  capture, observed-state reads, scheduled write execution, clock/sleeper, and notification
+  intake. `core/tools` owns tool schemas, parsing, and JSON formatting; `core/harness`
+  implements the Hue host and worker lifecycle. Scheduler code does not depend on
+  `core/tools` or `core/harness`.
+- Scheduler execution is independent of the libharness session thread. The harness drives
+  the scheduler engine on its own worker thread or bounded thread pool, and the scheduler
+  engine remains runtime-agnostic so tests can drive it synchronously with fakes.
+- `HueService` uses a bounded parallel worker pool, with a separate client/runtime per
+  worker and a shared bounded command queue. Independent bridge calls from tools and the
+  scheduler can overlap, while each composite write keeps its own sequential ordering.
 - Jobs persist in `$XDG_DATA_HOME/hue-lights/scheduler.json` (fallback
   `~/.local/share/hue-lights/scheduler.json`) with a lock file, so pending work survives a
   harness restart. A job whose fire time passes while no harness is running becomes `missed`.
@@ -50,7 +63,7 @@ responsibilities are complete:
    including contract compatibility, error and secret handling, bounded state and buffers,
    comment-free sources, ownership and modes (`999:992`, directories `0770`, files `0660`),
    and no host tools in Bazel actions.
-4. **Classify and log defects** in the phase defect log. Use IDs `P<phase>-NN` for phases 1-9.
+4. **Classify and log defects** in the phase defect log. Use IDs `P<phase>-NN` for phases 1-13.
    Record an entry for every defect and write `No defects found.` when none are found. Each
    entry states severity (`Critical`, `High`, `Medium`, `Low`, or `Info`), category, status
    (`open`, `fixed`, `deferred`, or `blocked`), evidence, description, and resolution or next
@@ -61,15 +74,15 @@ Defect logs, appended to and never rewritten:
 
 - Repository log: `/root/dev/hue-lights/docs/defects/2026-12-26-hue-lights.md`
 - Run-local mirror: `/root/dev/hue-lights/.ralph/20261228T043658Z-deferred-scheduled-writes/defects.md`
-- For Phases P6 and P7, also append the harness-repo entries to
+- For Phases P10 and P11, also append the harness-repo entries to
   `/root/dev/harness/docs/defects/2026-12-26-libharness.md`.
 
 Git and repository rules:
 
 - Commit locally in hue-lights at the end of each phase after review and defect logging.
-- For Phases P6 and P7, commit locally in `/root/dev/harness` as required by that phase.
+- For Phases P10 and P11, commit locally in `/root/dev/harness` as required by that phase.
 - Do not push, tag, publish, or deploy in hue-lights in any phase. The libharness release in
-  Phase P7 is the sole pre-approved release action in this plan.
+  Phase P11 is the sole pre-approved release action in this plan.
 - Never force-push and never rewrite existing history or reuse a published tag.
 - Do not add a `WORKSPACE` file. Run no host `tar`, `unzip`, `patch`, `curl`, compiler, or
   package manager from Bazel actions.
@@ -83,7 +96,8 @@ Git and repository rules:
 
 ## Context and Decisions
 
-Settled by design grilling on 2026-12-28 (Q1-Q19), then confirmed by the user.
+Settled by design grilling on 2026-12-28 (Q1-Q19), then confirmed by the user. Architecture
+direction added by the user on 2026-12-28.
 
 | Decision | Rationale | Source |
 |----------|-----------|--------|
@@ -103,259 +117,344 @@ Settled by design grilling on 2026-12-28 (Q1-Q19), then confirmed by the user.
 | Notifications: durable inbox, stable IDs and metadata, drained one per idle turn, oldest first, synthetic event not user instruction | OpenCode v2.6.7 durable inbox model; lets the model report completion without a user ping | Q14, Q17 |
 | Libharness idle-message hook, new libharness release, and hue-lights pin update are pre-approved as part of this plan | User delegated release approval to the agreed plan, with no separate approval date needed | Q19 |
 | OpenCode v2.6.7 reference: durable records + session inbox with stable synthetic IDs and wake-up state; no general automation engine copied | Keep scope to Hue scheduled writes and idle delivery | Research 2026-12-28 |
+| Scheduler is a standalone `core/scheduler` package (`hue_scheduler`) with injected host boundaries; tools adapt schema/JSON only and harness implements the Hue host and lifecycle | Keeps scheduler domain independent of presentation and transport, avoids a tools dependency inversion, and lets a harness worker or thread pool drive it off the main session thread | User direction 2026-12-28 |
+| `HueService` becomes a bounded parallel worker pool with a client/runtime per worker and a shared bounded queue; independent callers overlap while one composite write stays ordered | Removes the single bridge-thread bottleneck for concurrent tool and scheduler calls while bounding concurrency and preserving per-operation ordering | User direction 2026-12-28 |
 
 ## Acceptance Tests
 
 | Acceptance test | Phase |
 |-----------------|-------|
-| 1. Two-piece 2.5 h ramp can be composed: piece 1 accepted with 4.5M ms, piece 2 scheduled with `after_transition_of` for the four lights and returns immediately with a `job_id` and expected times | P2 schema/control plane, P4 anchor, P5 hosted e2e |
-| 2. `after_job` waits for predecessor success plus transition completion; predecessor failure/cancel/drift cascades cancellation to dependents | P4 |
-| 3. A due time job fires once, records pre-state/write result, and persists `fired`; no turn is blocked while it waits | P2, P3 |
-| 4. Drift before fire aborts by default with per-light diff; `on_drift: "proceed"` writes; off lights are skipped unless `include_off`; tolerance accepts bounded differences | P3 |
-| 5. Bridge failure retries 3 times within 30 seconds, then marks `failed`; restart after a due time marks `missed`; interrupted dispatch does not duplicate a write | P3 |
-| 6. Pending cap, 24 h limit, past `run_at` rejection, `request_id` idempotency across restart, 100-terminal retention, and recursive cancel all hold | P1-P2, P4 |
-| 7. Terminal job writes one durable notification with a stable ID; idle session drains one synthetic message per model turn, oldest first, and acknowledges it after a successful turn | P3, P6-P8 |
-| 8. libharness delivers an idle notification from both injected and process/TTY input paths without waiting for a user line; one-shot mode does not interrupt | P6 |
-| 9. libharness release and hue-lights pin update verify with matching archive/header/binary hashes and the hue harness links the new hook | P7-P8 |
-| 10. Hermetic deterministic two-piece ramp at compressed times verifies linear progression and drift abort instead of a second ramp | P3-P4, P8; optional opt-in live version is not in the default gate |
+| 1. Two-piece 2.5 h ramp can be composed: piece 1 accepted with 4.5M ms, piece 2 scheduled with `after_transition_of` for the four lights and returns immediately with a `job_id` and expected times | P4 schema/control plane, P7 anchor creation, P9 hosted e2e |
+| 2. `after_job` waits for predecessor success plus transition completion; predecessor failure/cancel/drift cascades cancellation to dependents | P7-P8 |
+| 3. A due time job fires once, records pre-state/write result, and persists `fired`; no turn is blocked while it waits | P4, P5-P6 |
+| 4. Drift before fire aborts by default with per-light diff; `on_drift: "proceed"` writes; off lights are skipped unless `include_off`; tolerance accepts bounded differences | P5-P6 |
+| 5. Bridge failure retries 3 times within 30 seconds, then marks `failed`; restart after a due time marks `missed`; interrupted dispatch does not duplicate a write | P5-P6 |
+| 6. Pending cap, 24 h limit, past `run_at` rejection, `request_id` idempotency across restart, 100-terminal retention, and recursive cancel all hold | P3-P4, P7-P8 |
+| 7. Terminal job writes one durable notification with a stable ID; idle session drains one synthetic message per model turn, oldest first, and acknowledges it after a successful turn | P5, P10-P12 |
+| 8. libharness delivers an idle notification from both injected and process/TTY input paths without waiting for a user line; one-shot mode does not interrupt | P10 |
+| 9. libharness release and hue-lights pin update verify with matching archive/header/binary hashes and the hue harness links the new hook | P11-P12 |
+| 10. Hermetic deterministic two-piece ramp at compressed times verifies linear progression and drift abort instead of a second ramp | P5-P6, P8-P9, P12; optional opt-in live version is not in the default gate |
+| 11. Scheduler model/store/control/engine live in `core/scheduler`; scheduler depends only on `libhue` and primitives; tools and harness invoke it through injected host contracts; no scheduler logic lives in tools | P1, P3-P4, P6 |
+| 12. Bounded parallel bridge pool overlaps independent calls, preserves per-write ordering, enforces its queue bound, isolates job panics, and joins all workers on shutdown | P2, P6, P9 |
 
 ## Phases
 
-### Phase P1: Scheduler model, durable store, and validation foundations
+### Phase P1: Extract scheduler library, DI contracts, and package boundaries
 
-- [x] P1.1 Add a scheduler module under `core/harness/src/` (registered in
-  `core/harness/BUILD.bazel`) with versioned durable types for jobs, triggers, baselines,
-  terminal results, and notifications. Define terminal statuses `fired`, `failed`,
-  `aborted_state_drift`, `cancelled`, and `missed`, plus pending/dispatching internal states.
-  Store stable job IDs, `request_id`, timestamps, target specs, validated write spec, trigger
-  data, captured pre-state, optional anchor expected state/end time, and terminal result.
-- [x] P1.2 Implement validation helpers for exactly one trigger, at most 32 pending jobs, a
-  24-hour maximum future time, no past `run_at`, duration `0..=MAX_TRANSITION_DURATION_MS`,
-  non-empty unique targets, bounded `drift_tolerance` values, and non-empty job/request IDs.
-  Implement deterministic ID generation that never reuses IDs after restart.
-- [x] P1.3 Implement the durable JSON store at the injected path (host resolves
-  `$XDG_DATA_HOME/hue-lights/scheduler.json`, fallback
-  `~/.local/share/hue-lights/scheduler.json`): create directories, bounded file read, schema
-  version check, atomic temp-file write and rename, fsync where available, short store lock
-  around read-modify-write, retention of the latest 100 terminal jobs and 100 delivered
-  notifications, and `request_id` idempotency across retained jobs. Add the scheduler-owner
-  lock file contract and never hold a lock across bridge I/O.
-- [x] P1.4 Add pure tests (new `//core/harness:scheduler_test`) for model parsing/validation,
-  trigger exclusivity, retention eviction, idempotency after reload, atomic write and corrupt
-  file handling, lock contention, bounded notification history, and encoded/decoded JSON
-  shapes.
-- [x] P1.5 Verify:
-  `bazel build //core/harness:harness_lib //core/harness:scheduler_test --jobs=1` and
-  `bazel test //core/harness:scheduler_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
-- [x] P1.6 Review and log defects (`P1-NN` or `No defects found.`); commit locally.
+- [ ] P1.1 Create the standalone `core/scheduler` Bazel package with
+  `//core/scheduler:scheduler` (crate `hue_scheduler`) and `//core/scheduler:scheduler_test`.
+  Move the existing scheduler model/store/validation code and tests from `core/harness` into
+  the new package. Remove the scheduler module, BUILD entries, and re-exports from
+  `core/harness`. Scheduler dependencies are limited to `//core/libhue:libhue` and primitives
+  such as serde, serde_json, and libc; it must not depend on `core/tools` or `core/harness`.
+  Replace scheduler use of `hue_tools::MAX_SET_TARGETS` with a scheduler-owned constant so no
+  tools type leaks across the boundary.
+- [ ] P1.2 Define the scheduler-owned dependency-injection contracts in `core/scheduler`
+  (modules or traits are the implementer's choice): bridge time/time-zone source, target
+  resolution and baseline capture, observed-state reads, scheduled write execution with
+  verification/transition result, clock/sleeper seams, and notification intake. Cross-thread
+  host dependencies are `Send + Sync`. Keep the contract minimal for Phases P3-P6 and
+  P10-P12; extend it additively in later phases. Fakes belong in tests, not production deps.
+- [ ] P1.3 Keep the moved model/store behavior and tests intact under `hue_scheduler`, adding
+  package-boundary tests or checks that assert the scheduler does not refer to
+  `core/tools` or `core/harness` types. Preserve the existing store file shape, lock rules,
+  retention, and validation semantics.
+- [ ] P1.4 Verify:
+  `bazel build //core/scheduler:scheduler //core/scheduler:scheduler_test //core/harness:harness_lib //core/tools:tools --jobs=1` and
+  `bazel test //core/scheduler:scheduler_test //core/harness:backend_test //core/harness:store_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
+- [ ] P1.5 Review and log defects (`P1-NN` or `No defects found.`); commit locally.
 
-### Phase P2: Tool schemas, backend control plane, and job list/cancel
+### Phase P2: Parallel bridge worker pool
 
-- [ ] P2.1 Add schemas and constants in `core/tools/src/schema.rs` for `hue_set_at`,
+- [ ] P2.1 Convert `HueService` from one worker thread to a bounded worker pool (initially 4
+  workers, configurable for tests) with one `HueClient` and Tokio runtime per worker and a
+  shared bounded command queue. Keep the synchronous caller API, per-job panic isolation, and
+  deterministic startup/drop behavior. Shutdown stops accepting work and joins every worker;
+  construction fails cleanly if a worker cannot start.
+- [ ] P2.2 Preserve ordering rules: independent callers may execute bridge calls concurrently,
+  while a single caller's sequential method calls and a composite write's internal steps
+  remain ordered. Ensure queue saturation applies backpressure without spawning unbounded
+  threads. If a test seam is needed, keep it internal to the service module and hermetic.
+- [ ] P2.3 Add `//core/harness:service_test` coverage using committed loopback TLS fixtures or
+  an equivalent hermetic server: two blocked requests overlap, sequential calls stay ordered,
+  queue bound is enforced, panics are isolated, and shutdown joins all workers.
+- [ ] P2.4 Verify:
+  `bazel build //core/harness:harness_lib //core/harness:service_test --jobs=1` and
+  `bazel test //core/harness:service_test //core/harness:backend_test //core/harness:store_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
+- [ ] P2.5 Review and log defects (`P2-NN` or `No defects found.`); commit locally.
+
+### Phase P3: Scheduler control-plane library
+
+- [ ] P3.1 Add scheduler-owned request/result/error contracts and UTC timestamp helpers in
+  `core/scheduler` for scheduled-write create, list, and cancel: targets, state, triggers,
+  `on_drift`, `include_off`, `drift_tolerance`, `request_id`, compact/detail job views, UTC
+  times with bridge time zone, and cancellation results. Reject unsupported anchor creation
+  cleanly until Phase P7. No tools or harness types appear in these contracts.
+- [ ] P3.2 Implement the scheduler control plane in `hue_scheduler` using the injected store
+  and host contracts: idempotent `request_id` lookup across retained jobs, bridge-time source,
+  target resolution and baseline capture through the host, creation bounds and validation,
+  time-trigger persistence, compact/detail listing, and pending-only cancellation with
+  recursive `after_job` cascade. Hold the store lock only around short read-modify-write
+  windows, never across host or bridge work.
+- [ ] P3.3 Add deterministic `scheduler_test` coverage with fake host/store dependencies for
+  validation errors, time create/list/cancel, idempotent create after reload, pending cap,
+  24-hour bound, past `run_at` rejection, cancel cascade, non-pending cancel rejection, and
+  unsupported anchor rejection.
+- [ ] P3.4 Verify:
+  `bazel build //core/scheduler:scheduler //core/scheduler:scheduler_test --jobs=1` and
+  `bazel test //core/scheduler:scheduler_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
+- [ ] P3.5 Review and log defects (`P3-NN` or `No defects found.`); commit locally.
+
+### Phase P4: Tools and harness control-plane integration
+
+- [ ] P4.1 Add schemas and constants in `core/tools/src/schema.rs` for `hue_set_at`,
   `hue_list_scheduled`, and `hue_cancel_scheduled`. `hue_set_at` reuses `hue_set` target/state
   validation, `MAX_SET_TARGETS`, and the duration maximum; it requires exactly one of `run_at`,
   `delay_ms`, `after_transition_of`, or `after_job`, and accepts `on_drift`, `include_off`,
   `drift_tolerance`, and `request_id`. `hue_list_scheduled` uses the existing compact/detail
   list convention; `hue_cancel_scheduled` requires a job ID.
-- [ ] P2.2 Extend `HueBackend` and add typed requests/results in `core/tools/src/backend.rs` and
-  a new tools handler module (for example `core/tools/src/schedule_tools.rs`) for schedule
-  create, list, and cancel. Implement argument parsing, validation errors with stable category
-  `validation`, request-id propagation, and result JSON including `job_id`, trigger, captured
-  pre-state, scheduled/expected times, and cascade-cancelled IDs.
-- [ ] P2.3 Implement the control plane in `core/harness/src/backend.rs` using the P1 store:
-  resolve targets through the existing `hue_set` target resolution, capture current observed
-  baseline state, enforce all creation bounds, persist time-trigger jobs, list compact/detail
-  rows, cancel pending jobs only, and recursively cancel `after_job` dependents. Anchor
-  creation validation and evaluation remains in Phase P4; reject unsupported anchor creation
-  cleanly until then.
-- [ ] P2.4 Add tests in `core/tools/tests/mutation_tools_test.rs` (or a new schedule tools
-  test) and `core/harness/tests/scheduler_test.rs` for schema shape, validation errors,
-  time-trigger create/list/cancel, idempotent create, pending cap, 24 h bound, past `run_at`,
-  cancel cascade, and non-pending cancel rejection.
-- [ ] P2.5 Verify:
-  `bazel build //core/tools:tools //core/harness:harness_lib --jobs=1` and
-  `bazel test //core/tools:mutation_tools_test //core/harness:scheduler_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P2.6 Review and log defects; commit locally.
+- [ ] P4.2 Make `core/tools` depend on `//core/scheduler:scheduler`. Add a tools handler module
+  (for example `core/tools/src/schedule_tools.rs`) that parses arguments into scheduler-owned
+  request types and formats scheduler results as tool JSON. Extend `HueBackend` with typed
+  scheduler methods using scheduler contracts. Tools own no scheduling, storage, time, or
+  validation logic beyond tool-argument parsing; validation failures use category
+  `validation`. Result JSON includes `job_id`, trigger, captured pre-state, scheduled and
+  expected times, and cascade-cancelled IDs.
+- [ ] P4.3 In `core/harness`, implement a `SchedulerHost` adapter over the existing store,
+  service, target planning/resolution, and baseline capture; wire an injectable scheduler
+  store into `HueStoreBackend`/harness. Implement the `HueBackend` scheduler methods as thin
+  delegations to `SchedulerControl`. Anchor creation remains rejected cleanly until Phase P7.
+- [ ] P4.4 Add tests in `core/tools/tests/mutation_tools_test.rs` (or a new schedule tools
+  test) for schema shape, argument errors, result JSON, and request-id forwarding; add
+  harness backend tests for adapter create/list/cancel, target resolution, baseline capture,
+  and unsupported anchor errors. Keep tools tests free of harness code.
+- [ ] P4.5 Verify:
+  `bazel build //core/scheduler:scheduler //core/tools:tools //core/harness:harness_lib --jobs=1` and
+  `bazel test //core/tools:mutation_tools_test //core/scheduler:scheduler_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
+- [ ] P4.6 Review and log defects (`P4-NN` or `No defects found.`); commit locally.
 
-### Phase P3: Background scheduler engine for due time jobs
+### Phase P5: Time-triggered scheduler engine
 
-- [ ] P3.1 Add an injectable scheduler clock and bounded wait seam in
-  `core/harness/src/scheduler` and start one background worker from `Harness::start` when a
-  scheduler store is configured. The worker wakes for the next due job, never holds a lock
-  across bridge calls, and stops/joins cleanly from `Harness::shutdown`. Add `HarnessOptions`
-  setters for the store path and test clock/sleeper.
-- [ ] P3.2 Implement due-job dispatch: claim a due job as `dispatching` under the store lock,
-  read current observed target state with a bounded live refresh when needed, compare against
-  the creation baseline (default abort on drift; `proceed` override; tolerance), skip off
-  targets unless `include_off`, and call the existing target write path with default
-  verification semantics. A job with all targets skipped ends `fired` with every target
-  recorded skipped and no write.
-- [ ] P3.3 Persist per-target pre-state, post-state, changed fields, diagnostics, verification,
-  written/confirmed times, and resulting transition timing. Retry a failed write up to 3
-  attempts within 30 seconds with bounded backoff, then mark `failed`; bounded retry uses the
-  same idempotent state write and never duplicates a successful transition record.
-- [ ] P3.4 Add durable dispatch recovery: on startup mark pending time jobs whose fire time is
-  past as `missed`, and mark persisted `dispatching` jobs interrupted by a crash as `missed`
-  rather than firing a duplicate write. Admit one stable-ID notification for every terminal
-  outcome (`fired`, `failed`, `aborted_state_drift`, `missed`) in the same store transaction.
-- [ ] P3.5 Add deterministic tests with fake clock and mock backend for due firing, no-blocking
-  scheduling, drift abort/proceed/tolerance, off skip, all-skipped result, retry success and
-  exhaustion, missed-on-restart, interrupted dispatch, notification admission, and clean
-  shutdown. Use the existing `DEFAULT_VERIFY_MAX_MS` semantics and assert zero bridge writes
-  for aborted/drift/skipped cases.
-- [ ] P3.6 Verify:
-  `bazel build //core/harness:harness_lib //core/harness:scheduler_test --jobs=1` and
-  `bazel test //core/harness:scheduler_test //core/harness:backend_test //core/harness:store_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P3.7 Review and log defects; commit locally.
+- [ ] P5.1 Extend the scheduler host contracts for engine execution: read current observed
+  target state with a bounded refresh request, execute a scheduled target write with default
+  verification and transition timing, and admit one notification per terminal result in the
+  same store transaction. Add injectable clock and sleeper seams and a runtime-agnostic engine
+  API that can be driven synchronously or by a harness-owned worker; scheduler code creates
+  no threads and never holds a store lock across host calls.
+- [ ] P5.2 Implement time-trigger due-job lifecycle in `hue_scheduler`: choose the next due
+  time job, atomically claim it as `dispatching` under the store lock, evaluate drift at fire
+  time against the creation baseline (default abort, `proceed` override, optional tolerance),
+  skip off lights unless `include_off`, record every-skipped jobs as `fired` without a
+  write, call the host write path, persist per-target pre/post state, changed fields,
+  diagnostics, verification, timing, retries, and terminal status. Retry a failed write up to
+  3 attempts within 30 seconds using the injected clock/sleeper, then mark `failed`.
+- [ ] P5.3 Implement durable recovery: pending time jobs whose fire time passed while down
+  become `missed`; persisted `dispatching` jobs interrupted by a crash become `missed` rather
+  than firing a duplicate write. Admit one stable-ID notification for every terminal outcome
+  (`fired`, `failed`, `aborted_state_drift`, `missed`) in the same store transaction.
+- [ ] P5.4 Add deterministic fake-host/clock/sleeper tests for due firing once, non-blocking
+  readiness API, drift abort/proceed/tolerance, off skip, all-skipped result, retry success
+  and exhaustion within 30 seconds, missed-on-restart, interrupted dispatch, notification
+  admission, and zero bridge writes for aborted/skipped cases.
+- [ ] P5.5 Verify:
+  `bazel build //core/scheduler:scheduler //core/scheduler:scheduler_test --jobs=1` and
+  `bazel test //core/scheduler:scheduler_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
+- [ ] P5.6 Review and log defects (`P5-NN` or `No defects found.`); commit locally.
 
-### Phase P4: Transition and predecessor anchored jobs
+### Phase P6: Harness scheduler worker and execution adapter
 
-- [ ] P4.1 Extend tracked transition records in `core/harness/src/backend.rs` to carry optional
-  expected end-state snapshots per affected light for writes whose target is known. Pass
-  expected state through all supported write paths (direct light writes, grouped writes that
-  expand to member lights, target sets, and scene recall where the target is known); leave
-  unknown targets as unknown rather than guessing.
-- [ ] P4.2 Implement `after_transition_of` creation validation: require at least one listed
-  light to have an active harness-recorded transition with a known target, record each light's
-  expected completion state (or creation-time baseline when not transitioning), persist the
-  anchor metadata and expected end time from bridge timing, and reject no-tracked-transition
-  requests without creating a job.
-- [ ] P4.3 Implement `after_job` creation validation and chain rules: exactly one existing
-  predecessor ID, no self/unknown ID, no cycle (new job only points to an older job), reject a
-  terminal failed/cancelled/missed predecessor, and persist dependency metadata. The worker
-  fires a dependent only after the predecessor is `fired` and its written transition has
-  finished; non-`fired` terminal predecessors recursively cancel pending dependents.
-- [ ] P4.4 Implement anchor evaluation in the scheduler worker: trigger `after_transition_of`
-  when every listed anchored light no longer reports `dynamics.status == "transitioning"`,
-  and fire `after_job` when predecessor completion plus transition end is observed. Use
-  bridge dynamics and bounded live reads; on startup, anchored jobs whose expected completion
-  time passed while down become `missed`; dependency failures cascade `cancelled`.
-- [ ] P4.5 Add deterministic tests for both anchors, expected baseline drift, predecessor
-  success/failure/cancel/drift cascades, pending-only cancellation, cycle/unknown predecessor
-  rejection, missed anchored jobs after restart, and the compressed two-piece ramp test.
-- [ ] P4.6 Verify:
-  `bazel build //core/harness:harness_lib //core/harness:scheduler_test --jobs=1` and
-  `bazel test //core/harness:scheduler_test //core/harness:backend_test //core/tools:mutation_tools_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P4.7 Review and log defects; commit locally.
+- [ ] P6.1 Implement the harness engine host adapter: bridge UTC/time-zone source using the
+  Hue client HTTP `Date` header, current observed target reads with bounded freshness,
+  scheduled target write execution through the existing write path with default verification
+  and transition recording, and error mapping to scheduler host errors. Add the bridge date
+  support in `core/libhue/src/client.rs` and `HueService` if not already present.
+- [ ] P6.2 Start the scheduler engine worker from `Harness::start` when a scheduler store is
+  configured. The worker runs off the libharness session thread (one dedicated worker or a
+  bounded pool behind the injected executor boundary), wakes for the next due job through the
+  clock/sleeper seam, never holds a store lock across bridge calls, and stops and joins
+  cleanly from `Harness::shutdown` and `Drop`. Add `HarnessOptions` setters for the store,
+  test clock/sleeper, and executor; the worker submits bridge work through the parallel
+  `HueService` pool.
+- [ ] P6.3 Add harness integration tests with a loopback bridge or injected deterministic
+  backend for due firing once, persisted terminal/notification records, non-blocking start,
+  clean shutdown/join, no worker when the store is absent, and bridge pool concurrency from
+  the worker plus a tool-style caller.
+- [ ] P6.4 Verify:
+  `bazel build //core/harness:harness_lib --jobs=1` and
+  `bazel test //core/scheduler:scheduler_test //core/harness:backend_test //core/harness:store_test //core/harness:service_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
+- [ ] P6.5 Review and log defects (`P6-NN` or `No defects found.`); commit locally.
 
-### Phase P5: Host data-path wiring, tool counts, e2e coverage, and docs
+### Phase P7: Anchor creation and transition tracking
 
-- [ ] P5.1 Add the data-directory resolver in `core/harness/src/host/state_path.rs`
+- [ ] P7.1 Extend tracked transition records in `core/harness/src/backend.rs` to carry
+  optional expected end-state snapshots per affected light for writes whose target is known.
+  Pass expected state through direct light writes, grouped writes that expand to member
+  lights, target sets, and scene recall where the target is known; leave unknown targets as
+  unknown rather than guessing. Expose a read-only host query for a light's tracked
+  transition and expected completion state.
+- [ ] P7.2 Implement scheduler control-plane anchor creation: `after_transition_of` requires
+  at least one listed light to have an active harness-recorded transition with a known target,
+  records each light's expected completion state (or creation-time baseline when not
+  transitioning), persists anchor metadata and expected end time from bridge timing, and
+  rejects no-tracked-transition requests without creating a job. `after_job` takes exactly
+  one existing predecessor ID, rejects self/unknown IDs, cycles (new job only points to an
+  older job), and terminal failed/cancelled/missed predecessors, and persists dependency
+  metadata.
+- [ ] P7.3 Add scheduler fake-host tests and harness backend tests for transition expected
+  state propagation through each write path, anchor metadata persistence, anchor creation
+  rejection cases, predecessor validation, pending-only cancellation, and cycle/unknown
+  predecessor rejection. Firing behavior remains Phase P8.
+- [ ] P7.4 Verify:
+  `bazel build //core/scheduler:scheduler //core/harness:harness_lib --jobs=1` and
+  `bazel test //core/scheduler:scheduler_test //core/harness:backend_test //core/tools:mutation_tools_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
+- [ ] P7.5 Review and log defects (`P7-NN` or `No defects found.`); commit locally.
+
+### Phase P8: Anchor firing and fail-closed cascades
+
+- [ ] P8.1 Implement anchor evaluation in the scheduler engine: trigger `after_transition_of`
+  when every listed anchored light no longer reports `dynamics.status == "transitioning"` via
+  bounded live observed-state reads; fire `after_job` only when the predecessor is `fired`
+  and its written transition has ended; use bridge timing and injected clock/sleeper.
+- [ ] P8.2 Implement anchor recovery and cascade rules: on startup, anchored jobs whose
+  expected completion time passed while down become `missed`; persisted `dispatching` jobs
+  become `missed` without duplicate writes; a terminal failed/cancelled/missed/drift-aborted
+  predecessor recursively cancels pending dependents; cancellation is pending-only and there
+  is no `run_anyway` override.
+- [ ] P8.3 Add deterministic scheduler tests and harness backend tests for both anchors,
+  expected-baseline drift, predecessor success/failure/cancel/drift cascades, missed anchored
+  jobs after restart, interrupted dispatch, compressed two-piece ramp linear progression, and
+  no second write after drift or cancellation.
+- [ ] P8.4 Verify:
+  `bazel build //core/scheduler:scheduler //core/harness:harness_lib --jobs=1` and
+  `bazel test //core/scheduler:scheduler_test //core/harness:backend_test //core/tools:mutation_tools_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
+- [ ] P8.5 Review and log defects (`P8-NN` or `No defects found.`); commit locally.
+
+### Phase P9: Host data-path wiring, tool counts, e2e coverage, and docs
+
+- [ ] P9.1 Add the data-directory resolver in `core/harness/src/host/state_path.rs`
   (`$XDG_DATA_HOME/hue-lights/scheduler.json`, fallback
   `$HOME/.local/share/hue-lights/scheduler.json`, explicit error if neither is set). Pass the
-  path and store setup into `HarnessOptions` from `host/mod.rs`; report open/lock failures as
-  redacted `startup failed:` errors. Ensure the worker and owner lock stop in `Harness::shutdown`
-  and no secret appears in store errors.
-- [ ] P5.2 Update `core/harness/tests/host_test.rs`, `host_binary_test.rs`, and `e2e_test.rs`
+  path and store/worker setup into `HarnessOptions` from `host/mod.rs`; report open/lock
+  failures as redacted `startup failed:` errors. Ensure the worker and owner lock stop on
+  startup failure and in `Harness::shutdown`; no secret appears in store errors.
+- [ ] P9.2 Update `core/harness/tests/host_test.rs`, `host_binary_test.rs`, and `e2e_test.rs`
   tool-count and name assertions from 28 to 31 model tools. Add hermetic e2e coverage using a
   temporary `XDG_DATA_HOME` and loopback bridge for `hue_set_at` create/list/cancel, store
   persistence, future-time cancellation without firing, and the unchanged lights-and-groups
   startup snapshot.
-- [ ] P5.3 Update `core/tools/README.md` and `core/harness/README.md` for the three tools,
-  trigger forms, store path/locking, caps/retention, drift/off/retry/missed semantics, bridge
-  time authority, and list/detail behavior. Keep notification-delivery docs for Phase P8.
-- [ ] P5.4 Verify:
+- [ ] P9.3 Add `core/scheduler/README.md` documenting the standalone package, dependency
+  injection boundary, thread-pool/worker independence, store path/locking, validation,
+  caps/retention, drift/off/retry/missed semantics, and bridge time authority. Update
+  `core/tools/README.md` and `core/harness/README.md` for the three tools, trigger forms,
+  scheduler adapter, parallel bridge worker pool, and list/detail behavior. Keep
+  notification-delivery docs for Phase P12.
+- [ ] P9.4 Verify:
   `bazel build //core/... --jobs=1` and
-  `bazel test //core/harness:host_test //core/harness:host_binary_test //core/harness:e2e_test //core/harness:scheduler_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P5.5 Review and log defects; commit locally.
+  `bazel test //core/scheduler:scheduler_test //core/harness:host_test //core/harness:host_binary_test //core/harness:e2e_test //core/harness:backend_test //core/harness:service_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
+- [ ] P9.5 Review and log defects (`P9-NN` or `No defects found.`); commit locally.
 
-### Phase P6: libharness generic idle external-message hook
+### Phase P10: libharness generic idle external-message hook
 
-- [ ] P6.1 In `/root/dev/harness`, add a trailing optional external-message callback pair to
+- [ ] P10.1 In `/root/dev/harness`, add a trailing optional external-message callback pair to
   the public session ABI in `core/framework/include/libharness.h` and
   `core/framework/src/c_api.rs`: fetch the next pending frame and acknowledge delivery for a
   stable message ID. Define a bounded JSON frame shape containing a non-empty ID, source,
   synthetic kind, text, and metadata; reject malformed frames with a clear error. Keep the
   existing fields and `build_info_json`/`config_path` trailing ABI compatible.
-- [ ] P6.2 Thread idle-message polling through the shared session runtime (`session.rs`,
+- [ ] P10.2 Thread idle-message polling through the shared session runtime (`session.rs`,
   `input.rs`, `editor.rs`): poll before prompting and at the existing ~100 ms input waits for
   TTY editor and non-TTY/injected paths without requiring a user line; deliver one synthetic
   message per new model turn, oldest first from the host source; do not poll during an active
   turn; do not drain in one-shot mode. On successful turn completion call the acknowledge
   callback; on cancelled/failed turn leave the message pending for retry.
-- [ ] P6.3 Represent the synthetic message distinctly in history/prompt rendering (additive
+- [ ] P10.3 Represent the synthetic message distinctly in history/prompt rendering (additive
   origin/kind metadata and an explicit synthetic event label in the rendered prompt, not a
   normal user instruction), redact configured secrets before exposing content, and keep
   existing user/assistant/tool rendering unchanged. Document the hook contract in
   `core/framework/libharness/README.md` and `core/framework/README.md`.
-- [ ] P6.4 Add tests in `core/framework/tests/c_api_test.rs`, `session_test.rs`, `input_test.rs`,
+- [ ] P10.4 Add tests in `core/framework/tests/c_api_test.rs`, `session_test.rs`, `input_test.rs`,
   and `editor_test.rs` for callback validation, idle delivery in injected and editor poll
   paths, one-per-turn ordering, metadata/label rendering, ack only on success, pending retry
   after failure, shutdown behavior, one-shot non-drain, and secret redaction.
-- [ ] P6.5 Verify in `/root/dev/harness`:
+- [ ] P10.5 Verify in `/root/dev/harness`:
   `bazel build //core/framework/... --jobs=1` and
   `bazel test //core/framework:c_api_test //core/framework:session_test //core/framework:input_test //core/framework:editor_test //core/framework:build_info_test --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P6.6 Review and log defects in the hue-lights and harness defect logs; commit locally in
-  `/root/dev/harness`.
+- [ ] P10.6 Review and log defects (`P10-NN` or `No defects found.`) in the hue-lights and
+  harness defect logs; commit locally in `/root/dev/harness`.
 
-### Phase P7: libharness release and hue-lights pin update
+### Phase P11: libharness release and hue-lights pin update
 
-- [ ] P7.1 In `/root/dev/harness`, follow the harness release workflow: finish the committed
+- [ ] P11.1 In `/root/dev/harness`, follow the harness release workflow: finish the committed
   libharness change on clean `main` synced to all remotes, bootstrap `workspace_status` if
   needed, run `bazel run //:bump_version -- patch` to create the next annotated patch tag
   (expected next after `v0.3.32`; never reuse a published tag), then
   `bazel build --config=release --jobs=1 //:harness_opencode_arm64_deployment //:libharness_linux_aarch64_musl`
   and `bazel run --config=release --jobs=1 //:publish`.
-- [ ] P7.2 Create/upload the matching GitHub release asset for the libharness archive under the
-  pre-approved release decision, record the asset URL, size, SHA-256, archive header/binary
+- [ ] P11.2 Create/upload the matching GitHub release asset for the libharness archive under
+  the pre-approved release decision, record the asset URL, size, SHA-256, archive header/binary
   hashes, tag, and tag commit in the harness README/AGENTS and defect log. Verify the archive
   is stripped, contains the new header declarations/symbols, and matches the published
   digest. Do not touch prior tags or assets.
-- [ ] P7.3 In hue-lights, update `third_party/libharness/pin.json` to the new version, URL,
+- [ ] P11.3 In hue-lights, update `third_party/libharness/pin.json` to the new version, URL,
   asset name, and archive/binary/header SHA-256 values; update
   `third_party/README.md`, `AGENTS.md`, and `tools/smoke/libharness_smoke_test.rs` for the new
   version, commit, and new link symbol. Run the pin overlay/verification and smoke tests.
-- [ ] P7.4 Verify in hue-lights:
+- [ ] P11.4 Verify in hue-lights:
   `bazel build --workspace_status_command=/bin/true //third_party/workspace-tools:workspace_status --jobs=1` and
   `bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test //tools/smoke:libharness_smoke_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P7.5 Review and log defects in the hue-lights and harness defect logs; commit locally in
-  hue-lights (no hue-lights push, tag, or release).
+- [ ] P11.5 Review and log defects (`P11-NN` or `No defects found.`) in the hue-lights and
+  harness defect logs; commit locally in hue-lights (no hue-lights push, tag, or release).
 
-### Phase P8: Scheduler notification delivery through the libharness hook
+### Phase P12: Scheduler notification delivery through the libharness hook
 
-- [ ] P8.1 Mirror the new libharness session-option callback fields in
+- [ ] P12.1 Mirror the new libharness session-option callback fields in
   `core/harness/src/host/ffi.rs` and `core/harness/src/host/mod.rs`. Have the host feed the
   scheduler durable inbox's oldest pending notification as a synthetic frame, acknowledge only
   after a successful turn, keep failed notifications pending for retry, and redact secrets in
   both frame content and metadata.
-- [ ] P8.2 Format scheduler terminal notifications with stable IDs and metadata (job ID, status,
-  trigger/anchor, scheduled and completed UTC times, bridge time zone, per-target result
-  summary, skipped/drift details, diagnostics) and persisted result references. Ensure one
-  notification per terminal job, no duplicates after restart, and no normal-user wording.
-- [ ] P8.3 Add host/e2e coverage with injected IO and the real harness binary using temporary
+- [ ] P12.2 Format scheduler terminal notifications with stable IDs and metadata (job ID,
+  status, trigger/anchor, scheduled and completed UTC times, bridge time zone, per-target
+  result summary, skipped/drift details, diagnostics) and persisted result references. Ensure
+  one notification per terminal job, no duplicates after restart, and no normal-user wording.
+- [ ] P12.3 Add host/e2e coverage with injected IO and the real harness binary using temporary
   data directories and loopback model fixtures: preloaded pending notification drains at idle,
   becomes a synthetic turn, acknowledges and disappears; a second pending item drains on the
   next idle turn; failed turn leaves it pending; `hue_list_scheduled` still shows terminal
   jobs; no notification interrupts an active turn.
-- [ ] P8.4 Update `core/harness/README.md` and any relevant hue-lights docs for the notification
+- [ ] P12.4 Update `core/harness/README.md` and any relevant hue-lights docs for the notification
   contract, durable inbox path, synthetic message labeling, idle-only/REPL-only behavior, and
   ack/retry semantics.
-- [ ] P8.5 Verify:
+- [ ] P12.5 Verify:
   `bazel build //core/harness/... --jobs=1` and
-  `bazel test //core/harness:host_test //core/harness:host_binary_test //core/harness:e2e_test //core/harness:scheduler_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P8.6 Review and log defects; commit locally.
+  `bazel test //core/harness:host_test //core/harness:host_binary_test //core/harness:e2e_test //core/scheduler:scheduler_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
+- [ ] P12.6 Review and log defects (`P12-NN` or `No defects found.`); commit locally.
 
-### Phase P9: Final verification and defect audit
+### Phase P13: Final verification and defect audit
 
-- [ ] P9.1 Run the full hue-lights gate:
+- [ ] P13.1 Run the full hue-lights gate:
   `bazel build //... --jobs=1`,
   `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors`,
   and `bazel run //tools:verify --jobs=1`.
-- [ ] P9.2 Run the full harness-repo gate in `/root/dev/harness`:
+- [ ] P13.2 Run the full harness-repo gate in `/root/dev/harness`:
   `bazel build //... --jobs=1`,
   `bazel test //third_party/... //core/... //tools/... //deploy/... //plugins/... --jobs=1 --nocache_test_results --test_output=errors`,
   and `bazel run //tools:verify --jobs=1`.
-- [ ] P9.3 Audit the complete plan diff across both repositories for the acceptance tests,
-  ownership/modes (`999:992`, directories `0770`, files `0660`), comment-free sources, no host
-  tools in Bazel actions, README/AGENTS accuracy, synchronized run-local and repository plan
-  copies, clean `git diff --check`, release provenance, and no open `Critical` or `High`
-  defect.
-- [ ] P9.4 Mark this plan complete (`status: complete`, phase 9) in both copies, log defects
-  (`P9-NN` or `No defects found.`), and commit locally. No hue-lights push, tag, publish, or
+- [ ] P13.3 Audit the complete plan diff across both repositories for the acceptance tests,
+  scheduler package boundaries and injected host seams, no scheduler logic in tools, parallel
+  bridge pool ordering/shutdown, ownership/modes (`999:992`, directories `0770`, files
+  `0660`), comment-free sources, no host tools in Bazel actions, README/AGENTS accuracy,
+  synchronized run-local and repository plan copies, clean `git diff --check`, release
+  provenance, and no open `Critical` or `High` defect.
+- [ ] P13.4 Mark this plan complete (`status: complete`, phase 13) in both copies, log defects
+  (`P13-NN` or `No defects found.`), and commit locally. No hue-lights push, tag, publish, or
   deploy.
 
 ## Notes
 
 - 2026-12-28: Plan created after design grilling Q1-Q19. No implementation phase has started.
-
-- 2026-12-28: Phase P1 complete (P1.1-P1.6). Verification: `bazel build //core/harness:harness_lib //core/harness:scheduler_test --jobs=1` passed; `bazel test //core/harness:scheduler_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 3/3. Review found no code defects (no P1 defect entries); no open Critical or High defect. Phase P2 may proceed.
+- 2026-12-28: Plan revised after architecture review: the scheduler becomes a standalone
+  `core/scheduler` package with dependency-injected host boundaries, scheduler execution runs
+  independently of the libharness session thread, and `HueService` becomes a bounded parallel
+  bridge worker pool. The phase count expands to 13. The prior scheduler model/store/validation
+  implementation under `core/harness` (commit `401c5bd`) is the baseline that Phase P1 moves
+  into the new package; it is not counted as completion of the revised Phase P1.
