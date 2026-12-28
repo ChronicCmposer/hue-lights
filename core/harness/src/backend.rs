@@ -4,17 +4,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hue_tools::{
     BrightnessAdjustment, Freshness, HueBackend, HueReadResult, HueReadSource, HueResult,
-    HueWriteResult, TransitionTiming,
-    SceneLightResult, SceneRecallResult, TargetKind, TargetSelector, TargetState, TargetWrite,
-    TargetWriteResult, Verification, VerificationAttempt, WritePath, WriteReason, WriteStatus,
-    error_write_status_reason,
+    HueWriteResult, ResourceWriteResult, SceneLightResult, SceneRecallResult, TargetKind,
+    TargetSelector, TargetState, TargetWrite, TargetWriteResult, TransitionTiming, Verification,
+    VerificationAttempt, WritePath, WriteReason, WriteStatus, error_write_status_reason,
 };
 use libhue::state::{BRIGHTNESS_MAX, BRIGHTNESS_MIN, DimmingState, DynamicsState};
 use libhue::{
-    BehaviorInstanceResource, BehaviorScriptResource, BridgeResource, DiagnosticResourceType,
+    BehaviorInstanceCreate, BehaviorInstanceResource, BehaviorInstanceUpdate,
+    BehaviorScriptResource, BridgeResource, ConfigurationValidation, DiagnosticResourceType,
     ErrorCategory, EventResource, GroupKind, GroupView, GroupedLightState, HueError,
-    LightResource, LightState, ResourceId, ResourceType, SceneActionState, SceneRecall,
-    SceneResource, SmartSceneResource,
+    LightResource, LightState, ResourceId, ResourceType, SceneActionState, SceneCreate,
+    SceneRecall, SceneResource, SmartSceneCreate, SmartSceneResource, SmartSceneUpdate,
+    validate_behavior_configuration,
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -50,8 +51,72 @@ fn parse_resource_type(value: &str) -> Option<ResourceType> {
         "zone" => Some(ResourceType::Zone),
         "grouped_light" => Some(ResourceType::GroupedLight),
         "scene" => Some(ResourceType::Scene),
+        "smart_scene" => Some(ResourceType::SmartScene),
+        "behavior_instance" => Some(ResourceType::BehaviorInstance),
+        "behavior_script" => Some(ResourceType::BehaviorScript),
         _ => None,
     }
+}
+
+fn resource_request_fields<T: Serialize>(
+    request: &T,
+    ignore: &[&str],
+) -> HueResult<(Value, Map<String, Value>)> {
+    let state = serde_json::to_value(request)
+        .map_err(|_| HueError::protocol("failed to encode resource request"))?;
+    let Value::Object(mut expected) = state.clone() else {
+        return Err(HueError::protocol("resource request was not a JSON object"));
+    };
+    for name in ignore {
+        expected.remove(*name);
+    }
+    Ok((state, expected))
+}
+
+fn removed_fields(pre: &Value, post: &Value) -> Vec<String> {
+    let Some(pre_map) = pre.as_object() else {
+        return Vec::new();
+    };
+    let post_map = post.as_object();
+    let mut names: Vec<&String> = pre_map.keys().collect();
+    names.sort();
+    names
+        .into_iter()
+        .filter(|name| match post_map.and_then(|map| map.get(*name)) {
+            Some(after) => !values_match(after, &pre_map[*name]),
+            None => true,
+        })
+        .cloned()
+        .collect()
+}
+
+struct ResourceCommand {
+    resource_id: Option<ResourceId>,
+    diagnostics: Vec<String>,
+}
+
+impl ResourceCommand {
+    fn id(resource_id: ResourceId) -> Self {
+        Self {
+            resource_id: Some(resource_id),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    fn updated() -> Self {
+        Self {
+            resource_id: None,
+            diagnostics: Vec::new(),
+        }
+    }
+}
+
+struct ResourceWriteRequest {
+    resource_type: ResourceType,
+    existing_id: Option<ResourceId>,
+    state: Value,
+    expected: Map<String, Value>,
+    absent: bool,
 }
 
 fn fetch_snapshot(service: &HueService, key: &ResourceKey) -> Result<ResourceSnapshot, HueError> {
@@ -2309,6 +2374,438 @@ impl HueStoreBackend {
         .with_written_at(written_at)
         .with_verification(attempts, confirmed_at))
     }
+
+    fn current_resource_value_map(&self, key: &ResourceKey) -> Option<Map<String, Value>> {
+        self.store
+            .select(|state| state.resource(key).map(|snapshot| snapshot.fields().clone()))
+    }
+
+    fn current_resource_value(&self, key: &ResourceKey) -> Value {
+        self.current_resource_value_map(key)
+            .map(Value::Object)
+            .unwrap_or(Value::Null)
+    }
+
+    fn remove_resource_from_store(&self, key: &ResourceKey) -> HueResult<()> {
+        self.dispatch(StoreAction::ResourceRemoved { key: key.clone() })
+    }
+
+    fn live_resource_value(&self, key: &ResourceKey) -> HueResult<Option<Value>> {
+        match fetch_snapshot(&self.service, key) {
+            Ok(snapshot) => {
+                let observed = Value::Object(snapshot.fields().clone());
+                self.store_resources(false, vec![snapshot])?;
+                Ok(Some(observed))
+            }
+            Err(error) if error.category() == ErrorCategory::NotFound => {
+                self.remove_resource_from_store(key)?;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn observe_resource(&self, key: &ResourceKey) -> Value {
+        match self.live_resource_value(key) {
+            Ok(Some(value)) => value,
+            Ok(None) => Value::Null,
+            Err(_) => self.current_resource_value(key),
+        }
+    }
+
+    fn confirm_resource_write(
+        &self,
+        key: &ResourceKey,
+        expected: &Map<String, Value>,
+        absent: bool,
+        verification: Verification,
+    ) -> HueResult<(bool, Value, Vec<VerificationAttempt>)> {
+        if !verification.is_enabled() {
+            let observed = self.observe_resource(key);
+            return Ok((false, observed, Vec::new()));
+        }
+        let base_ms = u64::try_from(self.confirmation_timeout.as_millis()).unwrap_or(u64::MAX);
+        let max = Duration::from_millis(verification.max_ms(base_ms));
+        let poll = Duration::from_millis(verification.poll_ms());
+        let started = Instant::now();
+        let mut attempts = Vec::new();
+        loop {
+            let current = self.current_resource_value_map(key);
+            let observed = current
+                .as_ref()
+                .map(|map| Value::Object(map.clone()))
+                .unwrap_or(Value::Null);
+            let matched = match (&current, absent) {
+                (Some(map), false) => matches_requested(map, expected),
+                (None, true) => true,
+                _ => false,
+            };
+            push_attempt(&mut attempts, &started, observed.clone());
+            if matched {
+                return Ok((true, observed, attempts));
+            }
+            if !self.connected() {
+                let live = self.live_resource_value(key)?;
+                let (live_matched, live_observed) = match live {
+                    Some(value) => {
+                        let matched = !absent
+                            && value
+                                .as_object()
+                                .is_some_and(|map| matches_requested(map, expected));
+                        (matched, value)
+                    }
+                    None => (absent, Value::Null),
+                };
+                push_attempt(&mut attempts, &started, live_observed.clone());
+                return Ok((live_matched, live_observed, attempts));
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= max {
+                return Ok((false, self.current_resource_value(key), attempts));
+            }
+            let remaining = max.saturating_sub(elapsed);
+            self.sleep(remaining.min(poll));
+        }
+    }
+
+    fn execute_resource_write(
+        &self,
+        request: ResourceWriteRequest,
+        verification: Verification,
+        send: impl FnOnce() -> HueResult<ResourceCommand>,
+    ) -> HueResult<ResourceWriteResult> {
+        let existing_key = request.existing_id.as_ref().map(|id| {
+            ResourceKey::new(request.resource_type.as_str(), id.clone())
+        });
+        let pre_state = existing_key
+            .as_ref()
+            .map(|key| self.current_resource_value(key))
+            .unwrap_or(Value::Null);
+        self.call_metrics.set_counts(1, 1);
+        let response = send();
+        let accepted_at = self.store.now();
+        let written_at = crate::state_log::format_timestamp(accepted_at);
+        self.call_metrics.mark_accept(accepted_at);
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                if error.category() != ErrorCategory::Rejected {
+                    return Err(error);
+                }
+                let Some(existing_id) = request.existing_id.clone() else {
+                    return Err(error);
+                };
+                let key = ResourceKey::new(request.resource_type.as_str(), existing_id.clone());
+                let observed = self.observe_resource(&key);
+                let expected = Value::Object(request.expected.clone());
+                let changed = if request.absent {
+                    removed_fields(&pre_state, &observed)
+                } else {
+                    changed_fields(&pre_state, &observed, &expected)
+                };
+                let (mut status, reason) = error_write_status_reason(&error);
+                if status == WriteStatus::Rejected && !changed.is_empty() {
+                    status = WriteStatus::Partial;
+                }
+                return Ok(HueWriteResult::new(
+                    existing_id,
+                    request.resource_type,
+                    request.state,
+                    false,
+                    observed.clone(),
+                    error.diagnostics().to_vec(),
+                )
+                .with_status_reason(status, reason)
+                .with_states(pre_state, expected, observed, changed)
+                .with_written_at(written_at)
+                .with_verification(Vec::new(), None));
+            }
+        };
+        let resource_id = match request
+            .existing_id
+            .clone()
+            .or_else(|| response.resource_id.clone())
+        {
+            Some(id) => id,
+            None => {
+                return Err(HueError::protocol(
+                    "create command did not return a resource id",
+                ));
+            }
+        };
+        let key = ResourceKey::new(request.resource_type.as_str(), resource_id.clone());
+        let expected = Value::Object(request.expected.clone());
+        let (verified, mut observed, attempts) =
+            self.confirm_resource_write(&key, &request.expected, request.absent, verification)?;
+        if !verified && verification.is_enabled() {
+            observed = self.observe_resource(&key);
+        }
+        let mut confirmed_at = None;
+        if verification.is_enabled() {
+            let event_at = self.store.now();
+            self.mark_event_at(event_at);
+            if verified {
+                confirmed_at = Some(crate::state_log::format_timestamp(event_at));
+            }
+        }
+        let (status, reason) = if verification.is_enabled() {
+            verified_status_reason(verified)
+        } else {
+            (
+                WriteStatus::AppliedUnverified,
+                WriteReason::VerificationDisabled,
+            )
+        };
+        let changed = if request.absent {
+            removed_fields(&pre_state, &observed)
+        } else {
+            changed_fields(&pre_state, &observed, &expected)
+        };
+        Ok(HueWriteResult::new(
+            resource_id,
+            request.resource_type,
+            request.state,
+            verified,
+            observed.clone(),
+            response.diagnostics,
+        )
+        .with_status_reason(status, reason)
+        .with_states(pre_state, expected, observed, changed)
+        .with_written_at(written_at)
+        .with_verification(attempts, confirmed_at))
+    }
+
+    fn validate_script_configuration(
+        &self,
+        script_id: &ResourceId,
+        configuration: &Map<String, Value>,
+    ) -> HueResult<()> {
+        let script = self
+            .store
+            .select(|state| state.behavior_script(script_id).ok());
+        let Some(script) = script else {
+            return Ok(());
+        };
+        let Some(schema) = script.configuration_schema() else {
+            return Ok(());
+        };
+        match validate_behavior_configuration(schema, configuration) {
+            ConfigurationValidation::Valid | ConfigurationValidation::Unsupported(_) => Ok(()),
+            ConfigurationValidation::Invalid(errors) => Err(HueError::validation(format!(
+                "behavior configuration does not match script schema: {}",
+                errors.join("; ")
+            ))),
+        }
+    }
+
+    fn validate_behavior_create_configuration(
+        &self,
+        request: &BehaviorInstanceCreate,
+    ) -> HueResult<()> {
+        self.validate_script_configuration(request.script_id(), request.configuration())
+    }
+
+    fn validate_behavior_update_configuration(
+        &self,
+        id: &ResourceId,
+        request: &BehaviorInstanceUpdate,
+    ) -> HueResult<()> {
+        let Some(configuration) = request.configuration() else {
+            return Ok(());
+        };
+        let script_id = self.store.select(|state| {
+            state
+                .behavior_instance(id)
+                .ok()
+                .and_then(|instance| instance.script_id().cloned())
+        });
+        match script_id {
+            Some(script_id) => self.validate_script_configuration(&script_id, configuration),
+            None => Ok(()),
+        }
+    }
+
+    fn write_create_smart_scene(
+        &self,
+        request: &SmartSceneCreate,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        request.validate()?;
+        let (state, expected) = resource_request_fields(request, &["recall"])?;
+        self.execute_resource_write(
+            ResourceWriteRequest {
+                resource_type: ResourceType::SmartScene,
+                existing_id: None,
+                state,
+                expected,
+                absent: false,
+            },
+            verification,
+            || {
+                let id = self.service.create_smart_scene(request.clone())?;
+                Ok(ResourceCommand::id(id))
+            },
+        )
+    }
+
+    fn write_update_smart_scene(
+        &self,
+        id: &ResourceId,
+        request: &SmartSceneUpdate,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        request.validate()?;
+        let (state, expected) = resource_request_fields(request, &["recall"])?;
+        self.execute_resource_write(
+            ResourceWriteRequest {
+                resource_type: ResourceType::SmartScene,
+                existing_id: Some(id.clone()),
+                state,
+                expected,
+                absent: false,
+            },
+            verification,
+            || {
+                self.service.update_smart_scene(id.clone(), request.clone())?;
+                Ok(ResourceCommand::updated())
+            },
+        )
+    }
+
+    fn write_delete_smart_scene(
+        &self,
+        id: &ResourceId,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        self.execute_resource_write(
+            ResourceWriteRequest {
+                resource_type: ResourceType::SmartScene,
+                existing_id: Some(id.clone()),
+                state: Value::Null,
+                expected: Map::new(),
+                absent: true,
+            },
+            verification,
+            || {
+                self.service.delete_smart_scene(id.clone())?;
+                Ok(ResourceCommand::updated())
+            },
+        )
+    }
+
+    fn write_create_behavior_instance(
+        &self,
+        request: &BehaviorInstanceCreate,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        request.validate()?;
+        self.validate_behavior_create_configuration(request)?;
+        let (state, expected) = resource_request_fields(request, &[])?;
+        self.execute_resource_write(
+            ResourceWriteRequest {
+                resource_type: ResourceType::BehaviorInstance,
+                existing_id: None,
+                state,
+                expected,
+                absent: false,
+            },
+            verification,
+            || {
+                let id = self.service.create_behavior_instance(request.clone())?;
+                Ok(ResourceCommand::id(id))
+            },
+        )
+    }
+
+    fn write_update_behavior_instance(
+        &self,
+        id: &ResourceId,
+        request: &BehaviorInstanceUpdate,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        request.validate()?;
+        self.validate_behavior_update_configuration(id, request)?;
+        let (state, expected) = resource_request_fields(request, &[])?;
+        self.execute_resource_write(
+            ResourceWriteRequest {
+                resource_type: ResourceType::BehaviorInstance,
+                existing_id: Some(id.clone()),
+                state,
+                expected,
+                absent: false,
+            },
+            verification,
+            || {
+                self.service.update_behavior_instance(id.clone(), request.clone())?;
+                Ok(ResourceCommand::updated())
+            },
+        )
+    }
+
+    fn write_delete_behavior_instance(
+        &self,
+        id: &ResourceId,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        self.execute_resource_write(
+            ResourceWriteRequest {
+                resource_type: ResourceType::BehaviorInstance,
+                existing_id: Some(id.clone()),
+                state: Value::Null,
+                expected: Map::new(),
+                absent: true,
+            },
+            verification,
+            || {
+                self.service.delete_behavior_instance(id.clone())?;
+                Ok(ResourceCommand::updated())
+            },
+        )
+    }
+
+    fn write_create_scene(
+        &self,
+        request: &SceneCreate,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        request.validate()?;
+        let (state, expected) = resource_request_fields(request, &[])?;
+        self.execute_resource_write(
+            ResourceWriteRequest {
+                resource_type: ResourceType::Scene,
+                existing_id: None,
+                state,
+                expected,
+                absent: false,
+            },
+            verification,
+            || {
+                let id = self.service.create_scene(request.clone())?;
+                Ok(ResourceCommand::id(id))
+            },
+        )
+    }
+
+    fn write_delete_scene(
+        &self,
+        id: &ResourceId,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        self.execute_resource_write(
+            ResourceWriteRequest {
+                resource_type: ResourceType::Scene,
+                existing_id: Some(id.clone()),
+                state: Value::Null,
+                expected: Map::new(),
+                absent: true,
+            },
+            verification,
+            || {
+                self.service.delete_scene(id.clone())?;
+                Ok(ResourceCommand::updated())
+            },
+        )
+    }
 }
 
 impl HueBackend for HueStoreBackend {
@@ -2675,5 +3172,114 @@ impl HueBackend for HueStoreBackend {
             lights,
             diagnostics,
         ))
+    }
+
+    fn create_smart_scene(&self, request: &SmartSceneCreate) -> HueResult<ResourceWriteResult> {
+        self.write_create_smart_scene(request, Verification::default_enabled())
+    }
+
+    fn create_smart_scene_with_verification(
+        &self,
+        request: &SmartSceneCreate,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        self.write_create_smart_scene(request, verification)
+    }
+
+    fn update_smart_scene(
+        &self,
+        id: &ResourceId,
+        request: &SmartSceneUpdate,
+    ) -> HueResult<ResourceWriteResult> {
+        self.write_update_smart_scene(id, request, Verification::default_enabled())
+    }
+
+    fn update_smart_scene_with_verification(
+        &self,
+        id: &ResourceId,
+        request: &SmartSceneUpdate,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        self.write_update_smart_scene(id, request, verification)
+    }
+
+    fn delete_smart_scene(&self, id: &ResourceId) -> HueResult<ResourceWriteResult> {
+        self.write_delete_smart_scene(id, Verification::default_enabled())
+    }
+
+    fn delete_smart_scene_with_verification(
+        &self,
+        id: &ResourceId,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        self.write_delete_smart_scene(id, verification)
+    }
+
+    fn create_behavior_instance(
+        &self,
+        request: &BehaviorInstanceCreate,
+    ) -> HueResult<ResourceWriteResult> {
+        self.write_create_behavior_instance(request, Verification::default_enabled())
+    }
+
+    fn create_behavior_instance_with_verification(
+        &self,
+        request: &BehaviorInstanceCreate,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        self.write_create_behavior_instance(request, verification)
+    }
+
+    fn update_behavior_instance(
+        &self,
+        id: &ResourceId,
+        request: &BehaviorInstanceUpdate,
+    ) -> HueResult<ResourceWriteResult> {
+        self.write_update_behavior_instance(id, request, Verification::default_enabled())
+    }
+
+    fn update_behavior_instance_with_verification(
+        &self,
+        id: &ResourceId,
+        request: &BehaviorInstanceUpdate,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        self.write_update_behavior_instance(id, request, verification)
+    }
+
+    fn delete_behavior_instance(&self, id: &ResourceId) -> HueResult<ResourceWriteResult> {
+        self.write_delete_behavior_instance(id, Verification::default_enabled())
+    }
+
+    fn delete_behavior_instance_with_verification(
+        &self,
+        id: &ResourceId,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        self.write_delete_behavior_instance(id, verification)
+    }
+
+    fn create_scene(&self, request: &SceneCreate) -> HueResult<ResourceWriteResult> {
+        self.write_create_scene(request, Verification::default_enabled())
+    }
+
+    fn create_scene_with_verification(
+        &self,
+        request: &SceneCreate,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        self.write_create_scene(request, verification)
+    }
+
+    fn delete_scene(&self, id: &ResourceId) -> HueResult<ResourceWriteResult> {
+        self.write_delete_scene(id, Verification::default_enabled())
+    }
+
+    fn delete_scene_with_verification(
+        &self,
+        id: &ResourceId,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        self.write_delete_scene(id, verification)
     }
 }

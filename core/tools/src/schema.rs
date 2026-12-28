@@ -27,6 +27,14 @@ pub const LIST_BEHAVIOR_INSTANCES_TOOL: &str = "hue_list_behavior_instances";
 pub const GET_BEHAVIOR_INSTANCE_TOOL: &str = "hue_get_behavior_instance";
 pub const LIST_RESOURCES_TOOL: &str = "hue_list_resources";
 pub const GET_RESOURCE_TOOL: &str = "hue_get_resource";
+pub const CREATE_SMART_SCENE_TOOL: &str = "hue_create_smart_scene";
+pub const UPDATE_SMART_SCENE_TOOL: &str = "hue_update_smart_scene";
+pub const DELETE_SMART_SCENE_TOOL: &str = "hue_delete_smart_scene";
+pub const CREATE_BEHAVIOR_INSTANCE_TOOL: &str = "hue_create_behavior_instance";
+pub const UPDATE_BEHAVIOR_INSTANCE_TOOL: &str = "hue_update_behavior_instance";
+pub const DELETE_BEHAVIOR_INSTANCE_TOOL: &str = "hue_delete_behavior_instance";
+pub const CREATE_SCENE_TOOL: &str = "hue_create_scene";
+pub const DELETE_SCENE_TOOL: &str = "hue_delete_scene";
 pub const MAX_SET_TARGETS: usize = 32;
 
 pub(crate) const TARGET_KIND_VARIANTS: &[(&str, TargetKind)] = &[
@@ -746,6 +754,418 @@ fn scene_recall_schema() -> Value {
     })
 }
 
+fn write_control_properties(properties: &mut Map<String, Value>) {
+    properties.insert("request_id".to_owned(), request_id_schema());
+    properties.insert("verify".to_owned(), verify_schema());
+}
+
+fn resource_name_property(description: &str) -> Value {
+    json!({
+        "type": "string",
+        "description": description,
+        "minLength": 1,
+        "maxLength": libhue::MAX_RESOURCE_NAME_LEN,
+    })
+}
+
+fn resource_reference_schema(description: &str, rtype_names: Option<&[&str]>) -> Value {
+    let rtype = match rtype_names {
+        Some(names) => json!({
+            "type": "string",
+            "description": "The referenced Hue resource type.",
+            "enum": names,
+        }),
+        None => json!({
+            "type": "string",
+            "description": "The referenced Hue resource type.",
+            "minLength": 1,
+            "maxLength": 64,
+        }),
+    };
+    json!({
+        "type": "object",
+        "description": description,
+        "properties": {
+            "rid": id_property("The referenced Hue resource ID."),
+            "rtype": rtype,
+        },
+        "required": ["rid", "rtype"],
+        "additionalProperties": false,
+    })
+}
+
+fn resource_metadata_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Metadata for a created Hue resource.",
+        "properties": {
+            "name": resource_name_property("Resource name."),
+            "appdata": {
+                "type": "string",
+                "description": "Application-defined data attached to the resource.",
+            },
+            "image": resource_reference_schema("Optional image resource reference.", None),
+        },
+        "required": ["name"],
+        "additionalProperties": false,
+    })
+}
+
+fn behavior_instance_metadata_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Metadata for a Hue behavior instance.",
+        "properties": {
+            "name": resource_name_property("Behavior instance name."),
+        },
+        "required": ["name"],
+        "additionalProperties": false,
+    })
+}
+
+fn smart_scene_time_of_day_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "hour": {
+                "type": "integer",
+                "description": "Local hour.",
+                "minimum": 0,
+                "maximum": 23,
+            },
+            "minute": {
+                "type": "integer",
+                "description": "Local minute.",
+                "minimum": 0,
+                "maximum": 59,
+            },
+            "second": {
+                "type": "integer",
+                "description": "Local second.",
+                "minimum": 0,
+                "maximum": 59,
+            },
+        },
+        "required": ["hour", "minute"],
+        "additionalProperties": false,
+    })
+}
+
+fn smart_scene_start_time_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Smart scene timeslot start time; time requires hour and minute; sunrise and sunset omit time.",
+        "properties": {
+            "kind": {
+                "type": "string",
+                "enum": ["time", "sunrise", "sunset"],
+            },
+            "time": smart_scene_time_of_day_schema(),
+        },
+        "required": ["kind"],
+        "additionalProperties": false,
+    })
+}
+
+fn smart_scene_timeslot_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "start_time": smart_scene_start_time_schema(),
+            "target": resource_reference_schema(
+                "The scene recalled by this timeslot.",
+                Some(&["scene"]),
+            ),
+        },
+        "required": ["start_time", "target"],
+        "additionalProperties": false,
+    })
+}
+
+fn smart_scene_day_timeslots_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "recurrence": {
+                "type": "array",
+                "description": "Weekdays this schedule applies to.",
+                "minItems": 1,
+                "maxItems": 7,
+                "uniqueItems": true,
+                "items": {
+                    "type": "string",
+                    "enum": [
+                        "monday",
+                        "tuesday",
+                        "wednesday",
+                        "thursday",
+                        "friday",
+                        "saturday",
+                        "sunday",
+                    ],
+                },
+            },
+            "timeslots": {
+                "type": "array",
+                "description": "Ordered timeslots for the selected weekdays.",
+                "minItems": 1,
+                "maxItems": 24,
+                "items": smart_scene_timeslot_schema(),
+            },
+        },
+        "required": ["recurrence", "timeslots"],
+        "additionalProperties": false,
+    })
+}
+
+fn smart_scene_recall_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "description": "Smart scene recall action.",
+                "enum": ["activate", "deactivate"],
+            },
+        },
+        "required": ["action"],
+        "additionalProperties": false,
+    })
+}
+
+fn smart_scene_create_arguments_schema() -> Value {
+    let mut properties = Map::new();
+    properties.insert(
+        "metadata".to_owned(),
+        resource_metadata_input_schema(),
+    );
+    properties.insert(
+        "group".to_owned(),
+        resource_reference_schema("The room or zone for this smart scene.", Some(&["room", "zone"])),
+    );
+    properties.insert(
+        "week_timeslots".to_owned(),
+        json!({
+            "type": "array",
+            "description": "Weekly schedule timeslots.",
+            "minItems": 1,
+            "maxItems": 24,
+            "items": smart_scene_day_timeslots_schema(),
+        }),
+    );
+    properties.insert(
+        "transition_duration".to_owned(),
+        json!({
+            "type": "integer",
+            "description": "Scene recall transition duration in milliseconds.",
+            "minimum": 0,
+            "maximum": MAX_TRANSITION_DURATION_MS,
+        }),
+    );
+    properties.insert("recall".to_owned(), smart_scene_recall_schema());
+    write_control_properties(&mut properties);
+    json!({
+        "type": "object",
+        "properties": Value::Object(properties),
+        "required": ["metadata", "group", "week_timeslots"],
+        "additionalProperties": false,
+    })
+}
+
+fn smart_scene_update_arguments_schema() -> Value {
+    let mut properties = Map::new();
+    properties.insert(
+        "id".to_owned(),
+        id_property("The Hue smart scene resource ID."),
+    );
+    properties.insert("metadata".to_owned(), resource_metadata_input_schema());
+    properties.insert(
+        "week_timeslots".to_owned(),
+        json!({
+            "type": "array",
+            "description": "Replacement weekly schedule timeslots.",
+            "minItems": 1,
+            "maxItems": 24,
+            "items": smart_scene_day_timeslots_schema(),
+        }),
+    );
+    properties.insert(
+        "transition_duration".to_owned(),
+        json!({
+            "type": "integer",
+            "description": "Scene recall transition duration in milliseconds.",
+            "minimum": 0,
+            "maximum": MAX_TRANSITION_DURATION_MS,
+        }),
+    );
+    properties.insert("recall".to_owned(), smart_scene_recall_schema());
+    write_control_properties(&mut properties);
+    json!({
+        "type": "object",
+        "properties": Value::Object(properties),
+        "required": ["id"],
+        "additionalProperties": false,
+    })
+}
+
+fn delete_resource_arguments_schema(id_description: &str) -> Value {
+    let mut properties = Map::new();
+    properties.insert("id".to_owned(), id_property(id_description));
+    write_control_properties(&mut properties);
+    json!({
+        "type": "object",
+        "properties": Value::Object(properties),
+        "required": ["id"],
+        "additionalProperties": false,
+    })
+}
+
+fn behavior_instance_create_arguments_schema() -> Value {
+    let mut properties = Map::new();
+    properties.insert(
+        "script_id".to_owned(),
+        id_property("The behavior script resource ID."),
+    );
+    properties.insert(
+        "enabled".to_owned(),
+        json!({
+            "type": "boolean",
+            "description": "Whether the behavior instance is enabled.",
+        }),
+    );
+    properties.insert(
+        "configuration".to_owned(),
+        json!({
+            "type": "object",
+            "description": "Behavior configuration validated against the script configuration schema when usable.",
+        }),
+    );
+    properties.insert("metadata".to_owned(), behavior_instance_metadata_schema());
+    write_control_properties(&mut properties);
+    json!({
+        "type": "object",
+        "properties": Value::Object(properties),
+        "required": ["script_id", "enabled", "configuration"],
+        "additionalProperties": false,
+    })
+}
+
+fn behavior_instance_update_arguments_schema() -> Value {
+    let mut properties = Map::new();
+    properties.insert(
+        "id".to_owned(),
+        id_property("The Hue behavior instance resource ID."),
+    );
+    properties.insert(
+        "enabled".to_owned(),
+        json!({
+            "type": "boolean",
+            "description": "Whether the behavior instance is enabled.",
+        }),
+    );
+    properties.insert(
+        "configuration".to_owned(),
+        json!({
+            "type": "object",
+            "description": "Behavior configuration validated against the script configuration schema when usable.",
+        }),
+    );
+    properties.insert("metadata".to_owned(), behavior_instance_metadata_schema());
+    write_control_properties(&mut properties);
+    json!({
+        "type": "object",
+        "properties": Value::Object(properties),
+        "required": ["id"],
+        "additionalProperties": false,
+    })
+}
+
+fn scene_action_state_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Scene action state. Set at least one field; omitted fields stay unchanged.",
+        "properties": {
+            "on": on_state_schema(),
+            "dimming": dimming_state_schema(),
+            "color": color_schema(),
+            "color_temperature": color_temperature_schema(),
+            "gradient": gradient_schema(),
+            "effects": effects_schema(),
+            "dynamics": {
+                "type": "object",
+                "description": "Scene action transition duration in milliseconds.",
+                "properties": {
+                    "duration": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": MAX_TRANSITION_DURATION_MS,
+                    },
+                },
+                "required": ["duration"],
+                "additionalProperties": false,
+            },
+        },
+        "minProperties": 1,
+        "additionalProperties": false,
+    })
+}
+
+fn scene_action_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "target": resource_reference_schema(
+                "The light targeted by this scene action.",
+                Some(&["light"]),
+            ),
+            "action": scene_action_state_schema(),
+        },
+        "required": ["target", "action"],
+        "additionalProperties": false,
+    })
+}
+
+fn scene_create_arguments_schema() -> Value {
+    let mut properties = Map::new();
+    properties.insert("metadata".to_owned(), resource_metadata_input_schema());
+    properties.insert(
+        "group".to_owned(),
+        resource_reference_schema("The room or zone for this scene.", Some(&["room", "zone"])),
+    );
+    properties.insert(
+        "actions".to_owned(),
+        json!({
+            "type": "array",
+            "description": "Light actions included in this scene.",
+            "maxItems": 64,
+            "items": scene_action_schema(),
+        }),
+    );
+    properties.insert(
+        "speed".to_owned(),
+        json!({
+            "type": "number",
+            "description": "Scene transition speed.",
+            "minimum": SPEED_MIN,
+            "maximum": SPEED_MAX,
+        }),
+    );
+    properties.insert(
+        "auto_dynamic".to_owned(),
+        json!({
+            "type": "boolean",
+            "description": "Whether the scene recalls with dynamic colors.",
+        }),
+    );
+    write_control_properties(&mut properties);
+    json!({
+        "type": "object",
+        "properties": Value::Object(properties),
+        "required": ["metadata", "group", "actions"],
+        "additionalProperties": false,
+    })
+}
+
 pub fn tool_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition::new(
@@ -857,6 +1277,46 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             GET_RESOURCE_TOOL,
             "Get one read-only diagnostic Hue resource by allowed type (device, zigbee_connectivity, device_power, device_software_update) and resource ID. Set fresh true or max_age_ms to force or bound a live read.",
             get_resource_arguments_schema(),
+        ),
+        ToolDefinition::new(
+            CREATE_SMART_SCENE_TOOL,
+            "Create a Hue smart scene schedule with validated room or zone group, week_timeslots, optional capped transition_duration, and optional recall action. Confirms the new smart scene through events or a live read.",
+            smart_scene_create_arguments_schema(),
+        ),
+        ToolDefinition::new(
+            UPDATE_SMART_SCENE_TOOL,
+            "Update a Hue smart scene by resource ID; provide at least one of metadata, week_timeslots, transition_duration, or recall.",
+            smart_scene_update_arguments_schema(),
+        ),
+        ToolDefinition::new(
+            DELETE_SMART_SCENE_TOOL,
+            "Delete a Hue smart scene by resource ID and confirm the removal through events or a live read.",
+            delete_resource_arguments_schema("The Hue smart scene resource ID."),
+        ),
+        ToolDefinition::new(
+            CREATE_BEHAVIOR_INSTANCE_TOOL,
+            "Create a Hue behavior instance for a behavior script; configuration is validated against the script configuration schema when usable and otherwise left to the bridge.",
+            behavior_instance_create_arguments_schema(),
+        ),
+        ToolDefinition::new(
+            UPDATE_BEHAVIOR_INSTANCE_TOOL,
+            "Update a Hue behavior instance by resource ID; provide at least one of enabled, configuration, or metadata.",
+            behavior_instance_update_arguments_schema(),
+        ),
+        ToolDefinition::new(
+            DELETE_BEHAVIOR_INSTANCE_TOOL,
+            "Delete a Hue behavior instance by resource ID and confirm the removal through events or a live read.",
+            delete_resource_arguments_schema("The Hue behavior instance resource ID."),
+        ),
+        ToolDefinition::new(
+            CREATE_SCENE_TOOL,
+            "Create a Hue scene for a room or zone with light actions, optional speed, and optional auto_dynamic. Confirms the new scene through events or a live read.",
+            scene_create_arguments_schema(),
+        ),
+        ToolDefinition::new(
+            DELETE_SCENE_TOOL,
+            "Delete a Hue scene by resource ID and confirm the removal through events or a live read.",
+            delete_resource_arguments_schema("The Hue scene resource ID."),
         ),
         ToolDefinition::new(
             HUE_SET_TOOL,

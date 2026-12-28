@@ -693,3 +693,13 @@ Checked: Phase P3 diff (`core/harness/src/backend.rs`, `core/harness/tests/backe
 - Evidence: Running the Phase P5.4 command `bazel build //core/tools/tools //core/harness:harness_lib --jobs=1` failed with `no such package 'core/tools/tools': BUILD file not found`; the repository package target is `//core/tools:tools`, and `bazel build //core/tools:tools //core/harness:harness_lib --jobs=1` built successfully.
 - Description: The Phase P5.4 verification command named a non-existent Bazel package path for the tools library target.
 - Resolution or next step: Corrected P5.4 in both synchronized plan copies to `bazel build //core/tools:tools //core/harness:harness_lib --jobs=1` and ran the canonical target, the required tests, extra mutation/store tests, and the compatibility build successfully. No code defects were found in the Phase P5 review; no open Critical or High defect remains.
+
+## Phase P6 — Write tools and harness write implementations for scheduling resources and scenes — 2026-12-28
+
+### P6-01
+- Severity: Low
+- Category: Plan / verification command
+- Status: fixed
+- Evidence: The Phase P6.5 command named `//core/tools/tools`, which failed with `no such package 'core/tools/tools': BUILD file not found`; the repository package target is `//core/tools:tools`, and `bazel build //core/tools:tools //core/harness:harness_lib --jobs=1` passed.
+- Description: The Phase P6.5 verification command named a non-existent Bazel package path for the tools library target.
+- Resolution or next step: Corrected P6.5 in both synchronized plan copies to `bazel build //core/tools:tools //core/harness:harness_lib --jobs=1`, ran the canonical build and required tests successfully, and fixed the P6 live-observation resource-type parsing gap found during the phase before completion. Review found no open code defect; no open Critical or High defect remains.

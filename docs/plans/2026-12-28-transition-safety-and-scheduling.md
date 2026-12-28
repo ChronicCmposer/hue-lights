@@ -247,27 +247,27 @@ Settled by design grilling on 2026-12-28 (Q1-Q18), then confirmed by the user.
 
 ### Phase P6: Write tools and harness write implementations for scheduling resources and scenes
 
-- [ ] P6.1 Extend `HueBackend` and write result types in `core/tools/src/backend.rs` for smart scene
+- [x] P6.1 Extend `HueBackend` and write result types in `core/tools/src/backend.rs` for smart scene
   create/update/delete, behavior instance create/update/delete, and scene create/delete, reusing
   the existing write contract fields (`ok`, `verified`, `observed`, `post_state`,
   `changed_fields`, `diagnostics`, `request_id`, verification attempts, 5000 ms default).
-- [ ] P6.2 Add tool schemas and handlers (`hue_create_smart_scene`, `hue_update_smart_scene`,
+- [x] P6.2 Add tool schemas and handlers (`hue_create_smart_scene`, `hue_update_smart_scene`,
   `hue_delete_smart_scene`, `hue_create_behavior_instance`, `hue_update_behavior_instance`,
   `hue_delete_behavior_instance`, `hue_create_scene`, `hue_delete_scene`) with validated arguments
   including `verify` and `request_id`. Pre-flight schema errors remain category `validation`; bridge
   envelope errors map to category `rejected` with per-target status/diagnostics.
-- [ ] P6.3 Implement the corresponding harness store-backend writes in
+- [x] P6.3 Implement the corresponding harness store-backend writes in
   `core/harness/src/backend.rs`: call the P4 libhue operations, confirm through events/store reads
   with the existing verification loop, refresh `observed` after every attempt, record no
   transition timing, and never auto-rollback. Behavior-instance writes validate configuration
   against the referenced script schema when usable.
-- [ ] P6.4 Add tests in `core/tools/tests/mutation_tools_test.rs` and
+- [x] P6.4 Add tests in `core/tools/tests/mutation_tools_test.rs` and
   `core/harness/tests/backend_test.rs`: happy-path create/update/delete, event-confirmed
   verification, `verify: false`, rejected bridge response (`ok: false`), invalid configuration
   rejected pre-flight without a request, scene create/delete, and default verify cap behavior.
-- [ ] P6.5 Verify: `bazel build //core/tools/tools //core/harness:harness_lib --jobs=1` and
+- [x] P6.5 Verify: `bazel build //core/tools:tools //core/harness:harness_lib --jobs=1` and
   `bazel test //core/tools:mutation_tools_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P6.6 Review and log defects; commit locally.
+- [x] P6.6 Review and log defects; commit locally.
 
 ### Phase P7: Host integration, documentation, and focused end-to-end coverage
 
@@ -309,3 +309,5 @@ Settled by design grilling on 2026-12-28 (Q1-Q18), then confirmed by the user.
 - 2026-12-28: Phase P4 complete (P4.1-P4.7). Verification: `bazel build //core/libhue:libhue --jobs=1` passed; `bazel test //core/libhue:models_test //core/libhue:resource_test //core/libhue:mutation_test //core/libhue:state_test //core/libhue:event_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 7/7; `bazel test //core/libhue/... --jobs=1 --nocache_test_results --test_output=errors` passed 10/10; compatibility `bazel build //core/... //tools/... --jobs=1` passed 50 targets. Review found no code defects; defect P4-01 fixed the Phase P4.6 build target typo. No open Critical or High defect; Phase P5 may proceed.
 
 - 2026-12-28: Phase P5 complete (P5.1-P5.5). Verification: `bazel build //core/tools:tools //core/harness:harness_lib --jobs=1` passed; `bazel test //core/tools:read_tools_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 4/4; `bazel test //core/tools:mutation_tools_test //core/harness:store_test --jobs=1 --nocache_test_results --test_output=errors` passed 2/2; compatibility `bazel build //core/... //tools/... --jobs=1` passed 50 targets. Review found no code defects; defect P5-01 fixed the Phase P5.4 build target typo. No open Critical or High defect; Phase P6 may proceed.
+
+- 2026-12-28: Phase P6 complete (P6.1-P6.6). Verification: `bazel build //core/tools:tools //core/harness:harness_lib --jobs=1` passed; `bazel test //core/tools:mutation_tools_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 4/4; extra read/store/mutation checks and compatibility `bazel build //core/... //tools/... --jobs=1` passed. Review found no open code defects; defect P6-01 fixed the Phase P6.5 build target typo. No open Critical or High defect; Phase P7 may proceed.

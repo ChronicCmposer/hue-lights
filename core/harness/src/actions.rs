@@ -32,6 +32,9 @@ pub enum StoreAction {
         replace: bool,
         snapshots: Vec<ResourceSnapshot>,
     },
+    ResourceRemoved {
+        key: ResourceKey,
+    },
 }
 
 impl StoreAction {
@@ -47,6 +50,7 @@ impl StoreAction {
             Self::LiveFetchSucceeded { .. } => "live_fetch_succeeded",
             Self::LiveFetchFailed { .. } => "live_fetch_failed",
             Self::ResourcesStored { .. } => "resources_stored",
+            Self::ResourceRemoved { .. } => "resource_removed",
         }
     }
 }

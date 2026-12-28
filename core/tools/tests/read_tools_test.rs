@@ -378,6 +378,77 @@ impl HueBackend for FakeBackend {
             "mutation tools are not implemented in this phase",
         ))
     }
+
+    fn create_smart_scene(
+        &self,
+        _request: &libhue::SmartSceneCreate,
+    ) -> HueResult<hue_tools::ResourceWriteResult> {
+        Err(HueError::validation(
+            "mutation tools are not implemented in this phase",
+        ))
+    }
+
+    fn update_smart_scene(
+        &self,
+        _id: &ResourceId,
+        _request: &libhue::SmartSceneUpdate,
+    ) -> HueResult<hue_tools::ResourceWriteResult> {
+        Err(HueError::validation(
+            "mutation tools are not implemented in this phase",
+        ))
+    }
+
+    fn delete_smart_scene(
+        &self,
+        _id: &ResourceId,
+    ) -> HueResult<hue_tools::ResourceWriteResult> {
+        Err(HueError::validation(
+            "mutation tools are not implemented in this phase",
+        ))
+    }
+
+    fn create_behavior_instance(
+        &self,
+        _request: &libhue::BehaviorInstanceCreate,
+    ) -> HueResult<hue_tools::ResourceWriteResult> {
+        Err(HueError::validation(
+            "mutation tools are not implemented in this phase",
+        ))
+    }
+
+    fn update_behavior_instance(
+        &self,
+        _id: &ResourceId,
+        _request: &libhue::BehaviorInstanceUpdate,
+    ) -> HueResult<hue_tools::ResourceWriteResult> {
+        Err(HueError::validation(
+            "mutation tools are not implemented in this phase",
+        ))
+    }
+
+    fn delete_behavior_instance(
+        &self,
+        _id: &ResourceId,
+    ) -> HueResult<hue_tools::ResourceWriteResult> {
+        Err(HueError::validation(
+            "mutation tools are not implemented in this phase",
+        ))
+    }
+
+    fn create_scene(
+        &self,
+        _request: &libhue::SceneCreate,
+    ) -> HueResult<hue_tools::ResourceWriteResult> {
+        Err(HueError::validation(
+            "mutation tools are not implemented in this phase",
+        ))
+    }
+
+    fn delete_scene(&self, _id: &ResourceId) -> HueResult<hue_tools::ResourceWriteResult> {
+        Err(HueError::validation(
+            "mutation tools are not implemented in this phase",
+        ))
+    }
 }
 
 fn sample_bridge() -> BridgeResource {

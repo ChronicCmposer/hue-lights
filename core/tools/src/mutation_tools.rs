@@ -5,9 +5,11 @@ use libhue::state::{
     EffectsState, GradientPoint, GradientState, SignalingState, XyColor,
 };
 use libhue::{
-    ErrorCategory, GroupedLightState, LightState, ResourceId, SceneRecall,
+    BehaviorInstanceCreate, BehaviorInstanceUpdate, ErrorCategory, GroupedLightState, LightState,
+    ResourceId, SceneCreate, SceneRecall, SmartSceneCreate, SmartSceneUpdate,
 };
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
 use crate::arguments::{
@@ -22,9 +24,12 @@ use crate::backend::{
 };
 use crate::outcome::ToolFailure;
 use crate::schema::{
-    ALERT_ACTION_VARIANTS, DELTA_ACTION_VARIANTS, EFFECT_VARIANTS, GRADIENT_MODE_VARIANTS,
+    ALERT_ACTION_VARIANTS, CREATE_BEHAVIOR_INSTANCE_TOOL, CREATE_SCENE_TOOL,
+    CREATE_SMART_SCENE_TOOL, DELTA_ACTION_VARIANTS, DELETE_BEHAVIOR_INSTANCE_TOOL,
+    DELETE_SCENE_TOOL, DELETE_SMART_SCENE_TOOL, EFFECT_VARIANTS, GRADIENT_MODE_VARIANTS,
     HUE_ADJUST_TOOL, HUE_SET_TOOL, MAX_SET_TARGETS, RECALL_ACTION_VARIANTS, RECALL_SCENE_TOOL,
     SET_GROUP_TOOL, SET_LIGHT_TOOL, SIGNAL_VARIANTS, TARGET_KIND_VARIANTS,
+    UPDATE_BEHAVIOR_INSTANCE_TOOL, UPDATE_SMART_SCENE_TOOL,
 };
 
 const STATE_ARGUMENT: &str = "state";
@@ -58,6 +63,34 @@ const GROUPED_LIGHT_STATE_FIELDS: &[&str] = &[
     "alert",
     "dynamics",
     "signaling",
+];
+
+const SMART_SCENE_CREATE_FIELDS: &[&str] = &[
+    "metadata",
+    "group",
+    "week_timeslots",
+    "transition_duration",
+    "recall",
+];
+const SMART_SCENE_UPDATE_FIELDS: &[&str] = &[
+    "metadata",
+    "week_timeslots",
+    "transition_duration",
+    "recall",
+];
+const BEHAVIOR_INSTANCE_CREATE_FIELDS: &[&str] = &[
+    "script_id",
+    "enabled",
+    "configuration",
+    "metadata",
+];
+const BEHAVIOR_INSTANCE_UPDATE_FIELDS: &[&str] = &["enabled", "configuration", "metadata"];
+const SCENE_CREATE_FIELDS: &[&str] = &[
+    "metadata",
+    "group",
+    "actions",
+    "speed",
+    "auto_dynamic",
 ];
 
 fn insert_string_list(map: &mut Map<String, Value>, key: &str, values: &[String]) {
@@ -243,6 +276,14 @@ pub(crate) fn dispatch(
         SET_LIGHT_TOOL => Some(set_light(backend, arguments)),
         SET_GROUP_TOOL => Some(set_group(backend, arguments)),
         RECALL_SCENE_TOOL => Some(recall_scene(backend, arguments)),
+        CREATE_SMART_SCENE_TOOL => Some(create_smart_scene(backend, arguments)),
+        UPDATE_SMART_SCENE_TOOL => Some(update_smart_scene(backend, arguments)),
+        DELETE_SMART_SCENE_TOOL => Some(delete_smart_scene(backend, arguments)),
+        CREATE_BEHAVIOR_INSTANCE_TOOL => Some(create_behavior_instance(backend, arguments)),
+        UPDATE_BEHAVIOR_INSTANCE_TOOL => Some(update_behavior_instance(backend, arguments)),
+        DELETE_BEHAVIOR_INSTANCE_TOOL => Some(delete_behavior_instance(backend, arguments)),
+        CREATE_SCENE_TOOL => Some(create_scene(backend, arguments)),
+        DELETE_SCENE_TOOL => Some(delete_scene(backend, arguments)),
         HUE_SET_TOOL => Some(set_targets(backend, arguments)),
         HUE_ADJUST_TOOL => Some(adjust_brightness(backend, arguments)),
         _ => None,
@@ -812,6 +853,225 @@ fn recall_payload(
         )
         .with_request_id(request_id),
     )
+}
+
+fn filter_request(map: &Map<String, Value>, fields: &[&str]) -> Value {
+    let mut request = Map::new();
+    for field in fields {
+        if let Some(value) = map.get(*field) {
+            request.insert((*field).to_owned(), value.clone());
+        }
+    }
+    Value::Object(request)
+}
+
+fn parse_request<T: DeserializeOwned>(value: Value, label: &str) -> Result<T, ToolFailure> {
+    serde_json::from_value(value)
+        .map_err(|error| ToolFailure::validation(format!("invalid {label}: {error}")))
+}
+
+fn require_fields(map: &Map<String, Value>, fields: &[&str]) -> Result<(), ToolFailure> {
+    for field in fields {
+        required_field(map, field, "")?;
+    }
+    Ok(())
+}
+
+fn create_smart_scene(
+    backend: &dyn HueBackend,
+    arguments: &Value,
+) -> Result<Value, ToolFailure> {
+    let map = object(arguments)?;
+    reject_unknown_fields(
+        map,
+        &[
+            "metadata",
+            "group",
+            "week_timeslots",
+            "transition_duration",
+            "recall",
+            "request_id",
+            "verify",
+        ],
+        "",
+    )?;
+    require_fields(map, &["metadata", "group", "week_timeslots"])?;
+    let request: SmartSceneCreate = parse_request(
+        filter_request(map, SMART_SCENE_CREATE_FIELDS),
+        "smart scene create request",
+    )?;
+    request.validate().map_err(ToolFailure::hue)?;
+    let request_id = optional_request_id(map)?;
+    let verification = parse_verification(map)?;
+    let result = backend
+        .create_smart_scene_with_verification(&request, verification)
+        .map_err(|error| ToolFailure::hue(error).with_request_id(request_id.clone()))?;
+    write_payload(&result, request_id)
+}
+
+fn update_smart_scene(
+    backend: &dyn HueBackend,
+    arguments: &Value,
+) -> Result<Value, ToolFailure> {
+    let map = object(arguments)?;
+    reject_unknown_fields(
+        map,
+        &[
+            "id",
+            "metadata",
+            "week_timeslots",
+            "transition_duration",
+            "recall",
+            "request_id",
+            "verify",
+        ],
+        "",
+    )?;
+    let id = id_field(map)?;
+    let request: SmartSceneUpdate = parse_request(
+        filter_request(map, SMART_SCENE_UPDATE_FIELDS),
+        "smart scene update request",
+    )?;
+    request.validate().map_err(ToolFailure::hue)?;
+    let request_id = optional_request_id(map)?;
+    let verification = parse_verification(map)?;
+    let result = backend
+        .update_smart_scene_with_verification(&id, &request, verification)
+        .map_err(|error| ToolFailure::hue(error).with_request_id(request_id.clone()))?;
+    write_payload(&result, request_id)
+}
+
+fn delete_smart_scene(
+    backend: &dyn HueBackend,
+    arguments: &Value,
+) -> Result<Value, ToolFailure> {
+    let map = object(arguments)?;
+    reject_unknown_fields(map, &["id", "request_id", "verify"], "")?;
+    let id = id_field(map)?;
+    let request_id = optional_request_id(map)?;
+    let verification = parse_verification(map)?;
+    let result = backend
+        .delete_smart_scene_with_verification(&id, verification)
+        .map_err(|error| ToolFailure::hue(error).with_request_id(request_id.clone()))?;
+    write_payload(&result, request_id)
+}
+
+fn create_behavior_instance(
+    backend: &dyn HueBackend,
+    arguments: &Value,
+) -> Result<Value, ToolFailure> {
+    let map = object(arguments)?;
+    reject_unknown_fields(
+        map,
+        &[
+            "script_id",
+            "enabled",
+            "configuration",
+            "metadata",
+            "request_id",
+            "verify",
+        ],
+        "",
+    )?;
+    require_fields(map, &["script_id", "enabled", "configuration"])?;
+    let request: BehaviorInstanceCreate = parse_request(
+        filter_request(map, BEHAVIOR_INSTANCE_CREATE_FIELDS),
+        "behavior instance create request",
+    )?;
+    request.validate().map_err(ToolFailure::hue)?;
+    let request_id = optional_request_id(map)?;
+    let verification = parse_verification(map)?;
+    let result = backend
+        .create_behavior_instance_with_verification(&request, verification)
+        .map_err(|error| ToolFailure::hue(error).with_request_id(request_id.clone()))?;
+    write_payload(&result, request_id)
+}
+
+fn update_behavior_instance(
+    backend: &dyn HueBackend,
+    arguments: &Value,
+) -> Result<Value, ToolFailure> {
+    let map = object(arguments)?;
+    reject_unknown_fields(
+        map,
+        &[
+            "id",
+            "enabled",
+            "configuration",
+            "metadata",
+            "request_id",
+            "verify",
+        ],
+        "",
+    )?;
+    let id = id_field(map)?;
+    let request: BehaviorInstanceUpdate = parse_request(
+        filter_request(map, BEHAVIOR_INSTANCE_UPDATE_FIELDS),
+        "behavior instance update request",
+    )?;
+    request.validate().map_err(ToolFailure::hue)?;
+    let request_id = optional_request_id(map)?;
+    let verification = parse_verification(map)?;
+    let result = backend
+        .update_behavior_instance_with_verification(&id, &request, verification)
+        .map_err(|error| ToolFailure::hue(error).with_request_id(request_id.clone()))?;
+    write_payload(&result, request_id)
+}
+
+fn delete_behavior_instance(
+    backend: &dyn HueBackend,
+    arguments: &Value,
+) -> Result<Value, ToolFailure> {
+    let map = object(arguments)?;
+    reject_unknown_fields(map, &["id", "request_id", "verify"], "")?;
+    let id = id_field(map)?;
+    let request_id = optional_request_id(map)?;
+    let verification = parse_verification(map)?;
+    let result = backend
+        .delete_behavior_instance_with_verification(&id, verification)
+        .map_err(|error| ToolFailure::hue(error).with_request_id(request_id.clone()))?;
+    write_payload(&result, request_id)
+}
+
+fn create_scene(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
+    let map = object(arguments)?;
+    reject_unknown_fields(
+        map,
+        &[
+            "metadata",
+            "group",
+            "actions",
+            "speed",
+            "auto_dynamic",
+            "request_id",
+            "verify",
+        ],
+        "",
+    )?;
+    require_fields(map, &["metadata", "group", "actions"])?;
+    let request: SceneCreate = parse_request(
+        filter_request(map, SCENE_CREATE_FIELDS),
+        "scene create request",
+    )?;
+    request.validate().map_err(ToolFailure::hue)?;
+    let request_id = optional_request_id(map)?;
+    let verification = parse_verification(map)?;
+    let result = backend
+        .create_scene_with_verification(&request, verification)
+        .map_err(|error| ToolFailure::hue(error).with_request_id(request_id.clone()))?;
+    write_payload(&result, request_id)
+}
+
+fn delete_scene(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
+    let map = object(arguments)?;
+    reject_unknown_fields(map, &["id", "request_id", "verify"], "")?;
+    let id = id_field(map)?;
+    let request_id = optional_request_id(map)?;
+    let verification = parse_verification(map)?;
+    let result = backend
+        .delete_scene_with_verification(&id, verification)
+        .map_err(|error| ToolFailure::hue(error).with_request_id(request_id.clone()))?;
+    write_payload(&result, request_id)
 }
 
 fn parse_light_state(value: &Value, path: &str) -> Result<LightState, ToolFailure> {

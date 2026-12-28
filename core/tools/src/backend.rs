@@ -1,13 +1,16 @@
 use std::collections::BTreeMap;
 use libhue::{
-    BehaviorInstanceResource, BehaviorScriptResource, BridgeResource, DiagnosticResourceType,
-    ErrorCategory, EventResource, GroupView, GroupedLightState, HueError, LightResource,
-    LightState, ResourceId, ResourceType, SceneRecall, SceneResource, SmartSceneResource,
+    BehaviorInstanceCreate, BehaviorInstanceResource, BehaviorInstanceUpdate,
+    BehaviorScriptResource, BridgeResource, DiagnosticResourceType, ErrorCategory, EventResource,
+    GroupView, GroupedLightState, HueError, LightResource, LightState, ResourceId, ResourceType,
+    SceneCreate, SceneRecall, SceneResource, SmartSceneCreate, SmartSceneResource,
+    SmartSceneUpdate,
 };
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 
 pub type HueResult<T> = Result<T, HueError>;
+pub type ResourceWriteResult = HueWriteResult<Value>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HueReadSource {
@@ -1170,4 +1173,105 @@ pub trait HueBackend: Send + Sync {
         scene_id: &ResourceId,
         recall: &SceneRecall,
     ) -> HueResult<SceneRecallResult>;
+
+    fn create_smart_scene(&self, request: &SmartSceneCreate) -> HueResult<ResourceWriteResult>;
+
+    fn create_smart_scene_with_verification(
+        &self,
+        request: &SmartSceneCreate,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        let _ = verification;
+        self.create_smart_scene(request)
+    }
+
+    fn update_smart_scene(
+        &self,
+        id: &ResourceId,
+        request: &SmartSceneUpdate,
+    ) -> HueResult<ResourceWriteResult>;
+
+    fn update_smart_scene_with_verification(
+        &self,
+        id: &ResourceId,
+        request: &SmartSceneUpdate,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        let _ = verification;
+        self.update_smart_scene(id, request)
+    }
+
+    fn delete_smart_scene(&self, id: &ResourceId) -> HueResult<ResourceWriteResult>;
+
+    fn delete_smart_scene_with_verification(
+        &self,
+        id: &ResourceId,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        let _ = verification;
+        self.delete_smart_scene(id)
+    }
+
+    fn create_behavior_instance(
+        &self,
+        request: &BehaviorInstanceCreate,
+    ) -> HueResult<ResourceWriteResult>;
+
+    fn create_behavior_instance_with_verification(
+        &self,
+        request: &BehaviorInstanceCreate,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        let _ = verification;
+        self.create_behavior_instance(request)
+    }
+
+    fn update_behavior_instance(
+        &self,
+        id: &ResourceId,
+        request: &BehaviorInstanceUpdate,
+    ) -> HueResult<ResourceWriteResult>;
+
+    fn update_behavior_instance_with_verification(
+        &self,
+        id: &ResourceId,
+        request: &BehaviorInstanceUpdate,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        let _ = verification;
+        self.update_behavior_instance(id, request)
+    }
+
+    fn delete_behavior_instance(&self, id: &ResourceId) -> HueResult<ResourceWriteResult>;
+
+    fn delete_behavior_instance_with_verification(
+        &self,
+        id: &ResourceId,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        let _ = verification;
+        self.delete_behavior_instance(id)
+    }
+
+    fn create_scene(&self, request: &SceneCreate) -> HueResult<ResourceWriteResult>;
+
+    fn create_scene_with_verification(
+        &self,
+        request: &SceneCreate,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        let _ = verification;
+        self.create_scene(request)
+    }
+
+    fn delete_scene(&self, id: &ResourceId) -> HueResult<ResourceWriteResult>;
+
+    fn delete_scene_with_verification(
+        &self,
+        id: &ResourceId,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        let _ = verification;
+        self.delete_scene(id)
+    }
 }

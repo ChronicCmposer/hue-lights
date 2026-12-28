@@ -132,6 +132,15 @@ pub fn reduce(state: &StoreState, action: StoreAction, timestamp: &str) -> Trans
                 effects: Vec::new(),
             }
         }
+        StoreAction::ResourceRemoved { key } => {
+            let mut next = state.clone();
+            next.resources.remove(&key);
+            next.fetches.remove(&key);
+            Transition {
+                state: next,
+                effects: Vec::new(),
+            }
+        }
         StoreAction::ResourcesStored { replace, snapshots } => {
             let mut next = state.clone();
             if replace {

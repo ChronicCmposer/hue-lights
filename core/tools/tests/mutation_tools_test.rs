@@ -1,13 +1,15 @@
 use std::sync::Mutex;
 
 use hue_tools::{
-    BRIDGE_INFO_TOOL, BrightnessAdjustment, GET_GROUP_TOOL, GET_LIGHT_TOOL, HUE_ADJUST_TOOL,
-    HUE_SET_TOOL, HueBackend, HueReadResult, HueResult, HueWriteResult, LIST_GROUPS_TOOL,
-    LIST_LIGHTS_TOOL, LIST_SCENES_TOOL, MAX_SET_TARGETS, MAX_VERIFY_MAX_MS, RECALL_SCENE_TOOL,
-    SET_GROUP_TOOL,
-    SET_LIGHT_TOOL, SceneLightResult, SceneRecallResult, TargetSelector, TargetState, TargetWrite,
-    TargetWriteResult, ToolDefinition, ToolOutcome, Verification, VerificationAttempt, WritePath,
-    WriteReason, WriteStatus, execute_tool, execute_tool_json, tool_definitions,
+    BRIDGE_INFO_TOOL, BrightnessAdjustment, CREATE_BEHAVIOR_INSTANCE_TOOL, CREATE_SCENE_TOOL,
+    CREATE_SMART_SCENE_TOOL, DELETE_BEHAVIOR_INSTANCE_TOOL, DELETE_SCENE_TOOL,
+    DELETE_SMART_SCENE_TOOL, GET_GROUP_TOOL, GET_LIGHT_TOOL, HUE_ADJUST_TOOL, HUE_SET_TOOL,
+    HueBackend, HueReadResult, HueResult, HueWriteResult, LIST_GROUPS_TOOL, LIST_LIGHTS_TOOL,
+    LIST_SCENES_TOOL, MAX_SET_TARGETS, MAX_VERIFY_MAX_MS, RECALL_SCENE_TOOL, ResourceWriteResult,
+    SET_GROUP_TOOL, SET_LIGHT_TOOL, SceneLightResult, SceneRecallResult, TargetSelector,
+    TargetState, TargetWrite, TargetWriteResult, ToolDefinition, ToolOutcome,
+    UPDATE_BEHAVIOR_INSTANCE_TOOL, UPDATE_SMART_SCENE_TOOL, Verification, VerificationAttempt,
+    WritePath, WriteReason, WriteStatus, execute_tool, execute_tool_json, tool_definitions,
 };
 use libhue::state::{
     BRIGHTNESS_MAX, BRIGHTNESS_MIN, DimmingState, DynamicsState, GRADIENT_POINTS_MAX,
@@ -15,10 +17,11 @@ use libhue::state::{
     SIGNALING_DURATION_MAX_MS, SPEED_MAX, SPEED_MIN, XY_MAX, XY_MIN,
 };
 use libhue::{
-    BehaviorInstanceResource, BehaviorScriptResource, BridgeResource, DiagnosticResourceType,
-    EventResource, GroupView, GroupedLightState, HueError, LightResource, LightState,
-    MAX_RESOURCE_ID_LEN, MAX_TRANSITION_DURATION_MS, ResourceId, ResourceType, SceneRecall,
-    SceneResource, SmartSceneResource,
+    BehaviorInstanceCreate, BehaviorInstanceResource, BehaviorInstanceUpdate,
+    BehaviorScriptResource, BridgeResource, DiagnosticResourceType, EventResource, GroupView,
+    GroupedLightState, HueError, LightResource, LightState, MAX_RESOURCE_ID_LEN,
+    MAX_TRANSITION_DURATION_MS, ResourceId, ResourceType, SceneCreate, SceneRecall, SceneResource,
+    SmartSceneCreate, SmartSceneResource, SmartSceneUpdate,
 };
 use serde_json::{Map, Value, json};
 
@@ -53,6 +56,14 @@ enum RecordedCall {
         include_off: bool,
     },
     RecallScene { id: String, recall: Value },
+    CreateSmartScene { request: Value },
+    UpdateSmartScene { id: String, request: Value },
+    DeleteSmartScene { id: String },
+    CreateBehaviorInstance { request: Value },
+    UpdateBehaviorInstance { id: String, request: Value },
+    DeleteBehaviorInstance { id: String },
+    CreateScene { request: Value },
+    DeleteScene { id: String },
 }
 
 struct FakeBackend {
@@ -73,6 +84,8 @@ struct FakeBackend {
     recall_scene_verified: bool,
     recall_scene_lights: Vec<SceneLightResult>,
     recall_scene_diagnostics: Vec<String>,
+    resource_write_error: Option<HueError>,
+    resource_write_result: Option<ResourceWriteResult>,
     last_verification: Mutex<Option<Verification>>,
     set_light_attempts: Vec<VerificationAttempt>,
     set_light_confirmed_at: Option<String>,
@@ -99,6 +112,8 @@ impl FakeBackend {
             recall_scene_verified: true,
             recall_scene_lights: Vec::new(),
             recall_scene_diagnostics: Vec::new(),
+            resource_write_error: None,
+            resource_write_result: None,
             last_verification: Mutex::new(None),
             set_light_attempts: Vec::new(),
             set_light_confirmed_at: None,
@@ -112,6 +127,31 @@ impl FakeBackend {
 
     fn calls(&self) -> Vec<RecordedCall> {
         self.calls.lock().expect("calls lock").clone()
+    }
+
+    fn resource_response(
+        &self,
+        call: RecordedCall,
+        default_id: &str,
+        resource_type: ResourceType,
+        state: Value,
+    ) -> HueResult<ResourceWriteResult> {
+        self.record(call);
+        if let Some(error) = &self.resource_write_error {
+            return Err(error.clone());
+        }
+        if let Some(result) = &self.resource_write_result {
+            return Ok(result.clone());
+        }
+        let id = ResourceId::parse(default_id).expect("resource id");
+        Ok(HueWriteResult::new(
+            id,
+            resource_type,
+            state.clone(),
+            true,
+            state,
+            Vec::new(),
+        ))
     }
 }
 
@@ -347,6 +387,189 @@ impl HueBackend for FakeBackend {
             self.recall_scene_diagnostics.clone(),
         ))
     }
+
+    fn create_smart_scene(
+        &self,
+        request: &SmartSceneCreate,
+    ) -> HueResult<ResourceWriteResult> {
+        let payload = serde_json::to_value(request).expect("smart scene request json");
+        self.resource_response(
+            RecordedCall::CreateSmartScene {
+                request: payload.clone(),
+            },
+            "smart-new",
+            ResourceType::SmartScene,
+            payload,
+        )
+    }
+
+    fn create_smart_scene_with_verification(
+        &self,
+        request: &SmartSceneCreate,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        *self.last_verification.lock().expect("verification lock") = Some(verification);
+        self.create_smart_scene(request)
+    }
+
+    fn update_smart_scene(
+        &self,
+        id: &ResourceId,
+        request: &SmartSceneUpdate,
+    ) -> HueResult<ResourceWriteResult> {
+        let payload = serde_json::to_value(request).expect("smart scene update json");
+        self.resource_response(
+            RecordedCall::UpdateSmartScene {
+                id: id.as_str().to_owned(),
+                request: payload.clone(),
+            },
+            id.as_str(),
+            ResourceType::SmartScene,
+            payload,
+        )
+    }
+
+    fn update_smart_scene_with_verification(
+        &self,
+        id: &ResourceId,
+        request: &SmartSceneUpdate,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        *self.last_verification.lock().expect("verification lock") = Some(verification);
+        self.update_smart_scene(id, request)
+    }
+
+    fn delete_smart_scene(&self, id: &ResourceId) -> HueResult<ResourceWriteResult> {
+        self.resource_response(
+            RecordedCall::DeleteSmartScene {
+                id: id.as_str().to_owned(),
+            },
+            id.as_str(),
+            ResourceType::SmartScene,
+            Value::Null,
+        )
+    }
+
+    fn delete_smart_scene_with_verification(
+        &self,
+        id: &ResourceId,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        *self.last_verification.lock().expect("verification lock") = Some(verification);
+        self.delete_smart_scene(id)
+    }
+
+    fn create_behavior_instance(
+        &self,
+        request: &BehaviorInstanceCreate,
+    ) -> HueResult<ResourceWriteResult> {
+        let payload = serde_json::to_value(request).expect("behavior create json");
+        self.resource_response(
+            RecordedCall::CreateBehaviorInstance {
+                request: payload.clone(),
+            },
+            "behavior-new",
+            ResourceType::BehaviorInstance,
+            payload,
+        )
+    }
+
+    fn create_behavior_instance_with_verification(
+        &self,
+        request: &BehaviorInstanceCreate,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        *self.last_verification.lock().expect("verification lock") = Some(verification);
+        self.create_behavior_instance(request)
+    }
+
+    fn update_behavior_instance(
+        &self,
+        id: &ResourceId,
+        request: &BehaviorInstanceUpdate,
+    ) -> HueResult<ResourceWriteResult> {
+        let payload = serde_json::to_value(request).expect("behavior update json");
+        self.resource_response(
+            RecordedCall::UpdateBehaviorInstance {
+                id: id.as_str().to_owned(),
+                request: payload.clone(),
+            },
+            id.as_str(),
+            ResourceType::BehaviorInstance,
+            payload,
+        )
+    }
+
+    fn update_behavior_instance_with_verification(
+        &self,
+        id: &ResourceId,
+        request: &BehaviorInstanceUpdate,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        *self.last_verification.lock().expect("verification lock") = Some(verification);
+        self.update_behavior_instance(id, request)
+    }
+
+    fn delete_behavior_instance(&self, id: &ResourceId) -> HueResult<ResourceWriteResult> {
+        self.resource_response(
+            RecordedCall::DeleteBehaviorInstance {
+                id: id.as_str().to_owned(),
+            },
+            id.as_str(),
+            ResourceType::BehaviorInstance,
+            Value::Null,
+        )
+    }
+
+    fn delete_behavior_instance_with_verification(
+        &self,
+        id: &ResourceId,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        *self.last_verification.lock().expect("verification lock") = Some(verification);
+        self.delete_behavior_instance(id)
+    }
+
+    fn create_scene(&self, request: &SceneCreate) -> HueResult<ResourceWriteResult> {
+        let payload = serde_json::to_value(request).expect("scene create json");
+        self.resource_response(
+            RecordedCall::CreateScene {
+                request: payload.clone(),
+            },
+            "scene-new",
+            ResourceType::Scene,
+            payload,
+        )
+    }
+
+    fn create_scene_with_verification(
+        &self,
+        request: &SceneCreate,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        *self.last_verification.lock().expect("verification lock") = Some(verification);
+        self.create_scene(request)
+    }
+
+    fn delete_scene(&self, id: &ResourceId) -> HueResult<ResourceWriteResult> {
+        self.resource_response(
+            RecordedCall::DeleteScene {
+                id: id.as_str().to_owned(),
+            },
+            id.as_str(),
+            ResourceType::Scene,
+            Value::Null,
+        )
+    }
+
+    fn delete_scene_with_verification(
+        &self,
+        id: &ResourceId,
+        verification: Verification,
+    ) -> HueResult<ResourceWriteResult> {
+        *self.last_verification.lock().expect("verification lock") = Some(verification);
+        self.delete_scene(id)
+    }
 }
 
 fn definition(name: &str) -> ToolDefinition {
@@ -455,7 +678,7 @@ fn assert_dimming_schema(schema: &Value, context: &str) {
 }
 
 #[test]
-fn tool_definitions_expose_nineteen_tools_in_resource_order() {
+fn tool_definitions_expose_twenty_seven_tools_in_resource_order() {
     let definitions = tool_definitions();
     let names: Vec<&str> = definitions.iter().map(ToolDefinition::name).collect();
     assert_eq!(
@@ -478,6 +701,14 @@ fn tool_definitions_expose_nineteen_tools_in_resource_order() {
             hue_tools::GET_BEHAVIOR_INSTANCE_TOOL,
             hue_tools::LIST_RESOURCES_TOOL,
             hue_tools::GET_RESOURCE_TOOL,
+            CREATE_SMART_SCENE_TOOL,
+            UPDATE_SMART_SCENE_TOOL,
+            DELETE_SMART_SCENE_TOOL,
+            CREATE_BEHAVIOR_INSTANCE_TOOL,
+            UPDATE_BEHAVIOR_INSTANCE_TOOL,
+            DELETE_BEHAVIOR_INSTANCE_TOOL,
+            CREATE_SCENE_TOOL,
+            DELETE_SCENE_TOOL,
             HUE_SET_TOOL,
             HUE_ADJUST_TOOL,
         ]
@@ -3492,6 +3723,395 @@ fn recall_scene_rejected_light_surfaces_rejected_category_and_diagnostics() {
             "category": "rejected",
             "message": "bridge rejected the recall",
             "diagnostics": ["device: busy"],
+        })
+    );
+}
+
+fn smart_scene_create_value() -> Value {
+    json!({
+        "metadata": {"name": "Ramp"},
+        "group": {"rid": "room-1", "rtype": "room"},
+        "week_timeslots": [{
+            "recurrence": ["monday"],
+            "timeslots": [{
+                "start_time": {"kind": "time", "time": {"hour": 7, "minute": 0, "second": 0}},
+                "target": {"rid": "scene-1", "rtype": "scene"}
+            }]
+        }],
+        "transition_duration": 420000,
+        "recall": {"action": "activate"}
+    })
+}
+
+fn behavior_create_value() -> Value {
+    json!({
+        "script_id": "script-1",
+        "enabled": true,
+        "configuration": {"duration": 60000},
+        "metadata": {"name": "Ramp instance"}
+    })
+}
+
+fn scene_create_value() -> Value {
+    json!({
+        "metadata": {"name": "Evening"},
+        "group": {"rid": "room-1", "rtype": "room"},
+        "actions": [{
+            "target": {"rid": "light-1", "rtype": "light"},
+            "action": {
+                "on": {"on": true},
+                "dimming": {"brightness": 40.0},
+                "dynamics": {"duration": 600000}
+            }
+        }],
+        "speed": 0.5,
+        "auto_dynamic": false
+    })
+}
+
+#[test]
+fn scheduling_write_schemas_require_ids_payloads_and_caps() {
+    for tool in [CREATE_SMART_SCENE_TOOL, CREATE_BEHAVIOR_INSTANCE_TOOL, CREATE_SCENE_TOOL] {
+        let parameters = definition(tool).parameters().clone();
+        assert_eq!(parameters["type"], "object", "{tool}");
+        assert_eq!(parameters["additionalProperties"], false, "{tool}");
+        let properties = parameters["properties"].as_object().expect("properties");
+        assert!(properties.contains_key("verify"), "{tool}");
+        assert!(properties.contains_key("request_id"), "{tool}");
+        assert!(!parameters["required"]
+            .as_array()
+            .expect("required")
+            .iter()
+            .any(|item| item == "verify"));
+    }
+    let smart = definition(CREATE_SMART_SCENE_TOOL).parameters().clone();
+    assert_eq!(smart["required"], json!(["metadata", "group", "week_timeslots"]));
+    assert_eq!(
+        smart["properties"]["transition_duration"]["maximum"],
+        json!(MAX_TRANSITION_DURATION_MS)
+    );
+    assert_eq!(
+        smart["properties"]["group"]["properties"]["rtype"]["enum"],
+        json!(["room", "zone"])
+    );
+    let update = definition(UPDATE_SMART_SCENE_TOOL).parameters().clone();
+    assert_eq!(update["required"], json!(["id"]));
+    assert_eq!(
+        update["properties"]["transition_duration"]["maximum"],
+        json!(MAX_TRANSITION_DURATION_MS)
+    );
+    let behavior = definition(CREATE_BEHAVIOR_INSTANCE_TOOL).parameters().clone();
+    assert_eq!(
+        behavior["required"],
+        json!(["script_id", "enabled", "configuration"])
+    );
+    let behavior_update = definition(UPDATE_BEHAVIOR_INSTANCE_TOOL).parameters().clone();
+    assert_eq!(behavior_update["required"], json!(["id"]));
+    let scene = definition(CREATE_SCENE_TOOL).parameters().clone();
+    assert_eq!(scene["required"], json!(["metadata", "group", "actions"]));
+    assert_eq!(scene["properties"]["speed"]["maximum"], json!(SPEED_MAX));
+    for tool in [
+        DELETE_SMART_SCENE_TOOL,
+        DELETE_BEHAVIOR_INSTANCE_TOOL,
+        DELETE_SCENE_TOOL,
+    ] {
+        let parameters = definition(tool).parameters().clone();
+        assert_eq!(parameters["required"], json!(["id"]), "{tool}");
+        assert_eq!(parameters["additionalProperties"], false, "{tool}");
+        assert!(sorted_keys(&parameters["properties"])
+            .contains(&"verify".to_owned()));
+    }
+}
+
+#[test]
+fn smart_scene_write_tools_validate_and_call_backend() {
+    let backend = FakeBackend::new();
+    let create = smart_scene_create_value();
+    let outcome = execute_tool(&backend, CREATE_SMART_SCENE_TOOL, &create);
+    let success = assert_success(&outcome);
+    assert_eq!(success["result"]["resource_id"], json!("smart-new"));
+    assert_eq!(success["result"]["resource_type"], json!("smart_scene"));
+    assert_eq!(success["result"]["state"], create);
+    assert_eq!(success["result"]["observed"], create);
+    assert_eq!(success["result"]["verified"], json!(true));
+    assert_eq!(success["result"]["status"], json!("applied_verified"));
+    assert_eq!(success["result"]["reason"], json!("confirmed"));
+    assert_eq!(
+        backend.calls(),
+        vec![RecordedCall::CreateSmartScene {
+            request: create.clone(),
+        }]
+    );
+    let default = backend.last_verification.lock().expect("verification lock").expect("set");
+    assert!(default.is_enabled());
+    assert_eq!(default.max_ms(5000), 5000);
+
+    let update = json!({"id": "smart-1", "transition_duration": 420000});
+    let outcome = execute_tool(&backend, UPDATE_SMART_SCENE_TOOL, &update);
+    let success = assert_success(&outcome);
+    assert_eq!(success["result"]["resource_id"], json!("smart-1"));
+    assert_eq!(success["result"]["state"], json!({"transition_duration": 420000}));
+    assert_eq!(
+        backend.calls().last().cloned(),
+        Some(RecordedCall::UpdateSmartScene {
+            id: "smart-1".to_owned(),
+            request: json!({"transition_duration": 420000}),
+        })
+    );
+
+    let outcome = execute_tool(
+        &backend,
+        DELETE_SMART_SCENE_TOOL,
+        &json!({"id": "smart-1", "verify": false, "request_id": "req-smart"}),
+    );
+    let success = assert_success(&outcome);
+    assert_eq!(success["result"]["resource_id"], json!("smart-1"));
+    assert_eq!(success["result"]["state"], Value::Null);
+    assert_eq!(success["result"]["request_id"], json!("req-smart"));
+    assert!(!backend
+        .last_verification
+        .lock()
+        .expect("verification lock")
+        .expect("set")
+        .is_enabled());
+
+    let cases: Vec<(Value, &str)> = vec![
+        (
+            json!({"group": {"rid": "room-1", "rtype": "room"}, "week_timeslots": []}),
+            "missing required argument: metadata",
+        ),
+        (
+            json!({"metadata": {"name": "Ramp"}, "group": {"rid": "room-1", "rtype": "light"}, "week_timeslots": smart_scene_create_value()["week_timeslots"]}),
+            "smart scene group rtype must be room or zone",
+        ),
+        (
+            json!({"metadata": {"name": "Ramp"}, "group": {"rid": "room-1", "rtype": "room"}, "week_timeslots": smart_scene_create_value()["week_timeslots"], "transition_duration": MAX_TRANSITION_DURATION_MS + 1}),
+            "smart scene transition_duration must be at most 6000000 ms",
+        ),
+        (
+            json!({"metadata": {"name": "Ramp"}, "group": {"rid": "room-1", "rtype": "room"}, "week_timeslots": smart_scene_create_value()["week_timeslots"], "recall": {"action": "brisk"}}),
+            "invalid smart scene create request: unknown variant `brisk`, expected `activate` or `deactivate`",
+        ),
+    ];
+    let before = backend.calls().len();
+    for (arguments, message) in cases {
+        let outcome = execute_tool(&backend, CREATE_SMART_SCENE_TOOL, &arguments);
+        assert_error(&outcome, "validation", message);
+    }
+    for arguments in [
+        json!({"id": "smart-1"}),
+        json!({"id": "smart-1", "transition_duration": MAX_TRANSITION_DURATION_MS + 1}),
+        json!({"id": "bad id"}),
+    ] {
+        let outcome = execute_tool(&backend, UPDATE_SMART_SCENE_TOOL, &arguments);
+        assert_eq!(outcome.error_category(), Some("validation"));
+    }
+    for arguments in [json!({}), json!({"id": "bad id"})] {
+        let outcome = execute_tool(&backend, DELETE_SMART_SCENE_TOOL, &arguments);
+        assert_eq!(outcome.error_category(), Some("validation"));
+    }
+    assert_eq!(backend.calls().len(), before + 0);
+}
+
+#[test]
+fn behavior_instance_write_tools_validate_and_call_backend() {
+    let backend = FakeBackend::new();
+    let create = behavior_create_value();
+    let outcome = execute_tool(&backend, CREATE_BEHAVIOR_INSTANCE_TOOL, &create);
+    let success = assert_success(&outcome);
+    assert_eq!(success["result"]["resource_id"], json!("behavior-new"));
+    assert_eq!(success["result"]["resource_type"], json!("behavior_instance"));
+    assert_eq!(success["result"]["state"], create);
+    assert_eq!(
+        backend.calls(),
+        vec![RecordedCall::CreateBehaviorInstance {
+            request: create.clone(),
+        }]
+    );
+
+    let update = json!({"id": "instance-1", "configuration": {"duration": 30000}});
+    let outcome = execute_tool(&backend, UPDATE_BEHAVIOR_INSTANCE_TOOL, &update);
+    let success = assert_success(&outcome);
+    assert_eq!(success["result"]["resource_id"], json!("instance-1"));
+    assert_eq!(
+        success["result"]["state"],
+        json!({"configuration": {"duration": 30000}})
+    );
+
+    let outcome = execute_tool(
+        &backend,
+        DELETE_BEHAVIOR_INSTANCE_TOOL,
+        &json!({"id": "instance-1"}),
+    );
+    assert_success(&outcome);
+
+    let cases = vec![
+        (
+            json!({"enabled": true, "configuration": {}}),
+            "missing required argument: script_id",
+        ),
+        (
+            json!({"script_id": "bad id", "enabled": true, "configuration": {}}),
+            "invalid behavior instance create request: validation: resource ID contains invalid characters",
+        ),
+        (
+            json!({"script_id": "script-1", "enabled": "yes", "configuration": {}}),
+            "invalid behavior instance create request: invalid type: string \"yes\", expected a boolean",
+        ),
+        (
+            json!({"script_id": "script-1", "enabled": true, "configuration": []}),
+            "invalid behavior instance create request: invalid type: sequence, expected a map",
+        ),
+        (
+            json!({"script_id": "script-1", "enabled": true, "configuration": {}, "metadata": {"name": ""}}),
+            "metadata.name must be between 1 and 32 characters",
+        ),
+    ];
+    let before = backend.calls().len();
+    for (arguments, message) in cases {
+        let outcome = execute_tool(&backend, CREATE_BEHAVIOR_INSTANCE_TOOL, &arguments);
+        assert_error(&outcome, "validation", message);
+    }
+    for arguments in [
+        json!({"id": "instance-1"}),
+        json!({"id": "instance-1", "configuration": "bad"}),
+    ] {
+        let outcome = execute_tool(&backend, UPDATE_BEHAVIOR_INSTANCE_TOOL, &arguments);
+        assert_eq!(outcome.error_category(), Some("validation"));
+    }
+    assert_eq!(backend.calls().len(), before);
+}
+
+#[test]
+fn scene_write_tools_validate_and_call_backend() {
+    let backend = FakeBackend::new();
+    let create = scene_create_value();
+    let outcome = execute_tool(&backend, CREATE_SCENE_TOOL, &create);
+    let success = assert_success(&outcome);
+    assert_eq!(success["result"]["resource_id"], json!("scene-new"));
+    assert_eq!(success["result"]["resource_type"], json!("scene"));
+    assert_eq!(success["result"]["state"], create);
+    assert_eq!(
+        backend.calls(),
+        vec![RecordedCall::CreateScene {
+            request: create.clone(),
+        }]
+    );
+    let outcome = execute_tool(&backend, DELETE_SCENE_TOOL, &json!({"id": "scene-1"}));
+    let success = assert_success(&outcome);
+    assert_eq!(success["result"]["resource_id"], json!("scene-1"));
+    assert_eq!(success["result"]["resource_type"], json!("scene"));
+
+    let bad_cases: Vec<(Value, &str)> = vec![
+        (
+            json!({"group": {"rid": "room-1", "rtype": "room"}, "actions": []}),
+            "missing required argument: metadata",
+        ),
+        (
+            json!({"metadata": {"name": "Evening"}, "group": {"rid": "room-1", "rtype": "light"}, "actions": []}),
+            "scene group rtype must be room or zone",
+        ),
+        (
+            json!({"metadata": {"name": "Evening"}, "group": {"rid": "room-1", "rtype": "room"}, "actions": [{"target": {"rid": "light-1", "rtype": "light"}, "action": {}}]}),
+            "scene action must set at least one field",
+        ),
+        (
+            json!({"metadata": {"name": "Evening"}, "group": {"rid": "room-1", "rtype": "room"}, "actions": [], "speed": 2.0}),
+            "scene speed must be within 0 and 1",
+        ),
+        (
+            json!({"metadata": {"name": "Evening"}, "group": {"rid": "room-1", "rtype": "room"}, "actions": [{"target": {"rid": "light-1", "rtype": "light"}, "action": {"dynamics": {"duration": 6000001}}}]}),
+            "dynamics duration must be at most 6000000 ms",
+        ),
+    ];
+    let before = backend.calls().len();
+    for (arguments, message) in bad_cases {
+        let outcome = execute_tool(&backend, CREATE_SCENE_TOOL, &arguments);
+        assert_error(&outcome, "validation", message);
+    }
+    let outcome = execute_tool(&backend, DELETE_SCENE_TOOL, &json!({}));
+    assert_eq!(outcome.error_category(), Some("validation"));
+    assert_eq!(backend.calls().len(), before);
+}
+
+#[test]
+fn scheduling_write_rejection_returns_rejected_result_and_diagnostics() {
+    let mut backend = FakeBackend::new();
+    let id = ResourceId::parse("smart-1").expect("smart scene id");
+    backend.resource_write_result = Some(
+        HueWriteResult::new(
+            id,
+            ResourceType::SmartScene,
+            json!({"transition_duration": 1000}),
+            false,
+            json!({"transition_duration": 300000}),
+            vec!["bad schedule".to_owned()],
+        )
+        .with_status_reason(WriteStatus::Rejected, WriteReason::Rejected)
+        .with_states(
+            json!({"transition_duration": 300000}),
+            json!({"transition_duration": 1000}),
+            json!({"transition_duration": 300000}),
+            Vec::new(),
+        ),
+    );
+    let outcome = execute_tool(
+        &backend,
+        UPDATE_SMART_SCENE_TOOL,
+        &json!({"id": "smart-1", "transition_duration": 1000}),
+    );
+    assert!(outcome.is_error());
+    assert_eq!(outcome.error_category(), Some("rejected"));
+    assert_eq!(
+        outcome_json(&outcome),
+        json!({
+            "ok": false,
+            "error": {
+                "category": "rejected",
+                "message": "write rejected for smart_scene smart-1",
+                "results": [{
+                    "resource_id": "smart-1",
+                    "resource_type": "smart_scene",
+                    "state": {"transition_duration": 1000},
+                    "verified": false,
+                    "status": "rejected",
+                    "reason": "rejected",
+                    "observed": {"transition_duration": 300000},
+                    "pre_state": {"transition_duration": 300000},
+                    "expected": {"transition_duration": 1000},
+                    "post_state": {"transition_duration": 300000},
+                    "changed_fields": [],
+                    "affected_light_ids": [],
+                    "skipped_light_ids": [],
+                    "verification_attempts": [],
+                    "diagnostics": ["bad schedule"]
+                }],
+                "diagnostics": ["bad schedule"]
+            }
+        })
+    );
+
+    let mut backend = FakeBackend::new();
+    backend.resource_write_error = Some(HueError::rejected(
+        "behavior instance create command was rejected by the bridge: bad config",
+        vec!["bad config".to_owned()],
+    ));
+    let outcome = execute_tool(
+        &backend,
+        CREATE_BEHAVIOR_INSTANCE_TOOL,
+        &behavior_create_value(),
+    );
+    assert!(outcome.is_error());
+    assert_eq!(outcome.error_category(), Some("rejected"));
+    assert_eq!(
+        outcome_json(&outcome),
+        json!({
+            "ok": false,
+            "error": {
+                "category": "rejected",
+                "message": "behavior instance create command was rejected by the bridge: bad config",
+                "diagnostics": ["bad config"]
+            }
         })
     );
 }

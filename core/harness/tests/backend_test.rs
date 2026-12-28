@@ -21,8 +21,10 @@ use libhue::state::{
     XyColor,
 };
 use libhue::{
-    BridgeEndpoint, BridgeTrustConfig, DiagnosticResourceType, ErrorCategory, GroupedLightState,
-    HueClientOptions, HttpTimeouts, LightState, ResourceId, ResourceType, RetryPolicy, SceneRecall,
+    BehaviorInstanceCreate, BehaviorInstanceUpdate, BridgeEndpoint, BridgeTrustConfig,
+    DiagnosticResourceType, ErrorCategory, GroupedLightState, HueClientOptions, HttpTimeouts,
+    LightState, ResourceId, ResourceType, RetryPolicy, SceneCreate, SceneRecall,
+    SmartSceneCreate, SmartSceneUpdate,
 };
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -144,6 +146,14 @@ impl BridgeState {
         resources.push(resource);
     }
 
+    fn remove_resource(&self, kind: &str, id: &str) {
+        let mut resources = self.resources.lock().expect("resources lock");
+        resources.retain(|existing| {
+            !(existing.get("id").and_then(Value::as_str) == Some(id)
+                && existing.get("type").and_then(Value::as_str) == Some(kind))
+        });
+    }
+
     fn fail_next_seeds(&self, count: usize) {
         self.fail_seeds.store(count, Ordering::SeqCst);
     }
@@ -167,17 +177,29 @@ impl BridgeState {
             .count()
     }
 
-    fn emit_update(&self, event_id: &str, resources: Vec<Value>) {
+    fn emit_event(&self, operation: &str, event_id: &str, resources: Vec<Value>) {
         let payload = serde_json::to_string(&json!([{
             "id": event_id,
             "creationtime": "2026-12-27T00:00:00Z",
-            "type": "update",
+            "type": operation,
             "data": resources
         }]))
         .expect("payload");
         let _ = self.events.send(StreamMessage::Data(format!(
             "id: {event_id}\ndata: {payload}\n\n"
         )));
+    }
+
+    fn emit_update(&self, event_id: &str, resources: Vec<Value>) {
+        self.emit_event("update", event_id, resources);
+    }
+
+    fn emit_add(&self, event_id: &str, resources: Vec<Value>) {
+        self.emit_event("add", event_id, resources);
+    }
+
+    fn emit_delete(&self, event_id: &str, resources: Vec<Value>) {
+        self.emit_event("delete", event_id, resources);
     }
 
     fn close_streams(&self) {
@@ -424,7 +446,10 @@ async fn serve_connection(
                 || path.starts_with("/clip/v2/resource/scene/")
                 || path.starts_with("/clip/v2/resource/room/")
                 || path.starts_with("/clip/v2/resource/zone/")
-                || path.starts_with("/clip/v2/resource/grouped_light/") =>
+                || path.starts_with("/clip/v2/resource/grouped_light/")
+                || path.starts_with("/clip/v2/resource/smart_scene/")
+                || path.starts_with("/clip/v2/resource/behavior_instance/")
+                || path.starts_with("/clip/v2/resource/behavior_script/") =>
         {
             let mut segments = path.rsplit('/');
             let id = segments.next().unwrap_or_default();
@@ -437,7 +462,9 @@ async fn serve_connection(
         ("PUT", path)
             if path.starts_with("/clip/v2/resource/light/")
                 || path.starts_with("/clip/v2/resource/grouped_light/")
-                || path.starts_with("/clip/v2/resource/scene/") =>
+                || path.starts_with("/clip/v2/resource/scene/")
+                || path.starts_with("/clip/v2/resource/smart_scene/")
+                || path.starts_with("/clip/v2/resource/behavior_instance/") =>
         {
             if state
                 .fail_puts
@@ -475,6 +502,72 @@ async fn serve_connection(
                 }
                 let identifier = json!({"rid": id, "rtype": kind});
                 (200, BridgeState::envelope(vec![identifier]))
+            }
+        }
+        ("POST", path)
+            if path == "/clip/v2/resource/smart_scene"
+                || path == "/clip/v2/resource/behavior_instance"
+                || path == "/clip/v2/resource/scene" =>
+        {
+            if state
+                .fail_puts
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok()
+            {
+                (400, "{\"errors\":[{\"description\":\"rejected\"}],\"data\":[]}".to_owned())
+            } else if state
+                .advisory_puts
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok()
+            {
+                (
+                    200,
+                    "{\"errors\":[{\"description\":\"bridge reported communication issues\"}],\"data\":[]}"
+                        .to_owned(),
+                )
+            } else {
+                let (kind, id) = match path {
+                    "/clip/v2/resource/smart_scene" => ("smart_scene", "smart-new"),
+                    "/clip/v2/resource/behavior_instance" => ("behavior_instance", "behavior-new"),
+                    _ => ("scene", "scene-new"),
+                };
+                (200, BridgeState::envelope(vec![json!({"rid": id, "rtype": kind})]))
+            }
+        }
+        ("DELETE", path)
+            if path.starts_with("/clip/v2/resource/smart_scene/")
+                || path.starts_with("/clip/v2/resource/behavior_instance/")
+                || path.starts_with("/clip/v2/resource/scene/") =>
+        {
+            if state
+                .fail_puts
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok()
+            {
+                (400, "{\"errors\":[{\"description\":\"rejected\"}],\"data\":[]}".to_owned())
+            } else if state
+                .advisory_puts
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok()
+            {
+                (
+                    200,
+                    "{\"errors\":[{\"description\":\"bridge reported communication issues\"}],\"data\":[]}"
+                        .to_owned(),
+                )
+            } else {
+                let mut segments = path.rsplit('/');
+                let id = segments.next().unwrap_or_default();
+                let kind = segments.next().unwrap_or_default();
+                (200, BridgeState::envelope(vec![json!({"rid": id, "rtype": kind})]))
             }
         }
         _ => (404, BridgeState::envelope(vec![])),
@@ -4814,6 +4907,550 @@ fn scheduling_and_diagnostic_missing_ids_return_not_found() {
         .list_resources(DiagnosticResourceType::DeviceSoftwareUpdate)
         .expect("empty diagnostic type");
     assert!(update_resources.value().is_empty());
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+fn smart_scene_create_request() -> SmartSceneCreate {
+    serde_json::from_value(json!({
+        "metadata": {"name": "Ramp"},
+        "group": {"rid": "room-1", "rtype": "room"},
+        "week_timeslots": [{
+            "recurrence": ["monday"],
+            "timeslots": [{
+                "start_time": {"kind": "time", "time": {"hour": 7, "minute": 30}},
+                "target": {"rid": "scene-1", "rtype": "scene"}
+            }]
+        }],
+        "transition_duration": 300000,
+        "recall": {"action": "activate"}
+    }))
+    .expect("smart scene create request")
+}
+
+fn behavior_instance_create_request(configuration: Value) -> BehaviorInstanceCreate {
+    serde_json::from_value(json!({
+        "script_id": "script-1",
+        "enabled": true,
+        "configuration": configuration
+    }))
+    .expect("behavior instance create request")
+}
+
+fn behavior_instance_update_request(body: Value) -> BehaviorInstanceUpdate {
+    serde_json::from_value(body).expect("behavior instance update request")
+}
+
+fn scene_create_request() -> SceneCreate {
+    serde_json::from_value(json!({
+        "metadata": {"name": "Evening"},
+        "group": {"rid": "room-1", "rtype": "room"},
+        "actions": [{
+            "target": {"rid": "light-1", "rtype": "light"},
+            "action": {"on": {"on": true}, "dimming": {"brightness": 40.0}}
+        }],
+        "speed": 0.5,
+        "auto_dynamic": false
+    }))
+    .expect("scene create request")
+}
+
+#[test]
+fn smart_scene_writes_confirm_through_events_and_report_state_changes() {
+    let server = TestBridge::start(scheduling_resources("Desk Lamp", "active", "running"));
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("smart scene post request", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("POST", "/clip/v2/resource/smart_scene") == 1
+        });
+        let resource = smart_scene_json("smart-new", "Ramp", "active");
+        state_for_emitter.add_resource(resource.clone());
+        state_for_emitter.emit_add("evt-smart-add", vec![resource]);
+    });
+    let created = backend
+        .create_smart_scene(&smart_scene_create_request())
+        .expect("create smart scene");
+    emitter.join().expect("join emitter");
+    assert_eq!(created.resource_id(), &resource_id("smart-new"));
+    assert_eq!(created.resource_type(), ResourceType::SmartScene);
+    assert!(created.verified());
+    assert_eq!(created.status(), WriteStatus::AppliedVerified);
+    assert_eq!(created.reason(), WriteReason::Confirmed);
+    assert_eq!(created.pre_state(), &Value::Null);
+    assert!(created.changed_fields().contains(&"metadata".to_owned()));
+    assert!(created.written_at().is_some());
+    assert!(created.confirmed_at().is_some());
+    assert!(!created.verification_attempts().is_empty());
+    assert_eq!(
+        created.observed()["transition_duration"],
+        json!(300000)
+    );
+
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("smart scene put request", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/smart_scene/smart-new") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-smart-update",
+            vec![json!({
+                "id": "smart-new",
+                "type": "smart_scene",
+                "transition_duration": 420000
+            })],
+        );
+    });
+    let update: SmartSceneUpdate =
+        serde_json::from_value(json!({"transition_duration": 420000})).expect("update");
+    let updated = backend
+        .update_smart_scene(&resource_id("smart-new"), &update)
+        .expect("update smart scene");
+    emitter.join().expect("join emitter");
+    assert!(updated.verified());
+    assert_eq!(updated.changed_fields(), &["transition_duration".to_owned()]);
+    assert_eq!(updated.pre_state()["transition_duration"], json!(300000));
+    assert_eq!(updated.post_state()["transition_duration"], json!(420000));
+    assert_eq!(updated.expected(), &json!({"transition_duration": 420000}));
+
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("smart scene delete request", Duration::from_secs(2), || {
+            state_for_emitter.count_requests(
+                "DELETE",
+                "/clip/v2/resource/smart_scene/smart-new",
+            ) == 1
+        });
+        state_for_emitter.remove_resource("smart_scene", "smart-new");
+        state_for_emitter.emit_delete(
+            "evt-smart-delete",
+            vec![json!({"id": "smart-new", "type": "smart_scene"})],
+        );
+    });
+    let deleted = backend
+        .delete_smart_scene(&resource_id("smart-new"))
+        .expect("delete smart scene");
+    emitter.join().expect("join emitter");
+    assert!(deleted.verified());
+    assert_eq!(deleted.observed(), &Value::Null);
+    assert_eq!(deleted.post_state(), &Value::Null);
+    assert_eq!(deleted.pre_state()["transition_duration"], json!(420000));
+    assert!(deleted.changed_fields().contains(&"metadata".to_owned()));
+    assert!(deleted.written_at().is_some());
+    assert!(deleted.confirmed_at().is_some());
+    assert!(!deleted.verification_attempts().is_empty());
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn behavior_instance_writes_validate_configuration_and_confirm() {
+    let server = TestBridge::start(scheduling_resources("Desk Lamp", "active", "running"));
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("behavior post request", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("POST", "/clip/v2/resource/behavior_instance") == 1
+        });
+        let resource = behavior_instance_json("behavior-new", "running");
+        state_for_emitter.add_resource(resource.clone());
+        state_for_emitter.emit_add("evt-behavior-add", vec![resource]);
+    });
+    let created = backend
+        .create_behavior_instance(&behavior_instance_create_request(
+            json!({"duration": 60000}),
+        ))
+        .expect("create behavior instance");
+    emitter.join().expect("join emitter");
+    assert_eq!(created.resource_id(), &resource_id("behavior-new"));
+    assert_eq!(created.resource_type(), ResourceType::BehaviorInstance);
+    assert!(created.verified());
+    assert_eq!(created.status(), WriteStatus::AppliedVerified);
+    assert_eq!(created.observed()["configuration"]["duration"], json!(60000));
+    assert_eq!(
+        server
+            .state
+            .count_requests("POST", "/clip/v2/resource/behavior_instance"),
+        1
+    );
+
+    let invalid = backend
+        .create_behavior_instance(&behavior_instance_create_request(
+            json!({"duration": "long"}),
+        ))
+        .expect_err("invalid behavior configuration");
+    assert_eq!(invalid.category(), ErrorCategory::Validation);
+    assert!(
+        invalid.context().contains("configuration.duration"),
+        "{}",
+        invalid.context()
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("POST", "/clip/v2/resource/behavior_instance"),
+        1
+    );
+
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("behavior put request", Duration::from_secs(2), || {
+            state_for_emitter.count_requests(
+                "PUT",
+                "/clip/v2/resource/behavior_instance/instance-1",
+            ) == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-behavior-update",
+            vec![json!({
+                "id": "instance-1",
+                "type": "behavior_instance",
+                "enabled": false,
+                "configuration": {"duration": 30000}
+            })],
+        );
+    });
+    let update = behavior_instance_update_request(json!({
+        "enabled": false,
+        "configuration": {"duration": 30000}
+    }));
+    let updated = backend
+        .update_behavior_instance(&resource_id("instance-1"), &update)
+        .expect("update behavior instance");
+    emitter.join().expect("join emitter");
+    assert!(updated.verified());
+    assert_eq!(
+        updated.changed_fields(),
+        &["configuration".to_owned(), "enabled".to_owned()]
+    );
+    assert_eq!(updated.post_state()["enabled"], json!(false));
+
+    let invalid_update = behavior_instance_update_request(json!({
+        "configuration": {"other": 1}
+    }));
+    let error = backend
+        .update_behavior_instance(&resource_id("instance-1"), &invalid_update)
+        .expect_err("invalid behavior update");
+    assert_eq!(error.category(), ErrorCategory::Validation);
+    assert!(error.context().contains("configuration.duration"));
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/behavior_instance/instance-1"),
+        1
+    );
+
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("behavior delete request", Duration::from_secs(2), || {
+            state_for_emitter.count_requests(
+                "DELETE",
+                "/clip/v2/resource/behavior_instance/instance-1",
+            ) == 1
+        });
+        state_for_emitter.remove_resource("behavior_instance", "instance-1");
+        state_for_emitter.emit_delete(
+            "evt-behavior-delete",
+            vec![json!({"id": "instance-1", "type": "behavior_instance"})],
+        );
+    });
+    let deleted = backend
+        .delete_behavior_instance(&resource_id("instance-1"))
+        .expect("delete behavior instance");
+    emitter.join().expect("join emitter");
+    assert!(deleted.verified());
+    assert_eq!(deleted.observed(), &Value::Null);
+    assert_eq!(deleted.pre_state()["enabled"], json!(false));
+    assert!(deleted.changed_fields().contains(&"configuration".to_owned()));
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn scene_writes_confirm_through_events() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+        room_json(),
+        grouped_light_json(),
+        scene_json(),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("scene post request", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("POST", "/clip/v2/resource/scene") == 1
+        });
+        let resource = json!({
+            "id": "scene-new",
+            "type": "scene",
+            "metadata": {"name": "Evening"},
+            "group": {"rid": "room-1", "rtype": "room"},
+            "actions": [{
+                "target": {"rid": "light-1", "rtype": "light"},
+                "action": {"on": {"on": true}, "dimming": {"brightness": 40.0}}
+            }],
+            "speed": 0.5,
+            "auto_dynamic": false
+        });
+        state_for_emitter.add_resource(resource.clone());
+        state_for_emitter.emit_add("evt-scene-add", vec![resource]);
+    });
+    let created = backend
+        .create_scene(&scene_create_request())
+        .expect("create scene");
+    emitter.join().expect("join emitter");
+    assert_eq!(created.resource_id(), &resource_id("scene-new"));
+    assert_eq!(created.resource_type(), ResourceType::Scene);
+    assert!(created.verified());
+    assert_eq!(created.status(), WriteStatus::AppliedVerified);
+    for field in ["actions", "auto_dynamic", "group", "metadata", "speed"] {
+        assert!(
+            created.changed_fields().contains(&field.to_owned()),
+            "missing changed field {field}"
+        );
+    }
+
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("scene delete request", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("DELETE", "/clip/v2/resource/scene/scene-1") == 1
+        });
+        state_for_emitter.remove_resource("scene", "scene-1");
+        state_for_emitter.emit_delete(
+            "evt-scene-delete",
+            vec![json!({"id": "scene-1", "type": "scene"})],
+        );
+    });
+    let deleted = backend
+        .delete_scene(&resource_id("scene-1"))
+        .expect("delete scene");
+    emitter.join().expect("join emitter");
+    assert!(deleted.verified());
+    assert_eq!(deleted.observed(), &Value::Null);
+    assert_eq!(deleted.pre_state()["metadata"]["name"], json!("Relax"));
+    assert!(deleted.changed_fields().contains(&"metadata".to_owned()));
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn scheduling_writes_with_verify_false_refresh_observed_unverified() {
+    let server = TestBridge::start(scheduling_resources("Desk Lamp", "active", "running"));
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+
+    server.state.remove_resource("smart_scene", "smart-1");
+    let deleted = backend
+        .delete_smart_scene_with_verification(
+            &resource_id("smart-1"),
+            Verification::disabled(),
+        )
+        .expect("delete smart scene unverified");
+    assert!(!deleted.verified());
+    assert_eq!(deleted.status(), WriteStatus::AppliedUnverified);
+    assert_eq!(deleted.reason(), WriteReason::VerificationDisabled);
+    assert_eq!(deleted.observed(), &Value::Null);
+    assert_eq!(deleted.post_state(), &Value::Null);
+    assert_eq!(deleted.pre_state()["metadata"]["name"], json!("Wake"));
+    assert!(deleted.written_at().is_some());
+    assert!(deleted.confirmed_at().is_none());
+    assert!(deleted.verification_attempts().is_empty());
+
+    let created_resource = json!({
+        "id": "behavior-new",
+        "type": "behavior_instance",
+        "script_id": "script-1",
+        "enabled": true,
+        "configuration": {"duration": 60000}
+    });
+    server.state.add_resource(created_resource);
+    let created = backend
+        .create_behavior_instance_with_verification(
+            &behavior_instance_create_request(json!({"duration": 60000})),
+            Verification::disabled(),
+        )
+        .expect("create behavior instance unverified");
+    assert!(!created.verified());
+    assert_eq!(created.status(), WriteStatus::AppliedUnverified);
+    assert_eq!(created.reason(), WriteReason::VerificationDisabled);
+    assert_eq!(created.resource_id(), &resource_id("behavior-new"));
+    assert_eq!(created.observed()["configuration"]["duration"], json!(60000));
+    assert_eq!(created.post_state()["enabled"], json!(true));
+    assert!(created.verification_attempts().is_empty());
+
+    let scene_resource = json!({
+        "id": "scene-new",
+        "type": "scene",
+        "metadata": {"name": "Evening"},
+        "group": {"rid": "room-1", "rtype": "room"},
+        "actions": [{
+            "target": {"rid": "light-1", "rtype": "light"},
+            "action": {"on": {"on": true}, "dimming": {"brightness": 40.0}}
+        }],
+        "speed": 0.5,
+        "auto_dynamic": false
+    });
+    server.state.add_resource(scene_resource);
+    let created_scene = backend
+        .create_scene_with_verification(&scene_create_request(), Verification::disabled())
+        .expect("create scene unverified");
+    assert!(!created_scene.verified());
+    assert_eq!(created_scene.resource_id(), &resource_id("scene-new"));
+    assert_eq!(created_scene.status(), WriteStatus::AppliedUnverified);
+    assert_eq!(created_scene.post_state()["metadata"]["name"], json!("Evening"));
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn scheduling_write_rejection_reports_rejected_result_and_diagnostics() {
+    let server = TestBridge::start(scheduling_resources("Desk Lamp", "active", "running"));
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+
+    server.state.advisory_next_puts(1);
+    let update: SmartSceneUpdate =
+        serde_json::from_value(json!({"transition_duration": 1000})).expect("update");
+    let rejected = backend
+        .update_smart_scene(&resource_id("smart-1"), &update)
+        .expect("rejected smart scene update result");
+    assert!(!rejected.verified());
+    assert_eq!(rejected.status(), WriteStatus::Rejected);
+    assert_eq!(rejected.reason(), WriteReason::Rejected);
+    assert_eq!(
+        rejected.diagnostics(),
+        &["bridge reported communication issues".to_owned()]
+    );
+    assert_eq!(rejected.observed()["transition_duration"], json!(300000));
+    assert_eq!(rejected.pre_state()["transition_duration"], json!(300000));
+    assert!(rejected.changed_fields().is_empty());
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/smart_scene/smart-1"),
+        1
+    );
+
+    server.state.advisory_next_puts(1);
+    let rejected_delete = backend
+        .delete_behavior_instance(&resource_id("instance-1"))
+        .expect("rejected behavior instance delete result");
+    assert!(!rejected_delete.verified());
+    assert_eq!(rejected_delete.status(), WriteStatus::Rejected);
+    assert_eq!(rejected_delete.pre_state()["enabled"], json!(true));
+    assert_eq!(
+        server
+            .state
+            .count_requests(
+                "DELETE",
+                "/clip/v2/resource/behavior_instance/instance-1",
+            ),
+        1
+    );
+    assert_eq!(
+        server.state.count_requests("GET", "/clip/v2/resource/behavior_instance/instance-1"),
+        1
+    );
+
+    server.state.advisory_next_puts(1);
+    let error = backend
+        .create_smart_scene(&smart_scene_create_request())
+        .expect_err("rejected smart scene create");
+    assert_eq!(error.category(), ErrorCategory::Rejected);
+    assert_eq!(
+        error.diagnostics(),
+        &["bridge reported communication issues".to_owned()]
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("POST", "/clip/v2/resource/smart_scene"),
+        1
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn behavior_instance_configuration_falls_back_when_script_is_missing() {
+    let server = TestBridge::start(scheduling_resources("Desk Lamp", "active", "running"));
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let resource = json!({
+        "id": "behavior-new",
+        "type": "behavior_instance",
+        "script_id": "script-missing",
+        "enabled": true,
+        "configuration": {"anything": 1}
+    });
+    server.state.add_resource(resource);
+    let request: BehaviorInstanceCreate = serde_json::from_value(json!({
+        "script_id": "script-missing",
+        "enabled": true,
+        "configuration": {"anything": 1}
+    }))
+    .expect("missing script request");
+    let created = backend
+        .create_behavior_instance_with_verification(&request, Verification::disabled())
+        .expect("fallback behavior instance create");
+    assert_eq!(created.resource_id(), &resource_id("behavior-new"));
+    assert_eq!(created.status(), WriteStatus::AppliedUnverified);
+    assert_eq!(
+        server
+            .state
+            .count_requests("POST", "/clip/v2/resource/behavior_instance"),
+        1
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("GET", "/clip/v2/resource/behavior_instance/behavior-new"),
+        1
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn scheduling_default_verify_cap_is_flat_not_duration_scaled() {
+    let server = TestBridge::start(scheduling_resources("Desk Lamp", "active", "running"));
+    let harness = server.harness_with(Duration::from_millis(80), reconnect_policy());
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let update: SmartSceneUpdate =
+        serde_json::from_value(json!({"transition_duration": 6_000_000})).expect("update");
+    let started = Instant::now();
+    let write = backend
+        .update_smart_scene_with_verification(
+            &resource_id("smart-1"),
+            &update,
+            Verification::default_enabled(),
+        )
+        .expect("long smart scene write");
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(1), "elapsed: {elapsed:?}");
+    assert!(!write.verified());
+    assert_eq!(write.status(), WriteStatus::AppliedUnverified);
+    assert_eq!(write.reason(), WriteReason::NoStateEcho);
+    assert_eq!(write.observed()["transition_duration"], json!(300000));
+    assert!(write.diagnostics().is_empty());
+    let read = backend
+        .get_smart_scene(&resource_id("smart-1"))
+        .expect("smart scene read");
+    assert!(read.transitions().is_empty());
     harness.shutdown().expect("shutdown");
     server.stop();
 }

@@ -3,9 +3,10 @@ use std::sync::Mutex;
 use std::thread::JoinHandle;
 
 use libhue::{
-    BridgeEndpoint, BridgeResource, BridgeTrustConfig, EventResource, HueClient,
-    HueClientOptions, HueError, LightState, GroupedLightState, MutationResult, ResourceId,
-    ResourceType, SceneRecall,
+    BehaviorInstanceCreate, BehaviorInstanceUpdate, BridgeEndpoint, BridgeResource,
+    BridgeTrustConfig, EventResource, GroupedLightState, HueClient, HueClientOptions, HueError,
+    LightState, MutationResult, ResourceId, ResourceType, SceneCreate, SceneRecall,
+    SmartSceneCreate, SmartSceneUpdate,
 };
 
 const MAX_PENDING_COMMANDS: usize = 32;
@@ -159,6 +160,65 @@ impl HueService {
     ) -> Result<MutationResult<SceneRecall>, HueError> {
         self.call(move |client, runtime| {
             runtime.block_on(client.recall_scene(&id, &recall))
+        })
+    }
+
+    pub fn create_smart_scene(&self, request: SmartSceneCreate) -> Result<ResourceId, HueError> {
+        self.call(move |client, runtime| {
+            runtime.block_on(client.create_smart_scene(&request))
+        })
+    }
+
+    pub fn update_smart_scene(
+        &self,
+        id: ResourceId,
+        request: SmartSceneUpdate,
+    ) -> Result<(), HueError> {
+        self.call(move |client, runtime| {
+            runtime.block_on(client.update_smart_scene(&id, &request))
+        })
+    }
+
+    pub fn delete_smart_scene(&self, id: ResourceId) -> Result<(), HueError> {
+        self.call(move |client, runtime| {
+            runtime.block_on(client.delete_smart_scene(&id))
+        })
+    }
+
+    pub fn create_behavior_instance(
+        &self,
+        request: BehaviorInstanceCreate,
+    ) -> Result<ResourceId, HueError> {
+        self.call(move |client, runtime| {
+            runtime.block_on(client.create_behavior_instance(&request))
+        })
+    }
+
+    pub fn update_behavior_instance(
+        &self,
+        id: ResourceId,
+        request: BehaviorInstanceUpdate,
+    ) -> Result<(), HueError> {
+        self.call(move |client, runtime| {
+            runtime.block_on(client.update_behavior_instance(&id, &request))
+        })
+    }
+
+    pub fn delete_behavior_instance(&self, id: ResourceId) -> Result<(), HueError> {
+        self.call(move |client, runtime| {
+            runtime.block_on(client.delete_behavior_instance(&id))
+        })
+    }
+
+    pub fn create_scene(&self, request: SceneCreate) -> Result<ResourceId, HueError> {
+        self.call(move |client, runtime| {
+            runtime.block_on(client.create_scene(&request))
+        })
+    }
+
+    pub fn delete_scene(&self, id: ResourceId) -> Result<(), HueError> {
+        self.call(move |client, runtime| {
+            runtime.block_on(client.delete_scene(&id))
         })
     }
 }
