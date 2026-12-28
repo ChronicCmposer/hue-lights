@@ -7,6 +7,11 @@ use serde_json::Value;
 
 use crate::{Baseline, SchedulerNotification, TargetResult, TargetSpec};
 
+pub const DEFAULT_OBSERVED_MAX_AGE_MS: u64 = 5_000;
+pub const MAX_OBSERVED_MAX_AGE_MS: u64 = 60_000;
+pub const DEFAULT_WRITE_VERIFY_MS: u64 = 5_000;
+pub const MAX_WRITE_VERIFY_MS: u64 = 86_400_000;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostError {
     message: String,
@@ -126,8 +131,43 @@ impl ObservedState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedStateRequest {
+    light_ids: Vec<String>,
+    max_age_ms: u64,
+}
+
+impl ObservedStateRequest {
+    pub fn new(light_ids: Vec<String>) -> Self {
+        Self {
+            light_ids,
+            max_age_ms: DEFAULT_OBSERVED_MAX_AGE_MS,
+        }
+    }
+
+    pub fn with_max_age_ms(mut self, max_age_ms: u64) -> Self {
+        self.max_age_ms = max_age_ms.min(MAX_OBSERVED_MAX_AGE_MS);
+        self
+    }
+
+    pub fn light_ids(&self) -> &[String] {
+        &self.light_ids
+    }
+
+    pub fn max_age_ms(&self) -> u64 {
+        self.max_age_ms
+    }
+}
+
 pub trait ObservedStateReader: Send + Sync {
     fn read_observed_state(&self, light_ids: &[String]) -> Result<ObservedState, HostError>;
+
+    fn read_observed_state_bounded(
+        &self,
+        request: &ObservedStateRequest,
+    ) -> Result<ObservedState, HostError> {
+        self.read_observed_state(request.light_ids())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -153,10 +193,48 @@ impl LightWrite {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteVerification {
+    enabled: bool,
+    max_ms: u64,
+}
+
+impl WriteVerification {
+    pub fn default_enabled() -> Self {
+        Self {
+            enabled: true,
+            max_ms: DEFAULT_WRITE_VERIFY_MS,
+        }
+    }
+
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            max_ms: DEFAULT_WRITE_VERIFY_MS,
+        }
+    }
+
+    pub fn enabled_with(max_ms: u64) -> Self {
+        Self {
+            enabled: true,
+            max_ms: max_ms.min(MAX_WRITE_VERIFY_MS),
+        }
+    }
+
+    pub fn is_enabled(self) -> bool {
+        self.enabled
+    }
+
+    pub fn max_ms(self) -> u64 {
+        self.max_ms
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScheduledWriteRequest {
     job_id: String,
     writes: Vec<LightWrite>,
+    verification: WriteVerification,
 }
 
 impl ScheduledWriteRequest {
@@ -164,7 +242,13 @@ impl ScheduledWriteRequest {
         Self {
             job_id: job_id.into(),
             writes,
+            verification: WriteVerification::default_enabled(),
         }
+    }
+
+    pub fn with_verification(mut self, verification: WriteVerification) -> Self {
+        self.verification = verification;
+        self
     }
 
     pub fn job_id(&self) -> &str {
@@ -173,6 +257,10 @@ impl ScheduledWriteRequest {
 
     pub fn writes(&self) -> &[LightWrite] {
         &self.writes
+    }
+
+    pub fn verification(&self) -> WriteVerification {
+        self.verification
     }
 }
 

@@ -1,0 +1,873 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Map, Value, json};
+
+use crate::host::{
+    HostError, LightWrite, ObservedState, ObservedStateRequest, ObservedStateReader,
+    ScheduledWriteExecutor, ScheduledWriteOutcome, ScheduledWriteRequest,
+    SchedulerClock, SchedulerSleeper, TargetResolver, WriteVerification,
+};
+use crate::model::{
+    DriftChange, DriftTolerance, MAX_DIAGNOSTIC_BYTES, MAX_DIAGNOSTICS,
+    MAX_NOTIFICATION_TEXT_BYTES, MAX_SUMMARY_BYTES, OnDrift, ScheduledJob, SchedulerData,
+    SchedulerError, TargetResult, TargetResultStatus, TargetSpec, TerminalResult, TerminalStatus,
+    WriteSpec,
+};
+use crate::store::SchedulerStore;
+use libhue::LightState;
+
+pub const MAX_WRITE_ATTEMPTS: usize = 3;
+pub const RETRY_WINDOW_MS: u64 = 30_000;
+pub const RETRY_DELAYS_MS: [u64; MAX_WRITE_ATTEMPTS - 1] = [5_000, 15_000];
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum EngineError {
+    Store(SchedulerError),
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Store(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+impl From<SchedulerError> for EngineError {
+    fn from(error: SchedulerError) -> Self {
+        Self::Store(error)
+    }
+}
+
+#[derive(Clone)]
+pub struct EngineHost {
+    target_resolver: Arc<dyn TargetResolver>,
+    observed_reader: Arc<dyn ObservedStateReader>,
+    write_executor: Arc<dyn ScheduledWriteExecutor>,
+    clock: Arc<dyn SchedulerClock>,
+    sleeper: Arc<dyn SchedulerSleeper>,
+}
+
+impl EngineHost {
+    pub fn new(
+        target_resolver: Arc<dyn TargetResolver>,
+        observed_reader: Arc<dyn ObservedStateReader>,
+        write_executor: Arc<dyn ScheduledWriteExecutor>,
+        clock: Arc<dyn SchedulerClock>,
+        sleeper: Arc<dyn SchedulerSleeper>,
+    ) -> Self {
+        Self {
+            target_resolver,
+            observed_reader,
+            write_executor,
+            clock,
+            sleeper,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineReadiness {
+    now_ms: u64,
+    next_due_at_ms: Option<u64>,
+    wait_ms: Option<u64>,
+}
+
+impl EngineReadiness {
+    pub fn now_ms(&self) -> u64 {
+        self.now_ms
+    }
+
+    pub fn next_due_at_ms(&self) -> Option<u64> {
+        self.next_due_at_ms
+    }
+
+    pub fn wait_ms(&self) -> Option<u64> {
+        self.wait_ms
+    }
+
+    pub fn is_due(&self) -> bool {
+        self.wait_ms == Some(0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RecoveryReport {
+    missed_pending: Vec<String>,
+    missed_dispatching: Vec<String>,
+}
+
+impl RecoveryReport {
+    pub fn missed_pending(&self) -> &[String] {
+        &self.missed_pending
+    }
+
+    pub fn missed_dispatching(&self) -> &[String] {
+        &self.missed_dispatching
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.missed_pending.is_empty() && self.missed_dispatching.is_empty()
+    }
+
+    pub fn missed_count(&self) -> usize {
+        self.missed_pending.len() + self.missed_dispatching.len()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobRunReport {
+    job_id: String,
+    terminal: TerminalResult,
+}
+
+impl JobRunReport {
+    pub fn job_id(&self) -> &str {
+        &self.job_id
+    }
+
+    pub fn terminal(&self) -> &TerminalResult {
+        &self.terminal
+    }
+
+    pub fn status(&self) -> TerminalStatus {
+        self.terminal.status()
+    }
+}
+
+#[derive(Clone)]
+pub struct SchedulerEngine {
+    store: SchedulerStore,
+    host: EngineHost,
+}
+
+impl SchedulerEngine {
+    pub fn new(store: SchedulerStore, host: EngineHost) -> Self {
+        Self { store, host }
+    }
+
+    pub fn store(&self) -> &SchedulerStore {
+        &self.store
+    }
+
+    pub fn recover(&self) -> Result<RecoveryReport, EngineError> {
+        let now_ms = self.host.clock.now_ms();
+        let report = self
+            .store
+            .update_optional(|data| {
+                let pending_ids = data.pending_time_due_job_ids(now_ms);
+                let dispatching_ids = data.dispatching_job_ids();
+                if pending_ids.is_empty() && dispatching_ids.is_empty() {
+                    return Ok(None);
+                }
+                let mut report = RecoveryReport::default();
+                for job_id in pending_ids {
+                    let terminal = TerminalResult::new(TerminalStatus::Missed, now_ms)
+                        .with_summary(
+                            "missed because the scheduled fire time passed while the scheduler was not running",
+                        )
+                        .with_diagnostics(vec![
+                            "scheduler recovered an overdue pending time job".to_owned(),
+                        ]);
+                    finalize_terminal(data, &job_id, &terminal)?;
+                    report.missed_pending.push(job_id);
+                }
+                for job_id in dispatching_ids {
+                    let terminal = TerminalResult::new(TerminalStatus::Missed, now_ms)
+                        .with_summary(
+                            "missed because dispatch was interrupted before completion",
+                        )
+                        .with_diagnostics(vec![
+                            "interrupted dispatch was marked missed to avoid a duplicate write"
+                                .to_owned(),
+                        ]);
+                    finalize_terminal(data, &job_id, &terminal)?;
+                    report.missed_dispatching.push(job_id);
+                }
+                Ok(Some(report))
+            })
+            .map_err(EngineError::Store)?
+            .map_err(EngineError::Store)?;
+        Ok(report.unwrap_or_default())
+    }
+
+    pub fn readiness(&self) -> Result<EngineReadiness, EngineError> {
+        let now_ms = self.host.clock.now_ms();
+        let data = self.store.load().map_err(EngineError::Store)?;
+        let next_due_at_ms = data.next_pending_time_due_at_ms();
+        let wait_ms = next_due_at_ms.map(|due_at_ms| due_at_ms.saturating_sub(now_ms));
+        Ok(EngineReadiness {
+            now_ms,
+            next_due_at_ms,
+            wait_ms,
+        })
+    }
+
+    pub fn run_due_job(&self) -> Result<Option<JobRunReport>, EngineError> {
+        let now_ms = self.host.clock.now_ms();
+        let claimed = self
+            .store
+            .update_optional(|data| data.claim_due_time_job(now_ms))
+            .map_err(EngineError::Store)?
+            .map_err(EngineError::Store)?;
+        let Some(job) = claimed else {
+            return Ok(None);
+        };
+        let job_id = job.job_id().to_owned();
+        let terminal = self.execute_job(&job);
+        let stored_terminal = terminal.clone();
+        self.store
+            .update(|data| finalize_terminal(data, &job_id, &stored_terminal))
+            .map_err(EngineError::Store)?;
+        Ok(Some(JobRunReport { job_id, terminal }))
+    }
+
+    pub fn run_due_jobs(&self) -> Result<Vec<JobRunReport>, EngineError> {
+        let mut reports = Vec::new();
+        while let Some(report) = self.run_due_job()? {
+            reports.push(report);
+        }
+        Ok(reports)
+    }
+
+    fn execute_job(&self, job: &ScheduledJob) -> TerminalResult {
+        let specs: Vec<TargetSpec> = job
+            .write_spec()
+            .targets()
+            .iter()
+            .map(|entry| entry.target().clone())
+            .collect();
+        let resolved = match self.host.target_resolver.resolve_targets(&specs) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                return self.failed_before_write(
+                    format!("target resolution failed: {}", error.message()),
+                );
+            }
+        };
+        let light_states = match resolved_light_states(job.write_spec(), &resolved) {
+            Ok(states) => states,
+            Err(message) => return self.failed_before_write(message),
+        };
+        let mut all_ids: BTreeSet<String> = light_states.keys().cloned().collect();
+        all_ids.extend(job.baseline().lights().keys().cloned());
+        let light_ids: Vec<String> = all_ids.into_iter().collect();
+        let observed_request = ObservedStateRequest::new(light_ids.clone());
+        let observed = match self
+            .host
+            .observed_reader
+            .read_observed_state_bounded(&observed_request)
+        {
+            Ok(observed) => observed,
+            Err(error) => {
+                return self.failed_before_write(format!(
+                    "observed state read failed: {}",
+                    error.message()
+                ));
+            }
+        };
+        let mut drift_by_light: BTreeMap<String, Vec<DriftChange>> = BTreeMap::new();
+        for light_id in &light_ids {
+            let changes = diff_light_state(
+                job.baseline().get(light_id),
+                observed.get(light_id),
+                job.drift_tolerance(),
+            );
+            if !changes.is_empty() {
+                drift_by_light.insert(light_id.clone(), changes);
+            }
+        }
+        if !drift_by_light.is_empty() && job.on_drift() == OnDrift::Abort {
+            return self.drift_aborted_terminal(
+                job,
+                &light_ids,
+                &observed,
+                &drift_by_light,
+            );
+        }
+        let mut skipped_results = Vec::new();
+        let mut active_writes = Vec::new();
+        let mut active_states: BTreeMap<String, LightState> = BTreeMap::new();
+        for (light_id, state) in &light_states {
+            let observed_value = observed.get(light_id).cloned();
+            let skip_off = !job.include_off()
+                && observed_value.as_ref().is_some_and(is_off_state);
+            if skip_off {
+                let mut result = TargetResult::new(light_id.clone(), TargetResultStatus::SkippedOff)
+                    .with_skipped(true);
+                if let Some(value) = observed_value {
+                    result = result.with_states(value.clone(), value);
+                }
+                if let Some(drift) = drift_by_light.get(light_id) {
+                    result = result.with_drift(drift.clone());
+                }
+                result = result.with_diagnostics(vec![
+                    "light is off and include_off is false".to_owned(),
+                ]);
+                skipped_results.push(result);
+            } else {
+                active_writes.push(LightWrite::new(light_id.clone(), state.clone()));
+                active_states.insert(light_id.clone(), state.clone());
+            }
+        }
+        if active_writes.is_empty() {
+            let targets = combine_targets(skipped_results, Vec::new());
+            return TerminalResult::new(TerminalStatus::Fired, self.host.clock.now_ms())
+                .with_summary("all targets skipped because lights are off")
+                .with_targets(targets)
+                .with_attempts(0);
+        }
+        let (status, active_targets, attempts, retry_diagnostics) = self.execute_write_attempts(
+            job,
+            &active_writes,
+            &active_states,
+            &observed,
+            &drift_by_light,
+        );
+        let completed_at_ms = self.host.clock.now_ms();
+        let targets = combine_targets(skipped_results, active_targets);
+        let summary = if status == TerminalStatus::Fired {
+            format!(
+                "scheduled write applied to {} target(s) after {} attempt(s)",
+                active_states.len(),
+                attempts
+            )
+        } else {
+            format!("scheduled write failed after {} attempt(s)", attempts)
+        };
+        TerminalResult::new(status, completed_at_ms)
+            .with_summary(summary)
+            .with_diagnostics(bounded_diagnostics(retry_diagnostics))
+            .with_targets(targets)
+            .with_attempts(attempts)
+    }
+
+    fn execute_write_attempts(
+        &self,
+        job: &ScheduledJob,
+        active_writes: &[LightWrite],
+        active_states: &BTreeMap<String, LightState>,
+        observed: &ObservedState,
+        drift_by_light: &BTreeMap<String, Vec<DriftChange>>,
+    ) -> (TerminalStatus, Vec<TargetResult>, u32, Vec<String>) {
+        let start_ms = self.host.clock.now_ms();
+        let mut attempt = 0usize;
+        let mut diagnostics = Vec::new();
+        let (status, last_targets, attempts) = loop {
+            attempt += 1;
+            let request = ScheduledWriteRequest::new(
+                job.job_id().to_owned(),
+                active_writes.to_vec(),
+            )
+            .with_verification(WriteVerification::default_enabled());
+            let outcome = self
+                .host
+                .write_executor
+                .execute_scheduled_write(&request);
+            let (succeeded, targets, failure_summary) = match outcome {
+                Ok(outcome) => evaluate_outcome(
+                    outcome,
+                    active_states,
+                    observed,
+                    drift_by_light,
+                ),
+                Err(error) => {
+                    let targets = synthesized_failed_targets(
+                        active_states,
+                        observed,
+                        drift_by_light,
+                        &error,
+                    );
+                    (false, targets, format!("write failed: {}", error.message()))
+                }
+            };
+            if succeeded {
+                break (TerminalStatus::Fired, targets, attempt);
+            }
+            diagnostics.push(format!("attempt {attempt} failed: {failure_summary}"));
+            if attempt >= MAX_WRITE_ATTEMPTS {
+                break (TerminalStatus::Failed, targets, attempt);
+            }
+            let delay_ms = RETRY_DELAYS_MS[attempt - 1];
+            let elapsed_ms = self.host.clock.now_ms().saturating_sub(start_ms);
+            if elapsed_ms.saturating_add(delay_ms) > RETRY_WINDOW_MS {
+                diagnostics.push(format!(
+                    "retry window of {RETRY_WINDOW_MS} ms exhausted"
+                ));
+                break (TerminalStatus::Failed, targets, attempt);
+            }
+            self.host.sleeper.sleep(Duration::from_millis(delay_ms));
+            if self.host.clock.now_ms().saturating_sub(start_ms) > RETRY_WINDOW_MS {
+                diagnostics.push(format!(
+                    "retry window of {RETRY_WINDOW_MS} ms exhausted"
+                ));
+                break (TerminalStatus::Failed, targets, attempt);
+            }
+        };
+        (
+            status,
+            last_targets,
+            u32::try_from(attempts).unwrap_or(u32::MAX),
+            diagnostics,
+        )
+    }
+
+    fn failed_before_write(&self, summary: String) -> TerminalResult {
+        let message = truncate_text(&summary, MAX_DIAGNOSTIC_BYTES);
+        TerminalResult::new(TerminalStatus::Failed, self.host.clock.now_ms())
+            .with_summary(truncate_text(&summary, MAX_SUMMARY_BYTES))
+            .with_diagnostics(vec![message])
+            .with_attempts(0)
+    }
+
+    fn drift_aborted_terminal(
+        &self,
+        job: &ScheduledJob,
+        light_ids: &[String],
+        observed: &ObservedState,
+        drift_by_light: &BTreeMap<String, Vec<DriftChange>>,
+    ) -> TerminalResult {
+        let mut targets = Vec::new();
+        let mut diagnostics = Vec::new();
+        for light_id in light_ids {
+            let observed_value = observed.get(light_id).cloned();
+            let drift = drift_by_light
+                .get(light_id)
+                .cloned()
+                .unwrap_or_default();
+            if !drift.is_empty() {
+                diagnostics.push(drift_diagnostic(light_id, &drift));
+            }
+            let skip_off = !job.include_off()
+                && observed_value.as_ref().is_some_and(is_off_state);
+            if drift.is_empty() && skip_off {
+                let mut result =
+                    TargetResult::new(light_id.clone(), TargetResultStatus::SkippedOff)
+                        .with_skipped(true)
+                        .with_diagnostics(vec![
+                            "light is off and include_off is false".to_owned(),
+                        ]);
+                if let Some(value) = observed_value {
+                    result = result.with_states(value.clone(), value);
+                }
+                targets.push(result);
+                continue;
+            }
+            let mut result = TargetResult::new(light_id.clone(), TargetResultStatus::DriftAborted);
+            if let Some(value) = observed_value {
+                result = result.with_states(value.clone(), value);
+            }
+            result = result.with_drift(drift.clone());
+            if drift.is_empty() {
+                result = result.with_diagnostics(vec![
+                    "write aborted because another target drifted from its creation baseline"
+                        .to_owned(),
+                ]);
+            } else {
+                result = result.with_diagnostics(vec![truncate_text(
+                    &drift_diagnostic(light_id, &drift),
+                    MAX_DIAGNOSTIC_BYTES,
+                )]);
+            }
+            targets.push(result);
+        }
+        TerminalResult::new(TerminalStatus::AbortedStateDrift, self.host.clock.now_ms())
+            .with_summary("aborted due to state drift from the creation baseline")
+            .with_diagnostics(bounded_diagnostics(diagnostics))
+            .with_targets(targets)
+            .with_attempts(0)
+    }
+}
+
+fn finalize_terminal(
+    data: &mut SchedulerData,
+    job_id: &str,
+    terminal: &TerminalResult,
+) -> Result<(), SchedulerError> {
+    let (text, metadata) = notification_payload(job_id, terminal);
+    data.mark_terminal(job_id, terminal.clone())?;
+    data.admit_notification(
+        job_id,
+        terminal.status(),
+        terminal.completed_at_ms(),
+        text,
+        metadata,
+    )?;
+    Ok(())
+}
+
+fn notification_payload(job_id: &str, terminal: &TerminalResult) -> (String, Map<String, Value>) {
+    let status = terminal.status();
+    let label = match status {
+        TerminalStatus::Fired => "fired",
+        TerminalStatus::Failed => "failed",
+        TerminalStatus::AbortedStateDrift => "was aborted due to state drift",
+        TerminalStatus::Cancelled => "was cancelled",
+        TerminalStatus::Missed => "was missed",
+    };
+    let summary = terminal
+        .summary()
+        .map(str::to_owned)
+        .unwrap_or_else(|| status.as_str().to_owned());
+    let text = truncate_text(
+        &format!("Hue scheduled job {job_id} {label}: {summary}"),
+        MAX_NOTIFICATION_TEXT_BYTES,
+    );
+    let skipped: Vec<&str> = terminal
+        .targets()
+        .iter()
+        .filter(|target| target.skipped())
+        .map(TargetResult::light_id)
+        .collect();
+    let drifted: Vec<&str> = terminal
+        .targets()
+        .iter()
+        .filter(|target| !target.drift().is_empty())
+        .map(TargetResult::light_id)
+        .collect();
+    let mut metadata = Map::new();
+    metadata.insert("job_id".to_owned(), json!(job_id));
+    metadata.insert("status".to_owned(), json!(status.as_str()));
+    metadata.insert(
+        "completed_at_ms".to_owned(),
+        json!(terminal.completed_at_ms()),
+    );
+    metadata.insert("attempts".to_owned(), json!(terminal.attempts()));
+    metadata.insert("target_count".to_owned(), json!(terminal.targets().len()));
+    metadata.insert("summary".to_owned(), json!(summary));
+    metadata.insert("diagnostics".to_owned(), json!(terminal.diagnostics()));
+    metadata.insert("skipped_light_ids".to_owned(), json!(skipped));
+    metadata.insert("drifted_light_ids".to_owned(), json!(drifted));
+    (text, metadata)
+}
+
+fn resolved_light_states(
+    write_spec: &WriteSpec,
+    resolved: &crate::host::ResolvedTargets,
+) -> Result<BTreeMap<String, LightState>, String> {
+    if resolved.targets().len() != write_spec.targets().len() {
+        return Err(format!(
+            "target resolution returned {} targets for {} requested targets",
+            resolved.targets().len(),
+            write_spec.targets().len()
+        ));
+    }
+    let states_by_key: BTreeMap<String, &LightState> = write_spec
+        .targets()
+        .iter()
+        .map(|entry| (entry.target().key(), entry.state()))
+        .collect();
+    let mut states = BTreeMap::new();
+    for resolved_target in resolved.targets() {
+        let key = resolved_target.target().key();
+        let state = states_by_key.get(&key).ok_or_else(|| {
+            format!("resolved target {key} is not present in the write spec")
+        })?;
+        if resolved_target.light_ids().is_empty() {
+            return Err(format!("resolved target {key} produced no lights"));
+        }
+        for light_id in resolved_target.light_ids() {
+            if states.insert(light_id.clone(), (*state).clone()).is_some() {
+                return Err(format!(
+                    "target resolution produced duplicate light {light_id}"
+                ));
+            }
+        }
+    }
+    if states.is_empty() {
+        return Err("target resolution produced no lights".to_owned());
+    }
+    Ok(states)
+}
+
+fn evaluate_outcome(
+    outcome: ScheduledWriteOutcome,
+    active_states: &BTreeMap<String, LightState>,
+    observed: &ObservedState,
+    drift_by_light: &BTreeMap<String, Vec<DriftChange>>,
+) -> (bool, Vec<TargetResult>, String) {
+    let mut by_id: BTreeMap<String, TargetResult> = BTreeMap::new();
+    let mut duplicate_ids = Vec::new();
+    for result in outcome.targets().iter().cloned() {
+        let light_id = result.light_id().to_owned();
+        if by_id.insert(light_id.clone(), result).is_some() {
+            duplicate_ids.push(light_id);
+        }
+    }
+    let mut succeeded = true;
+    let mut failure_reasons = Vec::new();
+    if !duplicate_ids.is_empty() {
+        succeeded = false;
+        failure_reasons.push(format!(
+            "write executor returned duplicate target results for {}",
+            duplicate_ids.join(", ")
+        ));
+    }
+    let mut targets = Vec::new();
+    for light_id in active_states.keys() {
+        let mut result = match by_id.remove(light_id) {
+            Some(result) => result,
+            None => {
+                succeeded = false;
+                failure_reasons.push(format!("missing write result for light {light_id}"));
+                TargetResult::new(light_id.clone(), TargetResultStatus::Rejected)
+                    .with_diagnostics(vec![
+                        "write executor omitted this target result".to_owned(),
+                    ])
+            }
+        };
+        if result.pre_state().is_none() {
+            if let Some(value) = observed.get(light_id) {
+                result = result.with_pre_state(value.clone());
+            }
+        }
+        if result.drift().is_empty() {
+            if let Some(drift) = drift_by_light.get(light_id) {
+                result = result.with_drift(drift.clone());
+            }
+        }
+        result = sanitize_target_result(result);
+        if let Err(error) = result.validate() {
+            succeeded = false;
+            failure_reasons.push(format!(
+                "invalid target result for light {light_id}: {error}"
+            ));
+            result = TargetResult::new(light_id.clone(), TargetResultStatus::Rejected)
+                .with_diagnostics(vec![truncate_text(
+                    &format!("invalid target result: {error}"),
+                    MAX_DIAGNOSTIC_BYTES,
+                )]);
+        } else if matches!(
+            result.status(),
+            TargetResultStatus::Partial
+                | TargetResultStatus::Rejected
+                | TargetResultStatus::DriftAborted
+        ) {
+            succeeded = false;
+            failure_reasons.push(format!(
+                "light {light_id} finished with status {}",
+                result.status().as_str()
+            ));
+        }
+        targets.push(result);
+    }
+    if !by_id.is_empty() {
+        succeeded = false;
+        let extras: Vec<String> = by_id.keys().cloned().collect();
+        failure_reasons.push(format!(
+            "write executor returned unexpected target results for {}",
+            extras.join(", ")
+        ));
+    }
+    let summary = failure_reasons.join("; ");
+    (succeeded, targets, summary)
+}
+
+fn sanitize_target_result(result: TargetResult) -> TargetResult {
+    let mut cleaned = TargetResult::new(result.light_id(), result.status())
+        .with_skipped(result.skipped())
+        .with_changed_fields(result.changed_fields().to_vec())
+        .with_diagnostics(bounded_diagnostics(result.diagnostics().to_vec()))
+        .with_verified(result.verified(), result.verification_attempts().to_vec())
+        .with_timing(
+            result.written_at_ms(),
+            result.confirmed_at_ms(),
+            result.transition_duration_ms(),
+            result.transition_ends_at_ms(),
+        )
+        .with_drift(result.drift().to_vec());
+    if let Some(pre_state) = result.pre_state() {
+        cleaned = cleaned.with_pre_state(pre_state.clone());
+    }
+    if let Some(post_state) = result.post_state() {
+        cleaned = cleaned.with_post_state(post_state.clone());
+    }
+    cleaned
+}
+
+fn synthesized_failed_targets(
+    active_states: &BTreeMap<String, LightState>,
+    observed: &ObservedState,
+    drift_by_light: &BTreeMap<String, Vec<DriftChange>>,
+    error: &HostError,
+) -> Vec<TargetResult> {
+    active_states
+        .keys()
+        .map(|light_id| {
+            let mut result = TargetResult::new(light_id.clone(), TargetResultStatus::Rejected)
+                .with_verified(false, Vec::new())
+                .with_diagnostics(bounded_diagnostics(vec![truncate_text(
+                    &format!("scheduled write host error: {}", error.message()),
+                    MAX_DIAGNOSTIC_BYTES,
+                )]));
+            if let Some(value) = observed.get(light_id) {
+                result = result.with_pre_state(value.clone());
+            }
+            if let Some(drift) = drift_by_light.get(light_id) {
+                result = result.with_drift(drift.clone());
+            }
+            result
+        })
+        .collect()
+}
+
+fn combine_targets(
+    mut skipped: Vec<TargetResult>,
+    active: Vec<TargetResult>,
+) -> Vec<TargetResult> {
+    skipped.extend(active);
+    skipped.sort_by(|left, right| left.light_id().cmp(right.light_id()));
+    skipped
+}
+
+fn diff_light_state(
+    baseline: Option<&Value>,
+    observed: Option<&Value>,
+    tolerance: Option<&DriftTolerance>,
+) -> Vec<DriftChange> {
+    match (baseline, observed) {
+        (None, None) => Vec::new(),
+        (None, Some(observed)) => vec![DriftChange::new("state", Value::Null, observed.clone())],
+        (Some(baseline), None) => vec![DriftChange::new("state", baseline.clone(), Value::Null)],
+        (Some(baseline), Some(observed)) => {
+            let mut changes = Vec::new();
+            diff_value("", baseline, observed, tolerance, &mut changes);
+            changes
+        }
+    }
+}
+
+fn is_transient_field(field: &str) -> bool {
+    matches!(field, "dynamics" | "alert" | "signaling")
+}
+
+fn diff_value(
+    path: &str,
+    baseline: &Value,
+    observed: &Value,
+    tolerance: Option<&DriftTolerance>,
+    changes: &mut Vec<DriftChange>,
+) {
+    if let (Some(baseline_map), Some(observed_map)) =
+        (baseline.as_object(), observed.as_object())
+    {
+        let mut keys: Vec<&String> = baseline_map.keys().collect();
+        keys.sort();
+        for key in keys {
+            if path.is_empty() && is_transient_field(key) {
+                continue;
+            }
+            let child_path = if path.is_empty() {
+                key.clone()
+            } else {
+                format!("{path}.{key}")
+            };
+            match observed_map.get(key) {
+                Some(observed_value) => {
+                    diff_value(
+                        &child_path,
+                        &baseline_map[key],
+                        observed_value,
+                        tolerance,
+                        changes,
+                    );
+                }
+                None => changes.push(DriftChange::new(
+                    child_path,
+                    baseline_map[key].clone(),
+                    Value::Null,
+                )),
+            }
+        }
+        return;
+    }
+    if values_match_with_tolerance(path, baseline, observed, tolerance) {
+        return;
+    }
+    let field = if path.is_empty() { "state" } else { path };
+    changes.push(DriftChange::new(field, baseline.clone(), observed.clone()));
+}
+
+fn values_match_with_tolerance(
+    path: &str,
+    baseline: &Value,
+    observed: &Value,
+    tolerance: Option<&DriftTolerance>,
+) -> bool {
+    match (baseline, observed) {
+        (Value::Number(baseline), Value::Number(observed)) => {
+            match (baseline.as_f64(), observed.as_f64()) {
+                (Some(baseline), Some(observed)) => {
+                    let allowed = numeric_tolerance(path, tolerance);
+                    (baseline - observed).abs() <= allowed + 1e-6
+                }
+                _ => baseline == observed,
+            }
+        }
+        _ => baseline == observed,
+    }
+}
+
+fn numeric_tolerance(path: &str, tolerance: Option<&DriftTolerance>) -> f64 {
+    let Some(tolerance) = tolerance else {
+        return 0.0;
+    };
+    if path == "dimming.brightness" {
+        return tolerance.brightness().unwrap_or(0.0);
+    }
+    if path == "color_temperature.mirek" {
+        return tolerance.mirek().map(f64::from).unwrap_or(0.0);
+    }
+    if path == "color.xy.x" || path == "color.xy.y" {
+        return tolerance.xy().unwrap_or(0.0);
+    }
+    0.0
+}
+
+fn is_off_state(value: &Value) -> bool {
+    match value.get("on") {
+        Some(Value::Object(map)) => matches!(map.get("on"), Some(Value::Bool(false))),
+        Some(Value::Bool(false)) => true,
+        _ => false,
+    }
+}
+
+fn drift_diagnostic(light_id: &str, changes: &[DriftChange]) -> String {
+    let fields: Vec<&str> = changes
+        .iter()
+        .map(DriftChange::field)
+        .collect();
+    truncate_text(
+        &format!(
+            "light {light_id} drifted from baseline in: {}",
+            fields.join(", ")
+        ),
+        MAX_DIAGNOSTIC_BYTES,
+    )
+}
+
+fn bounded_diagnostics(mut diagnostics: Vec<String>) -> Vec<String> {
+    for diagnostic in &mut diagnostics {
+        if diagnostic.len() > MAX_DIAGNOSTIC_BYTES {
+            *diagnostic = truncate_text(diagnostic, MAX_DIAGNOSTIC_BYTES);
+        }
+    }
+    diagnostics.truncate(MAX_DIAGNOSTICS);
+    diagnostics
+}
+
+fn truncate_text(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
+}

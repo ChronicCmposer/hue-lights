@@ -7,6 +7,7 @@ rust_library(
     name = "scheduler",
     srcs = [
         "src/control.rs",
+        "src/engine.rs",
         "src/host.rs",
         "src/lib.rs",
         "src/model.rs",
@@ -30,6 +31,7 @@ rust_test(
     compile_data = [
         "BUILD.bazel",
         "src/control.rs",
+        "src/engine.rs",
         "src/host.rs",
         "src/lib.rs",
         "src/model.rs",

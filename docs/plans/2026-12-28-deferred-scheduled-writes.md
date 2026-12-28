@@ -1,6 +1,6 @@
 ---
 status: in-progress
-phase: 3
+phase: 5
 updated: 2026-12-28
 ---
 
@@ -235,31 +235,31 @@ direction added by the user on 2026-12-28.
 
 ### Phase P5: Time-triggered scheduler engine
 
-- [ ] P5.1 Extend the scheduler host contracts for engine execution: read current observed
+- [x] P5.1 Extend the scheduler host contracts for engine execution: read current observed
   target state with a bounded refresh request, execute a scheduled target write with default
   verification and transition timing, and admit one notification per terminal result in the
   same store transaction. Add injectable clock and sleeper seams and a runtime-agnostic engine
   API that can be driven synchronously or by a harness-owned worker; scheduler code creates
   no threads and never holds a store lock across host calls.
-- [ ] P5.2 Implement time-trigger due-job lifecycle in `hue_scheduler`: choose the next due
+- [x] P5.2 Implement time-trigger due-job lifecycle in `hue_scheduler`: choose the next due
   time job, atomically claim it as `dispatching` under the store lock, evaluate drift at fire
   time against the creation baseline (default abort, `proceed` override, optional tolerance),
   skip off lights unless `include_off`, record every-skipped jobs as `fired` without a
   write, call the host write path, persist per-target pre/post state, changed fields,
   diagnostics, verification, timing, retries, and terminal status. Retry a failed write up to
   3 attempts within 30 seconds using the injected clock/sleeper, then mark `failed`.
-- [ ] P5.3 Implement durable recovery: pending time jobs whose fire time passed while down
+- [x] P5.3 Implement durable recovery: pending time jobs whose fire time passed while down
   become `missed`; persisted `dispatching` jobs interrupted by a crash become `missed` rather
   than firing a duplicate write. Admit one stable-ID notification for every terminal outcome
   (`fired`, `failed`, `aborted_state_drift`, `missed`) in the same store transaction.
-- [ ] P5.4 Add deterministic fake-host/clock/sleeper tests for due firing once, non-blocking
+- [x] P5.4 Add deterministic fake-host/clock/sleeper tests for due firing once, non-blocking
   readiness API, drift abort/proceed/tolerance, off skip, all-skipped result, retry success
   and exhaustion within 30 seconds, missed-on-restart, interrupted dispatch, notification
   admission, and zero bridge writes for aborted/skipped cases.
-- [ ] P5.5 Verify:
+- [x] P5.5 Verify:
   `bazel build //core/scheduler:scheduler //core/scheduler:scheduler_test --jobs=1` and
   `bazel test //core/scheduler:scheduler_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P5.6 Review and log defects (`P5-NN` or `No defects found.`); commit locally.
+- [x] P5.6 Review and log defects (`P5-NN` or `No defects found.`); commit locally.
 
 ### Phase P6: Harness scheduler worker and execution adapter
 
@@ -461,3 +461,4 @@ direction added by the user on 2026-12-28.
 - 2026-12-28: Phase P1 complete and gate passed. `core/scheduler` (`hue_scheduler`) now owns the moved scheduler model/validation (`src/model.rs`), durable store/locks (`src/store.rs`), and the injected host contracts (`src/host.rs`: bridge time/time-zone, target resolution and baseline capture, observed-state reads, scheduled write execution, clock/sleeper, notification intake) with `MAX_WRITE_TARGETS` replacing the tools constant; `core/harness` dropped the scheduler module, BUILD entry, re-exports, and scheduler test. Verification: `bazel build //core/scheduler:scheduler //core/scheduler:scheduler_test //core/harness:harness_lib //core/tools:tools --jobs=1` passed; `bazel test //core/scheduler:scheduler_test //core/harness:backend_test //core/harness:store_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 5/5. No defects found.
 - 2026-12-28: Phase P2 complete and gate passed. `HueService` is now a bounded parallel worker pool (default 4 workers, internal test-configurable worker/queue limits, max 16 workers) with one `HueClient` and Tokio runtime per worker, a shared bounded 32-command condvar queue with blocking backpressure, per-job panic isolation, deterministic construction failure cleanup, and shutdown that stops accepting work, drains queued jobs, and joins every worker. Ordering holds because each synchronous caller waits for its reply before issuing its next call, so sequential method calls and composite-write steps stay ordered while independent callers overlap. Added `//core/harness:service_test` with committed loopback TLS fixtures covering overlapping blocked requests, sequential ordering, queue-bound backpressure, panic isolation, shutdown/join and closed-service rejection, and construction bounds. Verification: `bazel build //core/harness:harness_lib //core/harness:service_test --jobs=1` passed; `bazel test //core/harness:service_test //core/harness:backend_test //core/harness:store_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 5/5; adjacent harness tests `host_test`, `host_binary_test`, `e2e_test`, `startup_test` also passed. No defects found.
 - 2026-12-28: Phase P3 complete and gate passed. `core/scheduler` now has scheduler-owned control-plane contracts and UTC helpers (`src/control.rs` create/list/cancel requests, compact/detail job views, UTC times with bridge time zone, cancellation/cascade results, `ControlError`; `src/time.rs` ISO-8601 UTC parse/format), and `SchedulerControl` implements idempotent `request_id` lookup across retained jobs, bridge-time authority, host target resolution and baseline capture, time-trigger creation with validation/bounds, compact and detail listing, and pending-only cancellation with recursive `after_job` cascade; anchor creation is rejected cleanly until Phase P7. Store locking is limited to short read and read-modify-write windows (`SchedulerStore::update_checked` adds atomic domain-error updates without writes), never across host/bridge work. Added deterministic control tests with fake host and temporary stores covering validation, time create/list/cancel, idempotency after time advance and reload, pending cap, 24 h bound, past `run_at`, cascade, non-pending and dispatching cancel rejection, unsupported anchors, UTC helpers, and `Send + Sync`. Verification: `bazel build //core/scheduler:scheduler //core/scheduler:scheduler_test --jobs=1` passed; `bazel test //core/scheduler:scheduler_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 3/3. No defects found.
+- 2026-12-28: Phase P5 complete and gate passed. `core/scheduler` (`hue_scheduler`) now has the time-triggered engine (`src/engine.rs`) over the existing injected seams: `EngineHost` combines target resolution, bounded observed-state reads, scheduled write execution with default verification, and injectable clock/sleeper; `SchedulerEngine` exposes non-blocking `readiness`, atomic `run_due_job`/`run_due_jobs`, and durable `recover`. Due jobs are claimed as `dispatching` under the short store lock (never across host calls), drift is diffed at fire time against the creation baseline with default abort, `proceed` override, and bounded tolerance, off lights are skipped unless `include_off`, all-skipped jobs become `fired` with zero writes, host results are sanitized/validated into per-target pre/post state, changed fields, drift, diagnostics, verification, timing, and attempts, failed writes retry up to 3 total attempts within 30,000 ms through the injected clock/sleeper, and each terminal outcome's status update plus stable-ID durable notification are written in one store transaction. Recovery marks overdue pending time jobs and interrupted `dispatching` jobs `missed` without duplicate writes, with notifications. Observed-state host contract bounded reads were added additively; 12 deterministic fake-host/clock/sleeper engine tests cover firing once, earliest-due ordering, non-blocking readiness, drift abort/proceed/tolerance, off skip, all-skipped, retry success/exhaustion, missed recovery, interrupted dispatch, resolution failure, notification admission, and zero writes for aborted/skipped jobs. Verification: `bazel build //core/scheduler:scheduler //core/scheduler:scheduler_test --jobs=1` passed; `bazel test //core/scheduler:scheduler_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 3/3; dependent `//core/tools:tools` and `//core/harness:harness_lib` built. No defects found.

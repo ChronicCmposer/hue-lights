@@ -22,6 +22,8 @@ pub const MAX_NOTIFICATION_ID_LEN: usize = 160;
 pub const MAX_TARGET_NAME_LEN: usize = 128;
 pub const MAX_NOTIFICATION_TEXT_BYTES: usize = 16 * 1024;
 pub const MAX_SUMMARY_BYTES: usize = 1024;
+pub const MAX_DIAGNOSTICS: usize = 64;
+pub const MAX_DIAGNOSTIC_BYTES: usize = 1024;
 pub const MAX_DRIFT_BRIGHTNESS: f64 = 100.0;
 pub const MAX_DRIFT_MIREK: u16 = MIREK_MAX - MIREK_MIN;
 pub const MAX_DRIFT_XY: f64 = 1.0;
@@ -779,6 +781,16 @@ impl TargetResult {
         self
     }
 
+    pub fn with_pre_state(mut self, pre_state: Value) -> Self {
+        self.pre_state = Some(pre_state);
+        self
+    }
+
+    pub fn with_post_state(mut self, post_state: Value) -> Self {
+        self.post_state = Some(post_state);
+        self
+    }
+
     pub fn with_changed_fields(mut self, changed_fields: Vec<String>) -> Self {
         self.changed_fields = changed_fields;
         self
@@ -820,6 +832,7 @@ impl TargetResult {
 
     pub fn validate(&self) -> Result<(), SchedulerError> {
         validate_identifier("target result light_id", &self.light_id)?;
+        validate_diagnostics("target result", &self.diagnostics)?;
         if let Some(duration) = self.transition_duration_ms {
             validate_duration_ms(duration)?;
         }
@@ -886,6 +899,26 @@ impl TargetResult {
     }
 }
 
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+fn validate_diagnostics(scope: &str, diagnostics: &[String]) -> Result<(), SchedulerError> {
+    if diagnostics.len() > MAX_DIAGNOSTICS {
+        return Err(validation(format!(
+            "{scope} diagnostics must contain at most {MAX_DIAGNOSTICS} entries"
+        )));
+    }
+    for diagnostic in diagnostics {
+        if diagnostic.len() > MAX_DIAGNOSTIC_BYTES {
+            return Err(validation(format!(
+                "{scope} diagnostic must be at most {MAX_DIAGNOSTIC_BYTES} bytes"
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TerminalResult {
@@ -897,6 +930,8 @@ pub struct TerminalResult {
     diagnostics: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     targets: Vec<TargetResult>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    attempts: u32,
 }
 
 impl TerminalResult {
@@ -907,6 +942,7 @@ impl TerminalResult {
             summary: None,
             diagnostics: Vec::new(),
             targets: Vec::new(),
+            attempts: 0,
         }
     }
 
@@ -925,6 +961,11 @@ impl TerminalResult {
         self
     }
 
+    pub fn with_attempts(mut self, attempts: u32) -> Self {
+        self.attempts = attempts;
+        self
+    }
+
     pub fn validate(&self) -> Result<(), SchedulerError> {
         if let Some(summary) = &self.summary {
             if summary.len() > MAX_SUMMARY_BYTES {
@@ -933,6 +974,7 @@ impl TerminalResult {
                 )));
             }
         }
+        validate_diagnostics("terminal", &self.diagnostics)?;
         let mut seen = BTreeSet::new();
         for target in &self.targets {
             target.validate()?;
@@ -964,6 +1006,10 @@ impl TerminalResult {
 
     pub fn targets(&self) -> &[TargetResult] {
         &self.targets
+    }
+
+    pub fn attempts(&self) -> u32 {
+        self.attempts
     }
 }
 
@@ -1392,6 +1438,65 @@ impl SchedulerData {
 
     pub fn terminal_job_count(&self) -> usize {
         self.jobs.iter().filter(|job| job.is_terminal()).count()
+    }
+
+    pub fn next_pending_time_due_at_ms(&self) -> Option<u64> {
+        self.jobs
+            .iter()
+            .filter(|job| job.status == JobStatus::Pending)
+            .filter_map(|job| job.scheduled_at_ms())
+            .min()
+    }
+
+    pub fn pending_time_due_job_ids(&self, now_ms: u64) -> Vec<String> {
+        let mut due: Vec<(u64, String)> = self
+            .jobs
+            .iter()
+            .filter(|job| job.status == JobStatus::Pending)
+            .filter_map(|job| {
+                let fire_at_ms = job.scheduled_at_ms()?;
+                (fire_at_ms <= now_ms).then(|| (fire_at_ms, job.job_id.clone()))
+            })
+            .collect();
+        due.sort();
+        due.into_iter().map(|(_, job_id)| job_id).collect()
+    }
+
+    pub fn dispatching_job_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .jobs
+            .iter()
+            .filter(|job| job.status == JobStatus::Dispatching)
+            .map(|job| job.job_id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    pub fn claim_due_time_job(
+        &mut self,
+        now_ms: u64,
+    ) -> Result<Option<ScheduledJob>, SchedulerError> {
+        let mut due: Vec<(u64, String)> = self
+            .jobs
+            .iter()
+            .filter(|job| job.status == JobStatus::Pending)
+            .filter_map(|job| {
+                let fire_at_ms = job.scheduled_at_ms()?;
+                (fire_at_ms <= now_ms).then(|| (fire_at_ms, job.job_id.clone()))
+            })
+            .collect();
+        due.sort();
+        let Some((_, job_id)) = due.into_iter().next() else {
+            return Ok(None);
+        };
+        let job = self
+            .jobs
+            .iter_mut()
+            .find(|job| job.job_id == job_id)
+            .ok_or_else(|| validation(format!("job {job_id} was not found")))?;
+        job.status = JobStatus::Dispatching;
+        Ok(Some(job.clone()))
     }
 
     pub fn validate(&self) -> Result<(), SchedulerError> {

@@ -201,6 +201,24 @@ impl SchedulerStore {
         }
     }
 
+    pub fn update_optional<T, E>(
+        &self,
+        update: impl FnOnce(&mut SchedulerData) -> Result<Option<T>, E>,
+    ) -> Result<Result<Option<T>, E>, SchedulerError> {
+        let _lock = self.acquire_store_lock()?;
+        let mut data = self.read_unlocked()?;
+        match update(&mut data) {
+            Ok(Some(value)) => {
+                data.enforce_retention();
+                data.validate()?;
+                self.write_unlocked(&data)?;
+                Ok(Ok(Some(value)))
+            }
+            Ok(None) => Ok(Ok(None)),
+            Err(error) => Ok(Err(error)),
+        }
+    }
+
     pub fn add_job(
         &self,
         now_ms: u64,
