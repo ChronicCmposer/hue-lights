@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use hue_harness::{Harness, HarnessOptions, ListenerStatus, SeedStatus, resolve_startup};
+use hue_harness_core::{Harness, HarnessOptions, ListenerStatus, SeedStatus, resolve_startup};
 use serde_json::{Value, json};
 
 const LIVE_ENV: &str = "HUE_LIVE_BRIDGE";

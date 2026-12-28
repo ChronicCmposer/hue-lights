@@ -5,6 +5,7 @@ use std::time::Duration;
 use hue_scheduler::{
     BridgeTimeSource, EngineHost, ObservedStateReader, ScheduledWriteExecutor, SchedulerClock,
     SchedulerControl, SchedulerEngine, SchedulerSleeper, SchedulerStore, TargetResolver,
+    TransitionTracker,
 };
 use hue_tools::HueBackend;
 use libhue::{BridgeEndpoint, BridgeTrustConfig, HueClient, HueClientOptions, HueError, RetryPolicy};
@@ -12,7 +13,7 @@ use libhue::{BridgeEndpoint, BridgeTrustConfig, HueClient, HueClientOptions, Hue
 use crate::actions::StoreAction;
 use crate::backend::{
     ConfirmationSleeper, DEFAULT_WRITE_CONFIRMATION_TIMEOUT, HueEffects, HueStoreBackend,
-    map_state_log_error,
+    TransitionLedger, map_state_log_error,
 };
 use crate::listener::SseListenerHandle;
 use crate::service::HueService;
@@ -189,17 +190,24 @@ impl Harness {
                 return Err(error);
             }
         };
+        let transitions = Arc::new(TransitionLedger::new());
         let scheduler_host = options.scheduler_store.as_ref().map(|_| {
-            Arc::new(SchedulerHost::new(store.clone(), service.clone()))
+            Arc::new(SchedulerHost::new(
+                store.clone(),
+                service.clone(),
+                transitions.clone(),
+            ))
         });
         let scheduler = match (&options.scheduler_store, &scheduler_host) {
             (Some(scheduler_store), Some(host)) => {
                 let bridge_time: Arc<dyn BridgeTimeSource> = host.clone();
                 let target_resolver: Arc<dyn TargetResolver> = host.clone();
+                let transition_tracker: Arc<dyn TransitionTracker> = host.clone();
                 Some(Arc::new(SchedulerControl::new(
                     scheduler_store.clone(),
                     bridge_time,
                     target_resolver,
+                    transition_tracker,
                 )))
             }
             _ => None,
@@ -211,6 +219,7 @@ impl Harness {
             options.confirmation_sleeper,
             call_metrics.clone(),
             scheduler,
+            transitions,
         ));
         let scheduler_worker = match (&options.scheduler_store, &scheduler_host) {
             (Some(scheduler_store), Some(host)) => {

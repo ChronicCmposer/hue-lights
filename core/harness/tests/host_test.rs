@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hue_host::{
+use hue_harness_host::{
     Command, HostStreams, METRICS_LOG_FILE, RunOptions, SharedWriter, STATE_LOG_ENV,
     build_snapshot, parse_args, resolve_metrics_log_path, resolve_state_log_path, run_host,
 };

@@ -112,7 +112,7 @@ with:
 ```sh
 bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test --jobs=1 --nocache_test_results --test_output=errors
 bazel test //tools/smoke:libharness_smoke_test --jobs=1 --nocache_test_results --test_output=errors
-bazel build //core/harness:harness --jobs=1
+bazel build //core/harness:hue_harness --jobs=1
 ```
 
 The smoke test confirms the pinned version/commit and the

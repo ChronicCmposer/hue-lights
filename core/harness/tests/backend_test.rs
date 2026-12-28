@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use hue_harness::{
+use hue_harness_core::{
     Clock, FileToolMetricsLogger, FixedClock, Harness, HarnessOptions, ListenerStatus,
     MemoryToolMetricsLogger, SeedStatus, ToolMetricsError, ToolMetricsLogger, ToolMetricsRecord,
 };
@@ -5682,9 +5682,9 @@ fn scheduler_control_reports_resolution_errors_without_persisting_jobs() {
     );
     let error = backend
         .create_scheduled(&anchor_job)
-        .expect_err("after_job anchor should be rejected until P7");
+        .expect_err("after_job anchor with unknown predecessor should be rejected");
     assert!(matches!(error, ControlError::Validation(_)));
-    assert!(error.to_string().contains("not supported yet"));
+    assert!(error.to_string().contains("was not found"));
 
     let anchor_transition = scheduler_request(
         "req-anchor-transition",
@@ -5693,9 +5693,9 @@ fn scheduler_control_reports_resolution_errors_without_persisting_jobs() {
     );
     let error = backend
         .create_scheduled(&anchor_transition)
-        .expect_err("after_transition_of anchor should be rejected until P7");
+        .expect_err("after_transition_of anchor without a tracked transition should be rejected");
     assert!(matches!(error, ControlError::Validation(_)));
-    assert!(error.to_string().contains("not supported yet"));
+    assert!(error.to_string().contains("tracked transition"));
 
     let listed = backend
         .list_scheduled(&ListScheduledRequest::new(false))
@@ -6002,6 +6002,213 @@ fn scheduler_worker_and_tool_caller_overlap_through_bridge_pool() {
             .unwrap_or(false)
     });
     responder.join().expect("scheduled responder");
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+
+fn anchor_after_transition_request(
+    request_id: &str,
+    lights: &[&str],
+) -> CreateScheduledRequest {
+    let light_target =
+        TargetSpec::from_id("light-1", Some(SchedulerTargetKind::Light)).expect("light target");
+    scheduler_request(
+        request_id,
+        TriggerSelection::new().after_transition_of(
+            lights
+                .iter()
+                .map(|light_id| (*light_id).to_owned())
+                .collect(),
+        ),
+        vec![(light_target, LightState::new().with_on(true))],
+    )
+}
+
+#[test]
+fn scheduler_transition_anchor_records_direct_light_expected_state() {
+    let server = TestBridge::start(scheduling_resources("Desk Lamp", "active", "running"));
+    let path = temp_scheduler_path();
+    let harness = server.harness_with_scheduler(SchedulerStore::new(path));
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state = LightState::new()
+        .with_on(true)
+        .with_dimming(DimmingState::new(70.0).expect("dimming"))
+        .with_dynamics(DynamicsState::new().with_duration(4000));
+    let write = backend
+        .set_light_with_verification(&resource_id("light-1"), &state, Verification::disabled())
+        .expect("direct light write");
+    assert_eq!(write.status(), WriteStatus::AppliedUnverified);
+    let created = backend
+        .create_scheduled(&anchor_after_transition_request(
+            "req-anchor-direct",
+            &["light-1"],
+        ))
+        .expect("create direct anchor");
+    let expected = created
+        .job()
+        .anchor_expected_state()
+        .expect("anchor expected state")
+        .get("light-1")
+        .expect("light expected state");
+    assert_eq!(expected["on"]["on"], json!(true));
+    assert_eq!(expected["dimming"]["brightness"], json!(70.0));
+    assert!(expected.get("dynamics").is_none());
+    let end = created
+        .job()
+        .anchor_expected_end_at_ms()
+        .expect("anchor expected end");
+    let now = created.bridge_time_ms();
+    assert!(
+        end > now + 2000 && end <= now + 4000,
+        "end={end} now={now}"
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn scheduler_transition_anchor_records_group_write_expected_state_for_members() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 20.0),
+        room_json(),
+        grouped_light_json(),
+    ]);
+    let path = temp_scheduler_path();
+    let harness = server.harness_with_scheduler(SchedulerStore::new(path));
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state = GroupedLightState::new()
+        .with_on(true)
+        .with_dimming(DimmingState::new(55.0).expect("dimming"))
+        .with_dynamics(DynamicsState::new().with_duration(3000));
+    let write = backend
+        .set_group_with_verification(&resource_id("grouped-1"), &state, Verification::disabled())
+        .expect("group write");
+    assert_eq!(write.status(), WriteStatus::AppliedUnverified);
+    let created = backend
+        .create_scheduled(&anchor_after_transition_request(
+            "req-anchor-group",
+            &["light-1"],
+        ))
+        .expect("create group anchor");
+    let expected = created
+        .job()
+        .anchor_expected_state()
+        .expect("anchor expected state")
+        .get("light-1")
+        .expect("member light expected state");
+    assert_eq!(expected["on"]["on"], json!(true));
+    assert_eq!(expected["dimming"]["brightness"], json!(55.0));
+    assert!(expected.get("dynamics").is_none());
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn scheduler_transition_anchor_records_target_set_group_expansion_expected_state() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", false, 20.0),
+        light_json("light-2", "Floor Lamp", true, 80.0),
+        room_with_lights_json("room-1", "Den", &["light-1", "light-2"]),
+    ]);
+    let path = temp_scheduler_path();
+    let harness = server.harness_with_scheduler(SchedulerStore::new(path));
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state = LightState::new()
+        .with_on(true)
+        .with_dimming(DimmingState::new(30.0).expect("dimming"))
+        .with_dynamics(DynamicsState::new().with_duration(2500));
+    let results = backend
+        .set_targets_with_verification(
+            &[write_name("Den", Some(TargetKind::Room), state)],
+            Verification::disabled(),
+        )
+        .expect("target set group expansion write");
+    assert_eq!(results.len(), 2);
+    assert!(
+        results
+            .iter()
+            .all(|result| result.status() == WriteStatus::AppliedUnverified)
+    );
+    let created = backend
+        .create_scheduled(&anchor_after_transition_request(
+            "req-anchor-target-set",
+            &["light-1", "light-2"],
+        ))
+        .expect("create target set anchor");
+    let expected = created
+        .job()
+        .anchor_expected_state()
+        .expect("anchor expected state");
+    for light_id in ["light-1", "light-2"] {
+        let light_expected = expected.get(light_id).expect("member expected state");
+        assert_eq!(light_expected["on"]["on"], json!(true));
+        assert_eq!(light_expected["dimming"]["brightness"], json!(30.0));
+        assert!(light_expected.get("dynamics").is_none());
+    }
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn scheduler_transition_anchor_records_scene_recall_expected_state() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_json("light-1", "Desk", true, 42.0),
+        light_json("light-2", "Floor Lamp", true, 60.0),
+        scene_with_actions_json(
+            "scene-1",
+            vec![
+                scene_action_json(
+                    "light-1",
+                    json!({"on": {"on": true}, "dimming": {"brightness": 42.0}}),
+                ),
+                scene_action_json(
+                    "light-2",
+                    json!({"on": {"on": true}, "dimming": {"brightness": 60.0}}),
+                ),
+            ],
+        ),
+    ]);
+    let path = temp_scheduler_path();
+    let harness = server.harness_with_scheduler(SchedulerStore::new(path));
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let recall = SceneRecall::new(RecallAction::Active).with_duration(2500);
+    let result = backend
+        .recall_scene(&resource_id("scene-1"), &recall)
+        .expect("scene recall");
+    assert!(result.verified());
+    let created = backend
+        .create_scheduled(&anchor_after_transition_request(
+            "req-anchor-scene",
+            &["light-1", "light-2"],
+        ))
+        .expect("create scene anchor");
+    let expected = created
+        .job()
+        .anchor_expected_state()
+        .expect("anchor expected state");
+    let light_one = expected.get("light-1").expect("light-1 expected");
+    assert_eq!(light_one["on"]["on"], json!(true));
+    assert_eq!(light_one["dimming"]["brightness"], json!(42.0));
+    let light_two = expected.get("light-2").expect("light-2 expected");
+    assert_eq!(light_two["on"]["on"], json!(true));
+    assert_eq!(light_two["dimming"]["brightness"], json!(60.0));
+    let end = created
+        .job()
+        .anchor_expected_end_at_ms()
+        .expect("anchor expected end");
+    let now = created.bridge_time_ms();
+    assert!(
+        end > now + 1000 && end <= now + 2500,
+        "end={end} now={now}"
+    );
     harness.shutdown().expect("shutdown");
     server.stop();
 }

@@ -108,6 +108,33 @@ pub trait TargetResolver: Send + Sync {
     fn capture_baseline(&self, light_ids: &[String]) -> Result<Baseline, HostError>;
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackedTransition {
+    remaining_ms: u64,
+    expected_state: Option<Value>,
+}
+
+impl TrackedTransition {
+    pub fn new(remaining_ms: u64, expected_state: Option<Value>) -> Self {
+        Self {
+            remaining_ms,
+            expected_state,
+        }
+    }
+
+    pub fn remaining_ms(&self) -> u64 {
+        self.remaining_ms
+    }
+
+    pub fn expected_state(&self) -> Option<&Value> {
+        self.expected_state.as_ref()
+    }
+}
+
+pub trait TransitionTracker: Send + Sync {
+    fn tracked_transition(&self, light_id: &str) -> Result<Option<TrackedTransition>, HostError>;
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ObservedState {
     lights: BTreeMap<String, Value>,

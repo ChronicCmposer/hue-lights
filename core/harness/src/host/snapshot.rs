@@ -1,4 +1,4 @@
-use hue_harness::StoreState;
+use hue_harness_core::StoreState;
 use libhue::{GroupView, HueError, LightResource};
 
 pub fn build_snapshot(lights: &[LightResource], groups: &[GroupView]) -> String {

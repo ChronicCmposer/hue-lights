@@ -14,7 +14,7 @@ build_info(
 )
 
 rust_library(
-    name = "hue_harness",
+    name = "hue_harness_core",
     srcs = [
         "src/actions.rs",
         "src/backend.rs",
@@ -32,7 +32,7 @@ rust_library(
         "src/store.rs",
         "src/tool_metrics.rs",
     ],
-    crate_name = "hue_harness",
+    crate_name = "hue_harness_core",
     crate_root = "src/lib.rs",
     edition = "2024",
     deps = [
@@ -53,7 +53,7 @@ rust_test(
     crate_root = "tests/store_test.rs",
     edition = "2024",
     deps = [
-        ":hue_harness",
+        ":hue_harness_core",
         "//core/libhue:libhue",
         "//third_party/serde_json:serde_json",
     ],
@@ -67,7 +67,7 @@ rust_test(
     crate_root = "tests/backend_test.rs",
     edition = "2024",
     deps = [
-        ":hue_harness",
+        ":hue_harness_core",
         "//core/libhue:libhue",
         "//core/scheduler:scheduler",
         "//core/tools:tools",
@@ -86,7 +86,7 @@ rust_test(
     crate_root = "tests/startup_test.rs",
     edition = "2024",
     deps = [
-        ":hue_harness",
+        ":hue_harness_core",
         "//core/libhue:libhue",
         "//third_party/tokio:tokio",
     ],
@@ -102,10 +102,10 @@ rust_test(
     ],
     crate_name = "e2e_test",
     crate_root = "tests/e2e_test.rs",
-    data = [":harness"],
+    data = [":hue_harness"],
     edition = "2024",
     env = {
-        "HARNESS_BIN": "$(rootpath :harness)",
+        "HARNESS_BIN": "$(rootpath :hue_harness)",
     },
     deps = [
         "//core/libhue:libhue",
@@ -124,7 +124,7 @@ rust_test(
     crate_root = "tests/live_test.rs",
     edition = "2024",
     deps = [
-        ":hue_harness",
+        ":hue_harness_core",
         "//core/tools:tools",
         "//third_party/serde_json:serde_json",
         "//third_party/tokio:tokio",
@@ -132,7 +132,7 @@ rust_test(
 )
 
 rust_library(
-    name = "host",
+    name = "hue_harness_host",
     srcs = [
         "src/host/args.rs",
         "src/host/ffi.rs",
@@ -142,7 +142,7 @@ rust_library(
         "src/host/state_path.rs",
     ],
     compile_data = [":build_info_rs"],
-    crate_name = "hue_host",
+    crate_name = "hue_harness_host",
     crate_root = "src/host/mod.rs",
     edition = "2024",
     link_deps = [
@@ -152,7 +152,7 @@ rust_library(
         "HOST_BUILD_INFO_RS": "$(execpath :build_info_rs)",
     },
     deps = [
-        ":hue_harness",
+        ":hue_harness_core",
         "//core/libhue:libhue",
         "//core/tools:tools",
         "//third_party/serde_json:serde_json",
@@ -161,16 +161,16 @@ rust_library(
 )
 
 rust_binary(
-    name = "harness",
+    name = "hue_harness",
     srcs = ["src/main.rs"],
-    crate_name = "hue_harness_bin",
+    crate_name = "hue_harness",
     crate_root = "src/main.rs",
     edition = "2024",
     rustc_flags = [
         "-Cstrip=symbols",
         "-Clink-arg=-Wl,--allow-multiple-definition",
     ],
-    deps = [":host"],
+    deps = [":hue_harness_host"],
 )
 
 rust_test(
@@ -190,8 +190,8 @@ rust_test(
     },
     rustc_flags = ["-Clink-arg=-Wl,--allow-multiple-definition"],
     deps = [
-        ":hue_harness",
-        ":host",
+        ":hue_harness_core",
+        ":hue_harness_host",
         "//core/libhue:libhue",
         "//core/tools:tools",
         "//third_party/ring:ring",
@@ -213,10 +213,10 @@ rust_test(
     ],
     crate_name = "host_binary_test",
     crate_root = "tests/host_binary_test.rs",
-    data = [":harness"],
+    data = [":hue_harness"],
     edition = "2024",
     env = {
-        "HARNESS_BIN": "$(rootpath :harness)",
+        "HARNESS_BIN": "$(rootpath :hue_harness)",
     },
     rustc_env = {
         "HOST_BUILD_INFO_RS": "$(execpath :build_info_rs)",

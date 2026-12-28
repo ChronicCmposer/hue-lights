@@ -19,7 +19,8 @@ pub use host::{
     LightWrite, MAX_OBSERVED_MAX_AGE_MS, MAX_WRITE_VERIFY_MS, NotificationIntake, ObservedState,
     ObservedStateReader, ObservedStateRequest, ResolvedTarget, ResolvedTargets,
     ScheduledWriteExecutor, ScheduledWriteOutcome, ScheduledWriteRequest, SchedulerClock,
-    SchedulerSleeper, TargetResolver, WriteVerification,
+    SchedulerSleeper, TargetResolver, TrackedTransition, TransitionTracker,
+    WriteVerification,
 };
 pub use model::*;
 pub use store::*;

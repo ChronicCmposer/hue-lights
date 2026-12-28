@@ -17,10 +17,10 @@ use hue_scheduler::{
     ScheduledWriteOutcome, ScheduledWriteRequest, SchedulerClock, SchedulerControl,
     SchedulerData, SchedulerEngine, SchedulerError, SchedulerSleeper, SchedulerStore,
     TargetKind, TargetResolver, TargetResult, TargetResultStatus, TargetSpec, TargetWriteSpec,
-    TerminalResult, TerminalStatus, Trigger, TriggerSelection, WriteSpec, WriteVerification,
-    format_utc_ms, notification_id_for_job, parse_utc_timestamp, scheduler_owner_lock_path,
-    scheduler_store_lock_path, validate_duration_ms, validate_identifier,
-    validate_pending_capacity,
+    TerminalResult, TerminalStatus, TrackedTransition, TransitionTracker, Trigger,
+    TriggerSelection, WriteSpec, WriteVerification, format_utc_ms, notification_id_for_job,
+    parse_utc_timestamp, scheduler_owner_lock_path, scheduler_store_lock_path,
+    validate_duration_ms, validate_identifier, validate_pending_capacity,
 };
 use libhue::state::{DimmingState, DynamicsState};
 use libhue::{LightState, MAX_TRANSITION_DURATION_MS};
@@ -1063,6 +1063,8 @@ struct FakeHost {
     time_zone: String,
     resolve_calls: AtomicUsize,
     baseline_calls: AtomicUsize,
+    tracked_calls: AtomicUsize,
+    tracked: Mutex<BTreeMap<String, TrackedTransition>>,
 }
 
 impl FakeHost {
@@ -1072,6 +1074,8 @@ impl FakeHost {
             time_zone: "Europe/Amsterdam".to_owned(),
             resolve_calls: AtomicUsize::new(0),
             baseline_calls: AtomicUsize::new(0),
+            tracked_calls: AtomicUsize::new(0),
+            tracked: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -1085,6 +1089,22 @@ impl FakeHost {
 
     fn baseline_calls(&self) -> usize {
         self.baseline_calls.load(Ordering::SeqCst)
+    }
+
+    fn tracked_calls(&self) -> usize {
+        self.tracked_calls.load(Ordering::SeqCst)
+    }
+
+    fn set_tracked_transition(
+        &self,
+        light_id: &str,
+        remaining_ms: u64,
+        expected_state: Option<Value>,
+    ) {
+        self.tracked.lock().expect("tracked lock").insert(
+            light_id.to_owned(),
+            TrackedTransition::new(remaining_ms, expected_state),
+        );
     }
 }
 
@@ -1130,10 +1150,23 @@ impl TargetResolver for FakeHost {
     }
 }
 
+impl TransitionTracker for FakeHost {
+    fn tracked_transition(&self, light_id: &str) -> Result<Option<TrackedTransition>, HostError> {
+        self.tracked_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self
+            .tracked
+            .lock()
+            .expect("tracked lock")
+            .get(light_id)
+            .cloned())
+    }
+}
+
 fn control_for(store: &SchedulerStore, host: &Arc<FakeHost>) -> SchedulerControl {
     let bridge: Arc<dyn BridgeTimeSource> = host.clone();
     let resolver: Arc<dyn TargetResolver> = host.clone();
-    SchedulerControl::new(store.clone(), bridge, resolver)
+    let tracker: Arc<dyn TransitionTracker> = host.clone();
+    SchedulerControl::new(store.clone(), bridge, resolver, tracker)
 }
 
 fn create_request(request_id: &str, trigger: TriggerSelection) -> CreateScheduledRequest {
@@ -1239,14 +1272,14 @@ fn control_validation_rejects_bad_requests_without_host_work() {
             "req-anchor-transition",
             TriggerSelection::new().after_transition_of(vec!["light-1".to_owned()]),
         )),
-        "not supported",
+        "tracked transition",
     );
     expect_control_validation(
         control.create(create_request(
             "req-anchor-job",
             TriggerSelection::new().after_job("job-000000000001"),
         )),
-        "not supported",
+        "was not found",
     );
     let invalid_write: WriteSpec =
         serde_json::from_value(json!({"targets": []})).expect("decode empty write spec");
@@ -2924,4 +2957,257 @@ fn engine_is_send_sync_for_background_workers() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<EngineHost>();
     assert_send_sync::<SchedulerEngine>();
+}
+
+#[test]
+fn control_transition_anchor_records_expected_state_and_known_targets() {
+    let store = SchedulerStore::new(store_path("control_anchor_success"));
+    let host = Arc::new(FakeHost::new(1_000_000));
+    host.set_tracked_transition(
+        "light-1",
+        4_500,
+        Some(json!({"on": {"on": true}, "dimming": {"brightness": 80.0}})),
+    );
+    host.set_tracked_transition("light-2", 6_000, None);
+    let control = control_for(&store, &host);
+    let request = CreateScheduledRequest::new(
+        "req-anchor-ok",
+        TriggerSelection::new().after_transition_of(vec![
+            "light-1".to_owned(),
+            "light-2".to_owned(),
+            "light-3".to_owned(),
+        ]),
+        write_spec("light-1"),
+    );
+    let result = control.create(request.clone()).expect("anchor created");
+    assert!(result.created());
+    let job = result.job().clone();
+    assert_eq!(
+        job.summary().trigger(),
+        &Trigger::AfterTransitionOf {
+            lights: vec![
+                "light-1".to_owned(),
+                "light-2".to_owned(),
+                "light-3".to_owned(),
+            ],
+        }
+    );
+    assert_eq!(job.anchor_expected_end_at_ms(), Some(1_006_000));
+    let expected = job
+        .anchor_expected_state()
+        .expect("anchor expected state")
+        .lights();
+    assert_eq!(
+        expected.get("light-1"),
+        Some(&json!({"on": {"on": true}, "dimming": {"brightness": 80.0}}))
+    );
+    assert!(
+        expected.get("light-2").is_none(),
+        "an active transition with an unknown target stays unknown"
+    );
+    assert_eq!(
+        expected.get("light-3"),
+        Some(&json!({"on": {"on": true}, "dimming": {"brightness": 50.0}}))
+    );
+    assert_eq!(host.tracked_calls(), 3);
+    assert_eq!(host.resolve_calls(), 1);
+    assert_eq!(host.baseline_calls(), 1);
+
+    let persisted = store.load().expect("load anchor store");
+    let stored = persisted.job(job.summary().job_id()).expect("persisted anchor");
+    assert_eq!(stored.anchor_expected_end_at_ms(), Some(1_006_000));
+    assert_eq!(stored.anchor_expected_state(), job.anchor_expected_state());
+
+    let duplicate = control.create(request).expect("duplicate anchor");
+    assert!(!duplicate.created());
+    assert_eq!(duplicate.job().summary().job_id(), job.summary().job_id());
+    assert_eq!(host.tracked_calls(), 3);
+    assert_eq!(host.resolve_calls(), 1);
+    assert_eq!(host.baseline_calls(), 1);
+}
+
+#[test]
+fn control_transition_anchor_rejects_without_known_target_without_creating_job() {
+    let store = SchedulerStore::new(store_path("control_anchor_reject"));
+    let host = Arc::new(FakeHost::new(1_000_000));
+    host.set_tracked_transition("light-1", 1_000, None);
+    let control = control_for(&store, &host);
+    expect_control_validation(
+        control.create(CreateScheduledRequest::new(
+            "req-anchor-unknown-target",
+            TriggerSelection::new().after_transition_of(vec![
+                "light-1".to_owned(),
+                "light-2".to_owned(),
+            ]),
+            write_spec("light-1"),
+        )),
+        "tracked transition",
+    );
+    assert_eq!(host.tracked_calls(), 2);
+    assert_eq!(host.resolve_calls(), 0);
+    assert_eq!(host.baseline_calls(), 0);
+    assert!(store.load().expect("load rejected store").jobs().is_empty());
+}
+
+#[test]
+fn control_after_job_accepts_older_predecessor_and_rejects_unknown() {
+    let store = SchedulerStore::new(store_path("control_after_job"));
+    let host = Arc::new(FakeHost::new(1_000_000));
+    let control = control_for(&store, &host);
+    let first = control
+        .create(create_request(
+            "req-predecessor",
+            TriggerSelection::new().delay(60_000),
+        ))
+        .expect("first job")
+        .job()
+        .clone();
+    expect_control_validation(
+        control.create(create_request(
+            "req-unknown-predecessor",
+            TriggerSelection::new().after_job("job-000000000999"),
+        )),
+        "was not found",
+    );
+    expect_control_validation(
+        control.create(create_request(
+            "req-self-candidate",
+            TriggerSelection::new().after_job("job-000000000002"),
+        )),
+        "was not found",
+    );
+    let child = control
+        .create(create_request(
+            "req-child",
+            TriggerSelection::new().after_job(first.summary().job_id()),
+        ))
+        .expect("dependent job")
+        .job()
+        .clone();
+    assert_eq!(
+        child.summary().trigger(),
+        &Trigger::AfterJob {
+            job_id: first.summary().job_id().to_owned(),
+        }
+    );
+    assert!(child.anchor_expected_state().is_none());
+    assert_eq!(store.load().expect("load jobs").jobs().len(), 2);
+}
+
+#[test]
+fn control_after_job_rejects_terminal_failed_cancelled_and_missed_predecessors() {
+    for status in [
+        TerminalStatus::Failed,
+        TerminalStatus::Cancelled,
+        TerminalStatus::Missed,
+    ] {
+        let name = format!("control_after_job_{}", status.as_str());
+        let store = SchedulerStore::new(store_path(&name));
+        let host = Arc::new(FakeHost::new(1_000_000));
+        let mut data = SchedulerData::new();
+        let predecessor = created_job(
+            data.add_job(
+                1_000,
+                new_job(
+                    "req-terminal",
+                    Trigger::Delay { delay_ms: 60_000 },
+                ),
+            )
+            .expect("terminal seed job"),
+        );
+        data.mark_terminal(predecessor.job_id(), TerminalResult::new(status, 2_000))
+            .expect("mark terminal");
+        store.save(&data).expect("save terminal store");
+        let control = control_for(&store, &host);
+        expect_control_validation(
+            control.create(create_request(
+                "req-after-terminal",
+                TriggerSelection::new().after_job(predecessor.job_id()),
+            )),
+            "terminal",
+        );
+        assert_eq!(store.load().expect("load terminal store").jobs().len(), 1);
+    }
+}
+
+#[test]
+fn control_after_job_accepts_fired_predecessor() {
+    let store = SchedulerStore::new(store_path("control_after_job_fired"));
+    let host = Arc::new(FakeHost::new(1_000_000));
+    let mut data = SchedulerData::new();
+    let predecessor = created_job(
+        data.add_job(
+            1_000,
+            new_job("req-fired", Trigger::Delay { delay_ms: 60_000 }),
+        )
+        .expect("fired seed job"),
+    );
+    data.mark_terminal(
+        predecessor.job_id(),
+        TerminalResult::new(TerminalStatus::Fired, 2_000),
+    )
+    .expect("mark fired");
+    store.save(&data).expect("save fired store");
+    let control = control_for(&store, &host);
+    let child = control
+        .create(create_request(
+            "req-after-fired",
+            TriggerSelection::new().after_job(predecessor.job_id()),
+        ))
+        .expect("after fired job")
+        .job()
+        .clone();
+    assert_eq!(
+        child.summary().trigger(),
+        &Trigger::AfterJob {
+            job_id: predecessor.job_id().to_owned(),
+        }
+    );
+}
+
+#[test]
+fn control_after_job_rejects_dependency_cycles_in_persisted_store() {
+    let path = store_path("control_after_job_cycle");
+    let store = SchedulerStore::new(&path);
+    let host = Arc::new(FakeHost::new(1_000_000));
+    let mut data = SchedulerData::new();
+    let first = created_job(
+        data.add_job(
+            1_000,
+            new_job("req-cycle-a", Trigger::Delay { delay_ms: 60_000 }),
+        )
+        .expect("cycle job a"),
+    );
+    let second = created_job(
+        data.add_job(
+            1_000,
+            new_job("req-cycle-b", Trigger::Delay { delay_ms: 60_000 }),
+        )
+        .expect("cycle job b"),
+    );
+    store.save(&data).expect("save cycle base");
+    let mut raw: Value =
+        serde_json::from_str(&fs::read_to_string(&path).expect("read raw store"))
+            .expect("decode raw store");
+    let jobs = raw["jobs"].as_array_mut().expect("jobs array");
+    for job in jobs {
+        let job_id = job["job_id"].as_str().expect("job id").to_owned();
+        let trigger = if job_id == first.job_id() {
+            json!({"type": "after_job", "job_id": second.job_id()})
+        } else {
+            json!({"type": "after_job", "job_id": first.job_id()})
+        };
+        job["trigger"] = trigger;
+    }
+    fs::write(&path, serde_json::to_vec(&raw).expect("encode cycle store"))
+        .expect("write cycle store");
+    let control = control_for(&store, &host);
+    expect_control_validation(
+        control.create(create_request(
+            "req-cycle-child",
+            TriggerSelection::new().after_job(first.job_id()),
+        )),
+        "cycle",
+    );
+    assert_eq!(store.load().expect("load cycle store").jobs().len(), 2);
 }

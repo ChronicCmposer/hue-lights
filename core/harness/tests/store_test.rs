@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hue_harness::{
+use hue_harness_core::{
     Clock, Effect, FetchStatus, FileStateLogger, FileToolMetricsLogger, FixedClock, ListenerStatus,
     MAX_FETCH_STATES, MemoryStateLogger, ResourceKey, ResourceSnapshot, SeedStatus,
     StateLogError, Store, StoreAction, StoreEffects, StateUpdateLogger, StateUpdateRecord,

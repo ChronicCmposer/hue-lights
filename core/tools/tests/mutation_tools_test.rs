@@ -5,8 +5,8 @@ use hue_scheduler::{
     Baseline, BridgeTime, BridgeTimeSource, CancelScheduledRequest, CancelScheduledResult,
     ControlError, CreateScheduledRequest, CreateScheduledResult, DriftTolerance, HostError,
     ListScheduledRequest, ListScheduledResult, OnDrift, ResolvedTarget, ResolvedTargets,
-    SchedulerControl, SchedulerStore, TargetResolver, TargetSpec, Trigger,
-    format_utc_ms,
+    SchedulerControl, SchedulerStore, TargetResolver, TargetSpec, TrackedTransition,
+    TransitionTracker, Trigger, format_utc_ms,
 };
 use hue_tools::{
     BRIDGE_INFO_TOOL, BrightnessAdjustment, CREATE_BEHAVIOR_INSTANCE_TOOL, CREATE_SCENE_TOOL,
@@ -4223,6 +4223,12 @@ impl TargetResolver for ToolScheduleHost {
     }
 }
 
+impl TransitionTracker for ToolScheduleHost {
+    fn tracked_transition(&self, _light_id: &str) -> Result<Option<TrackedTransition>, HostError> {
+        Ok(None)
+    }
+}
+
 static NEXT_SCHEDULE_STORE: AtomicU64 = AtomicU64::new(0);
 
 fn schedule_control(now_ms: u64) -> SchedulerControl {
@@ -4234,8 +4240,9 @@ fn schedule_control(now_ms: u64) -> SchedulerControl {
     let store = SchedulerStore::new(path);
     let host = Arc::new(ToolScheduleHost { now_ms });
     let bridge_time: Arc<dyn BridgeTimeSource> = host.clone();
-    let target_resolver: Arc<dyn TargetResolver> = host;
-    SchedulerControl::new(store, bridge_time, target_resolver)
+    let target_resolver: Arc<dyn TargetResolver> = host.clone();
+    let transition_tracker: Arc<dyn TransitionTracker> = host;
+    SchedulerControl::new(store, bridge_time, target_resolver, transition_tracker)
 }
 
 fn scheduler_backend(now_ms: u64) -> FakeBackend {
@@ -4581,23 +4588,42 @@ fn hue_set_at_validates_trigger_targets_drift_and_request_id() {
         "unknown argument: until",
     );
 
-    let unsupported_anchor = execute_tool(
+    let unknown_predecessor = execute_tool(
         &backend,
         HUE_SET_AT_TOOL,
         &json!({
             "targets": [visual_target("light-1")],
             "after_job": "job-000000000001",
-            "request_id": "req-anchor"
+            "request_id": "req-anchor-job"
         }),
     );
-    let value = outcome_json(&unsupported_anchor);
+    let value = outcome_json(&unknown_predecessor);
     assert_eq!(value["error"]["category"], "validation");
-    assert_eq!(value["error"]["request_id"], "req-anchor");
+    assert_eq!(value["error"]["request_id"], "req-anchor-job");
     assert!(
         value["error"]["message"]
             .as_str()
             .expect("message")
-            .contains("not supported yet")
+            .contains("was not found")
+    );
+
+    let untracked_transition = execute_tool(
+        &backend,
+        HUE_SET_AT_TOOL,
+        &json!({
+            "targets": [visual_target("light-1")],
+            "after_transition_of": ["light-1"],
+            "request_id": "req-anchor-transition"
+        }),
+    );
+    let value = outcome_json(&untracked_transition);
+    assert_eq!(value["error"]["category"], "validation");
+    assert_eq!(value["error"]["request_id"], "req-anchor-transition");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("tracked transition")
     );
 }
 

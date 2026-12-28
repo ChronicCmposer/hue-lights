@@ -2,14 +2,14 @@
 
 This package builds three related pieces:
 
-- `//core/harness:hue_harness` (`hue_harness`): the NgRx-style state store, Hue
-  backend adapter, background SSE listener, startup resolution, and
+- `//core/harness:hue_harness_core` (`hue_harness_core`): the NgRx-style state
+  store, Hue backend adapter, background SSE listener, startup resolution, and
   state-update log.
-- `//core/harness:host` (`hue_host`): the command-line host that wraps the
-  pinned `libharness` shared session C ABI and exposes the `hue_tools` tool
-  definitions.
-- `//core/harness:harness`: the stripped `hue-harness` binary built from
-  `src/main.rs`.
+- `//core/harness:hue_harness_host` (`hue_harness_host`): the command-line host
+  adapter that wraps the pinned `libharness` shared session C ABI and exposes
+  the `hue_tools` tool definitions.
+- `//core/harness:hue_harness` (`hue_harness`): the stripped `hue-harness`
+  executable built from `src/main.rs`.
 
 ## Configuration and bootstrap
 
@@ -385,7 +385,7 @@ extra arguments. Usage errors print the usage line to stderr. A forced shutdown
 
 ### Shared session behavior
 
-The host is a thin adapter over `libharness`: `hue_host` supplies config and
+The host is a thin adapter over `libharness`: `hue_harness_host` supplies config and
 tool JSON, the redacting Hue tool executor, the startup snapshot, the
 `hue-harness` program label, the optional one-shot prompt, and the Hue
 application key as a shared redaction secret. `libharness` owns agent creation,
@@ -460,7 +460,7 @@ overflow therefore fails startup with exit code `1` before any model request.
 
 ## C ABI integration
 
-`//core/harness:host` links the pinned
+`//core/harness:hue_harness_host` links the pinned
 `//third_party/libharness:libharness` static archive and calls
 `libharness_config_load`, `libharness_config_resolve_path`, and
 `libharness_session_run`. It passes config JSON,

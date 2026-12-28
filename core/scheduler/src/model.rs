@@ -1414,6 +1414,78 @@ impl SchedulerData {
         self.next_job_sequence
     }
 
+    fn next_job_id_candidate(&self) -> Result<String, SchedulerError> {
+        let mut sequence = self.next_job_sequence;
+        loop {
+            let job_id = format!("job-{sequence:012}");
+            if !self.jobs.iter().any(|job| job.job_id == job_id) {
+                return Ok(job_id);
+            }
+            sequence = sequence
+                .checked_add(1)
+                .ok_or_else(|| validation("job ID sequence exhausted"))?;
+        }
+    }
+
+    pub fn validate_after_job_predecessor(
+        &self,
+        predecessor_id: &str,
+        created_at_ms: u64,
+    ) -> Result<(), SchedulerError> {
+        validate_identifier("after_job job_id", predecessor_id)?;
+        let new_job_id = self.next_job_id_candidate()?;
+        let predecessor = self.job(predecessor_id).ok_or_else(|| {
+            validation(format!(
+                "after_job predecessor {predecessor_id} was not found"
+            ))
+        })?;
+        if predecessor_id == new_job_id || predecessor.created_at_ms > created_at_ms {
+            return Err(validation(format!(
+                "after_job predecessor {predecessor_id} must reference an older job"
+            )));
+        }
+        if let (Some(sequence), Some(new_sequence)) = (
+            job_id_sequence(predecessor_id),
+            job_id_sequence(&new_job_id),
+        ) {
+            if sequence >= new_sequence {
+                return Err(validation(format!(
+                    "after_job predecessor {predecessor_id} must reference an older job"
+                )));
+            }
+        }
+        if let JobStatus::Terminal(status) = predecessor.status() {
+            if status != TerminalStatus::Fired {
+                return Err(validation(format!(
+                    "after_job predecessor {predecessor_id} is terminal {} and cannot be awaited",
+                    status.as_str()
+                )));
+            }
+        }
+        let mut visited = BTreeSet::new();
+        visited.insert(predecessor_id.to_owned());
+        let mut current = predecessor;
+        while let Trigger::AfterJob { job_id } = current.trigger() {
+            if job_id == &new_job_id {
+                return Err(validation(format!(
+                    "after_job predecessor {predecessor_id} would create a dependency cycle"
+                )));
+            }
+            if !visited.insert(job_id.clone()) {
+                return Err(validation(format!(
+                    "after_job predecessor {predecessor_id} has a dependency cycle"
+                )));
+            }
+            let Some(next) = self.job(job_id) else {
+                return Err(validation(format!(
+                    "after_job predecessor {predecessor_id} references unknown job {job_id}"
+                )));
+            };
+            current = next;
+        }
+        Ok(())
+    }
+
     pub fn jobs(&self) -> &[ScheduledJob] {
         &self.jobs
     }
@@ -1573,6 +1645,9 @@ impl SchedulerData {
             new_job.options.anchor_expected_state.as_ref(),
             new_job.options.anchor_expected_end_at_ms,
         )?;
+        if let Trigger::AfterJob { job_id } = &new_job.trigger {
+            self.validate_after_job_predecessor(job_id, now_ms)?;
+        }
         validate_pending_capacity(self.pending_job_count())?;
         let job_id = self.allocate_job_id()?;
         let job = ScheduledJob {
@@ -1767,3 +1842,10 @@ impl SchedulerData {
     }
 }
 
+fn job_id_sequence(job_id: &str) -> Option<u64> {
+    let digits = job_id.strip_prefix("job-")?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}

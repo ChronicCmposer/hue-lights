@@ -11,7 +11,7 @@ use std::os::raw::{c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 
-use hue_harness::{
+use hue_harness_core::{
     FileStateLogger, FileToolMetricsLogger, Harness, HarnessOptions, StateUpdateLogger,
     ToolExecutor, ToolMetricsLogger, ToolMetricsWarning, resolve_startup_with_discovery,
 };

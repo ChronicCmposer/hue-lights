@@ -1,4 +1,4 @@
-use hue_harness::{resolve_startup, resolve_startup_with_discovery};
+use hue_harness_core::{resolve_startup, resolve_startup_with_discovery};
 use libhue::{
     APPLICATION_KEY_ENV, BRIDGE_CERT_SHA256_ENV, BRIDGE_HOST_ENV, BridgeEndpoint,
     ErrorCategory,

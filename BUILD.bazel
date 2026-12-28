@@ -11,7 +11,7 @@ pkg_tar(
     name = "hue_lights_linux_aarch64_musl",
     extension = "tar.gz",
     files = {
-        "//core/harness:harness": "bin/hue-harness",
+        "//core/harness:hue_harness": "bin/hue-harness",
         "//core/harness:README.md": "README.md",
         ":hue_lights_build_info": "BUILD-INFO.txt",
     },

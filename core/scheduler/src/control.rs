@@ -1,16 +1,18 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::host::{
-    BridgeTime, BridgeTimeSource, HostError, ResolvedTargets, TargetResolver,
+    BridgeTime, BridgeTimeSource, HostError, ResolvedTargets, TargetResolver, TrackedTransition,
+    TransitionTracker,
 };
 use crate::model::{
-    DriftTolerance, JobOptions, JobStatus, NewJob, OnDrift, ScheduledJob, SchedulerData,
-    SchedulerError, TargetSpec, TerminalResult, TerminalStatus, Trigger, TriggerSelection,
-    WriteSpec, validate_identifier,
+    Baseline, DriftTolerance, JobOptions, JobStatus, NewJob, OnDrift, ScheduledJob,
+    SchedulerData, SchedulerError, TargetSpec, TerminalResult, TerminalStatus, Trigger,
+    TriggerSelection, WriteSpec, validate_identifier,
 };
 use crate::store::SchedulerStore;
 use crate::time::format_utc_ms;
@@ -446,6 +448,7 @@ pub struct SchedulerControl {
     store: SchedulerStore,
     bridge_time: Arc<dyn BridgeTimeSource>,
     target_resolver: Arc<dyn TargetResolver>,
+    transition_tracker: Arc<dyn TransitionTracker>,
 }
 
 impl SchedulerControl {
@@ -453,11 +456,13 @@ impl SchedulerControl {
         store: SchedulerStore,
         bridge_time: Arc<dyn BridgeTimeSource>,
         target_resolver: Arc<dyn TargetResolver>,
+        transition_tracker: Arc<dyn TransitionTracker>,
     ) -> Self {
         Self {
             store,
             bridge_time,
             target_resolver,
+            transition_tracker,
         }
     }
 
@@ -479,18 +484,7 @@ impl SchedulerControl {
             include_off,
             drift_tolerance,
         } = request;
-        let trigger = trigger
-            .into_trigger()
-            .map_err(map_scheduler_error)?;
-        match &trigger {
-            Trigger::RunAt { .. } | Trigger::Delay { .. } => {}
-            Trigger::AfterTransitionOf { .. } | Trigger::AfterJob { .. } => {
-                return Err(ControlError::Validation(
-                    "anchor triggers (after_transition_of, after_job) are not supported yet; use run_at or delay_ms"
-                        .to_owned(),
-                ));
-            }
-        }
+        let trigger = trigger.into_trigger().map_err(map_scheduler_error)?;
         write_spec.validate().map_err(map_scheduler_error)?;
         if let Some(tolerance) = &drift_tolerance {
             tolerance.validate().map_err(map_scheduler_error)?;
@@ -498,6 +492,17 @@ impl SchedulerControl {
         let bridge = self.bridge_time.bridge_time().map_err(ControlError::Host)?;
         let now_ms = bridge.now_ms();
         trigger.validate_at(now_ms).map_err(map_scheduler_error)?;
+        if let Trigger::AfterJob { job_id } = &trigger {
+            let data = self.store.load().map_err(map_scheduler_error)?;
+            data.validate_after_job_predecessor(job_id, now_ms)
+                .map_err(map_scheduler_error)?;
+        }
+        let tracked_transitions = match &trigger {
+            Trigger::AfterTransitionOf { lights } => {
+                self.track_anchor_lights(lights)?
+            }
+            _ => BTreeMap::new(),
+        };
         let requested_targets: Vec<TargetSpec> = write_spec
             .targets()
             .iter()
@@ -508,22 +513,68 @@ impl SchedulerControl {
             .resolve_targets(&requested_targets)
             .map_err(ControlError::Host)?;
         let light_ids = resolved_light_ids(&resolved)?;
-        let baseline = self
+        let mut baseline_light_ids: BTreeSet<String> = light_ids.iter().cloned().collect();
+        if let Trigger::AfterTransitionOf { lights } = &trigger {
+            baseline_light_ids.extend(lights.iter().cloned());
+        }
+        let baseline_ids: Vec<String> = baseline_light_ids.into_iter().collect();
+        let captured = self
             .target_resolver
-            .capture_baseline(&light_ids)
+            .capture_baseline(&baseline_ids)
             .map_err(ControlError::Host)?;
         for light_id in &light_ids {
-            if baseline.get(light_id).is_none() {
+            if captured.get(light_id).is_none() {
                 return Err(ControlError::Host(HostError::new(format!(
                     "baseline is missing light {light_id}"
                 ))));
             }
         }
+        let baseline_lights: BTreeMap<String, Value> = light_ids
+            .iter()
+            .filter_map(|light_id| {
+                captured
+                    .get(light_id)
+                    .map(|state| (light_id.clone(), state.clone()))
+            })
+            .collect();
+        let baseline = Baseline::new(baseline_lights).map_err(map_scheduler_error)?;
         let mut options = JobOptions::new()
             .with_on_drift(on_drift)
             .with_include_off(include_off);
         if let Some(tolerance) = drift_tolerance {
             options = options.with_drift_tolerance(tolerance);
+        }
+        if let Trigger::AfterTransitionOf { lights } = &trigger {
+            let mut expected_lights = BTreeMap::new();
+            let mut max_remaining_ms = 0u64;
+            for light_id in lights {
+                let fallback = captured.get(light_id).cloned().ok_or_else(|| {
+                    ControlError::Host(HostError::new(format!(
+                        "baseline is missing light {light_id}"
+                    )))
+                })?;
+                match tracked_transitions
+                    .get(light_id)
+                    .and_then(|entry| entry.as_ref())
+                {
+                    Some(tracked) => {
+                        max_remaining_ms = max_remaining_ms.max(tracked.remaining_ms());
+                        if let Some(expected) = tracked.expected_state() {
+                            expected_lights.insert(light_id.clone(), expected.clone());
+                        }
+                    }
+                    None => {
+                        expected_lights.insert(light_id.clone(), fallback);
+                    }
+                }
+            }
+            let anchor_state = Baseline::new(expected_lights).map_err(map_scheduler_error)?;
+            let expected_end_at_ms = now_ms.checked_add(max_remaining_ms).ok_or_else(|| {
+                ControlError::Validation("anchor expected end time overflowed".to_owned())
+            })?;
+            options = options
+                .with_anchor_expected_state(anchor_state)
+                .with_anchor_expected_end_at_ms(expected_end_at_ms);
         }
         let new_job = NewJob::new(request_id, trigger, write_spec, baseline).with_options(options);
         let outcome = self
@@ -531,6 +582,35 @@ impl SchedulerControl {
             .add_job(now_ms, new_job)
             .map_err(map_scheduler_error)?;
         Ok(create_result(outcome.is_created(), outcome.job(), &bridge))
+    }
+
+    fn track_anchor_lights(
+        &self,
+        lights: &[String],
+    ) -> Result<BTreeMap<String, Option<TrackedTransition>>, ControlError> {
+        let mut tracked = BTreeMap::new();
+        let mut known = 0usize;
+        for light_id in lights {
+            let entry = self
+                .transition_tracker
+                .tracked_transition(light_id)
+                .map_err(ControlError::Host)?;
+            if entry
+                .as_ref()
+                .and_then(|transition| transition.expected_state())
+                .is_some()
+            {
+                known += 1;
+            }
+            tracked.insert(light_id.clone(), entry);
+        }
+        if known == 0 {
+            return Err(ControlError::Validation(
+                "after_transition_of requires at least one listed light with an active tracked transition and known expected state"
+                    .to_owned(),
+            ));
+        }
+        Ok(tracked)
     }
 
     pub fn list(

@@ -13,7 +13,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let code = hue_host::run_main(&args);
+    let code = hue_harness_host::run_main(&args);
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
     ExitCode::from(code)

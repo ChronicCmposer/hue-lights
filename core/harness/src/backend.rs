@@ -899,52 +899,33 @@ struct WorkingRecallLight {
 
 pub type ConfirmationSleeper = Arc<dyn Fn(Duration) + Send + Sync>;
 
-pub struct HueStoreBackend {
-    store: Store,
-    service: Arc<HueService>,
-    confirmation_timeout: Duration,
-    confirmation_sleeper: ConfirmationSleeper,
-    call_metrics: Arc<CallMetricsState>,
-    transitions: Mutex<BTreeMap<ResourceKey, ObservedTransition>>,
-    scheduler: Option<Arc<SchedulerControl>>,
-}
-
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct ObservedTransition {
     started_at: SystemTime,
     ends_at: SystemTime,
     duration_ms: u32,
+    expected_state: Option<Map<String, Value>>,
 }
 
-impl HueStoreBackend {
-    pub fn new(
-        store: Store,
-        service: Arc<HueService>,
-        confirmation_timeout: Duration,
-        confirmation_sleeper: ConfirmationSleeper,
-        call_metrics: Arc<CallMetricsState>,
-        scheduler: Option<Arc<SchedulerControl>>,
-    ) -> Self {
+pub(crate) struct TransitionLookup {
+    pub(crate) remaining_ms: u64,
+    pub(crate) expected_state: Option<Map<String, Value>>,
+}
+
+pub(crate) struct TransitionLedger {
+    transitions: Mutex<BTreeMap<ResourceKey, ObservedTransition>>,
+}
+
+impl TransitionLedger {
+    pub(crate) fn new() -> Self {
         Self {
-            store,
-            service,
-            confirmation_timeout,
-            confirmation_sleeper,
-            call_metrics,
             transitions: Mutex::new(BTreeMap::new()),
-            scheduler,
         }
     }
 
-    fn scheduler_control(&self) -> Result<&SchedulerControl, ControlError> {
-        self.scheduler.as_deref().ok_or_else(|| {
-            ControlError::Host(HostError::new("scheduler store is not configured"))
-        })
-    }
-
-    fn record_transition(
+    fn record(
         &self,
-        keys: &[ResourceKey],
+        targets: &[(ResourceKey, Option<Map<String, Value>>)],
         started_at: SystemTime,
         duration_ms: u32,
     ) {
@@ -954,27 +935,29 @@ impl HueStoreBackend {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.retain(|_, transition| transition.ends_at > started_at);
         if duration_ms == 0 {
-            for key in keys {
+            for (key, _) in targets {
                 guard.remove(key);
             }
             return;
         }
         let ends_at = started_at + Duration::from_millis(u64::from(duration_ms));
-        for key in keys {
+        for (key, expected_state) in targets {
             guard.insert(
                 key.clone(),
                 ObservedTransition {
                     started_at,
                     ends_at,
                     duration_ms,
+                    expected_state: expected_state.clone(),
                 },
             );
         }
     }
 
-    fn collect_transitions(
+    fn collect(
         &self,
         keys: &[ResourceKey],
+        now: impl FnOnce() -> SystemTime,
     ) -> BTreeMap<String, TransitionTiming> {
         let mut guard = self
             .transitions
@@ -983,7 +966,7 @@ impl HueStoreBackend {
         if guard.is_empty() {
             return BTreeMap::new();
         }
-        let now = self.store.now();
+        let now = now();
         guard.retain(|_, transition| transition.ends_at > now);
         keys.iter()
             .filter_map(|key| {
@@ -1005,6 +988,83 @@ impl HueStoreBackend {
                 ))
             })
             .collect()
+    }
+
+    pub(crate) fn tracked(
+        &self,
+        key: &ResourceKey,
+        now: SystemTime,
+    ) -> Option<TransitionLookup> {
+        let guard = self
+            .transitions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let transition = guard.get(key)?;
+        if transition.ends_at <= now {
+            return None;
+        }
+        let remaining = transition
+            .ends_at
+            .duration_since(now)
+            .unwrap_or_default();
+        Some(TransitionLookup {
+            remaining_ms: u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX),
+            expected_state: transition.expected_state.clone(),
+        })
+    }
+}
+
+pub struct HueStoreBackend {
+    store: Store,
+    service: Arc<HueService>,
+    confirmation_timeout: Duration,
+    confirmation_sleeper: ConfirmationSleeper,
+    call_metrics: Arc<CallMetricsState>,
+    transitions: Arc<TransitionLedger>,
+    scheduler: Option<Arc<SchedulerControl>>,
+}
+
+impl HueStoreBackend {
+    pub fn new(
+        store: Store,
+        service: Arc<HueService>,
+        confirmation_timeout: Duration,
+        confirmation_sleeper: ConfirmationSleeper,
+        call_metrics: Arc<CallMetricsState>,
+        scheduler: Option<Arc<SchedulerControl>>,
+        transitions: Arc<TransitionLedger>,
+    ) -> Self {
+        Self {
+            store,
+            service,
+            confirmation_timeout,
+            confirmation_sleeper,
+            call_metrics,
+            transitions,
+            scheduler,
+        }
+    }
+
+    fn scheduler_control(&self) -> Result<&SchedulerControl, ControlError> {
+        self.scheduler.as_deref().ok_or_else(|| {
+            ControlError::Host(HostError::new("scheduler store is not configured"))
+        })
+    }
+
+    fn record_transitions(
+        &self,
+        targets: &[(ResourceKey, Option<Map<String, Value>>)],
+        started_at: SystemTime,
+        duration_ms: u32,
+    ) {
+        self.transitions.record(targets, started_at, duration_ms);
+    }
+
+    fn collect_transitions(
+        &self,
+        keys: &[ResourceKey],
+    ) -> BTreeMap<String, TransitionTiming> {
+        self.transitions.collect(keys, || self.store.now())
     }
 
     fn with_group_transition_aliases(
@@ -1662,7 +1722,8 @@ impl HueStoreBackend {
         self.call_metrics.set_counts(target_count, put_count);
         let mut results = Vec::with_capacity(plans.len());
         let mut pending = Vec::new();
-        let mut pending_transitions: Vec<(Vec<ResourceKey>, u32)> = Vec::new();
+        let mut pending_transitions: Vec<(Vec<ResourceKey>, u32, Option<Map<String, Value>>)> =
+            Vec::new();
         for plan in plans {
             match plan {
                 WritePlan::Skipped { id, state } => {
@@ -1733,8 +1794,11 @@ impl HueStoreBackend {
                         confirmed_at: None,
                         verification_disabled: false,
                             });
-                            pending_transitions
-                                .push((vec![key.clone()], transition_duration));
+                            pending_transitions.push((
+                                vec![key.clone()],
+                                transition_duration,
+                                Some(requested.clone()),
+                            ));
                             pending.push(PendingWrite {
                                 index,
                                 key,
@@ -1790,13 +1854,15 @@ impl HueStoreBackend {
                         .dynamics()
                         .and_then(DynamicsState::duration_ms)
                         .unwrap_or(0);
-                    let mut transition_keys = vec![key.clone()];
-                    transition_keys.extend(affected_light_ids.iter().map(|member| {
-                        ResourceKey::new(
-                            ResourceType::Light.as_str(),
-                            ResourceId::parse(member).expect("member id is a resource id"),
-                        )
-                    }));
+                    let member_keys: Vec<ResourceKey> = affected_light_ids
+                        .iter()
+                        .map(|member| {
+                            ResourceKey::new(
+                                ResourceType::Light.as_str(),
+                                ResourceId::parse(member).expect("member id is a resource id"),
+                            )
+                        })
+                        .collect();
                     match self
                         .service
                         .set_group(grouped_light_id.clone(), state.clone())
@@ -1830,7 +1896,23 @@ impl HueStoreBackend {
                         confirmed_at: None,
                         verification_disabled: false,
                             });
-                            pending_transitions.push((transition_keys, transition_duration));
+                            pending_transitions.push((
+                                vec![key.clone()],
+                                transition_duration,
+                                Some(requested.clone()),
+                            ));
+                            if !member_keys.is_empty() {
+                                let member_expected = if state.dimming_delta().is_some() {
+                                    None
+                                } else {
+                                    Some(requested.clone())
+                                };
+                                pending_transitions.push((
+                                    member_keys,
+                                    transition_duration,
+                                    member_expected,
+                                ));
+                            }
                             pending.push(PendingWrite {
                                 index,
                                 key,
@@ -1874,8 +1956,12 @@ impl HueStoreBackend {
             let accepted_at = self.store.now();
             let written_at = crate::state_log::format_timestamp(accepted_at);
             self.call_metrics.mark_accept(accepted_at);
-            for (keys, duration_ms) in &pending_transitions {
-                self.record_transition(keys, accepted_at, *duration_ms);
+            for (keys, duration_ms, expected_state) in &pending_transitions {
+                let targets: Vec<(ResourceKey, Option<Map<String, Value>>)> = keys
+                    .iter()
+                    .map(|key| (key.clone(), expected_state.clone()))
+                    .collect();
+                self.record_transitions(&targets, accepted_at, *duration_ms);
             }
             for result in &mut results {
                 if !result.skipped {
@@ -2526,8 +2612,8 @@ impl HueStoreBackend {
                 .with_verification(Vec::new(), None));
             }
         };
-        self.record_transition(
-            &[key.clone()],
+        self.record_transitions(
+            &[(key.clone(), Some(requested.clone()))],
             accepted_at,
             state
                 .dynamics()
@@ -2627,15 +2713,19 @@ impl HueStoreBackend {
             }
         };
         let (affected, skipped) = self.grouped_light_members(grouped_light_id);
-        let mut transition_keys = vec![key.clone()];
-        transition_keys.extend(affected.iter().map(|member| {
-            ResourceKey::new(
-                ResourceType::Light.as_str(),
-                ResourceId::parse(member).expect("member id is a resource id"),
+        let expected_state = Some(requested.clone());
+        let mut transition_targets = vec![(key.clone(), expected_state.clone())];
+        transition_targets.extend(affected.iter().map(|member| {
+            (
+                ResourceKey::new(
+                    ResourceType::Light.as_str(),
+                    ResourceId::parse(member).expect("member id is a resource id"),
+                ),
+                expected_state.clone(),
             )
         }));
-        self.record_transition(
-            &transition_keys,
+        self.record_transitions(
+            &transition_targets,
             accepted_at,
             state
                 .dynamics()
@@ -3413,9 +3503,14 @@ impl HueBackend for HueStoreBackend {
                 (id.clone(), self.current_observed_map(&key).unwrap_or_default())
             })
             .collect();
-        let transition_keys: Vec<ResourceKey> = expected
-            .keys()
-            .map(|id| ResourceKey::new(ResourceType::Light.as_str(), id.clone()))
+        let transition_targets: Vec<(ResourceKey, Option<Map<String, Value>>)> = expected
+            .iter()
+            .map(|(id, fields)| {
+                (
+                    ResourceKey::new(ResourceType::Light.as_str(), id.clone()),
+                    Some(fields.clone()),
+                )
+            })
             .collect();
         let transition_duration = recall.duration().unwrap_or(0);
         self.call_metrics.set_counts(expected.len(), 1);
@@ -3465,7 +3560,7 @@ impl HueBackend for HueStoreBackend {
                 ));
             }
         };
-        self.record_transition(&transition_keys, accepted_at, transition_duration);
+        self.record_transitions(&transition_targets, accepted_at, transition_duration);
         let diagnostics = result.diagnostics().to_vec();
         let resource_id = result.resource_id().clone();
         let resource_type = result.resource_type();
