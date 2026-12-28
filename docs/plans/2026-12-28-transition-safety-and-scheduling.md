@@ -1,6 +1,6 @@
 ---
-status: in-progress
-phase: 7
+status: complete
+phase: 8
 updated: 2026-12-28
 ---
 
@@ -287,15 +287,15 @@ Settled by design grilling on 2026-12-28 (Q1-Q18), then confirmed by the user.
 
 ### Phase P8: Final verification and defect audit
 
-- [ ] P8.1 Run the full gate:
+- [x] P8.1 Run the full gate:
   `bazel build //... --jobs=1`,
   `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors`,
   and `bazel run //tools:verify --jobs=1`.
-- [ ] P8.2 Audit the complete plan diff for acceptance tests 1-7 coverage, ownership/modes
+- [x] P8.2 Audit the complete plan diff for acceptance tests 1-7 coverage, ownership/modes
   (`999:992`, directories `0770`, files `0660`), comment-free sources, no host tools in Bazel
   actions, docs/README accuracy, synchronized run-local and repository plan copies, clean
   `git diff --check`, and no open `Critical` or `High` defect.
-- [ ] P8.3 Mark this plan complete (`status: complete`, phase 8) in both copies, log defects
+- [x] P8.3 Mark this plan complete (`status: complete`, phase 8) in both copies, log defects
   (`P8-NN` or `No defects found.`), and commit locally. No push, tag, publish, deploy, or release.
 
 ## Notes
@@ -313,3 +313,5 @@ Settled by design grilling on 2026-12-28 (Q1-Q18), then confirmed by the user.
 - 2026-12-28: Phase P6 complete (P6.1-P6.6). Verification: `bazel build //core/tools:tools //core/harness:harness_lib --jobs=1` passed; `bazel test //core/tools:mutation_tools_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 4/4; extra read/store/mutation checks and compatibility `bazel build //core/... //tools/... --jobs=1` passed. Review found no open code defects; defect P6-01 fixed the Phase P6.5 build target typo. No open Critical or High defect; Phase P7 may proceed.
 
 - 2026-12-28: Phase P7 complete (P7.1-P7.5). Verification: `bazel build //core/... --jobs=1` passed; `bazel test //core/harness:host_test //core/harness:host_binary_test //core/harness:e2e_test //core/harness:startup_test //core/harness:store_test //core/harness:backend_test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 8/8. Host and e2e assertions now check 28 model tools and the new scheduling/diagnostic tool names and descriptions; new hermetic e2e coverage lists smart scenes, behavior instances, behavior scripts, and diagnostic resources; READMEs document the transition cap, rejected/partial semantics, HTTP body diagnostics, flat 5000 ms verification, new tools and allowlist, scheduling validation fallback, and unchanged startup snapshot. Review found no code defects (no P7 defect entries); no open Critical or High defect. Phase P8 may proceed.
+
+- 2026-12-28: Phase P8 complete (P8.1-P8.3). Final verification: `bazel build //... --jobs=1` passed 252 targets; `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors` passed 124/124 tests; `bazel run //tools:verify --jobs=1` passed. Audit confirmed acceptance tests 1-7 coverage in libhue/tools/harness tests, ownership/modes `999:992` with directories `0770` and files `0660`, comment-free sources, no host tools in Bazel actions, README/plan accuracy, synchronized plan copies, and clean `git diff --check`. Review found no defects (no P8 defect entries); no open Critical or High defect. Plan complete.
