@@ -51,7 +51,15 @@ host resolves the path to `$XDG_DATA_HOME/hue-lights/scheduler.json`, falling
 back to `$HOME/.local/share/hue-lights/scheduler.json`. `SchedulerStore` also
 keeps a shared pending-notification hint across clones, refreshed under the
 short store lock on every load or successful write, so the owning harness can
-skip an idle store read when the hint is clear.
+skip an idle store read when the hint is clear. `SchedulerStore::load_shared`
+returns an `Arc<SchedulerData>` from an in-memory cache keyed by the file's
+device, inode, size, and modification time. Every read stats the file under the
+short store lock and re-decodes only when the key changed, so repeated engine
+readiness polls do not re-read and re-validate an unchanged `scheduler.json`.
+Callers must treat the shared data as read-only. Each clone also shares a wake
+generation and condition variable: `wake_generation` and `wait_for_wake(seen,
+timeout)` let the worker block on an OS wait, and every successful store write
+notifies all waiters. The store lock is always acquired before the cache lock.
 
 ## Jobs, triggers, and outcomes
 
@@ -130,7 +138,10 @@ outcome. Retries use the injected clock and sleeper. Transition-anchored jobs
 become ready only after the recorded expected end time and after tracked
 transitions finish; predecessor-driven jobs become ready after a fired
 predecessor's written transition ends; `ANCHOR_POLL_INTERVAL_MS` is 200 ms.
-Terminal status is finalized in a single store transaction.
+Terminal status is finalized in a single store transaction. The harness worker
+blocks on the store's `wait_for_wake` with the readiness wait duration, so an
+idle process uses no CPU and wakes on the next job deadline, on any store write
+(job creation, cancellation, result persistence), or on shutdown.
 
 `recover` runs at startup before the worker loop: pending time jobs whose fire
 time passed, pending anchored jobs whose expected completion passed, and
@@ -147,7 +158,9 @@ notification ID. Admission is idempotent, so recovery and restarts do not
 duplicate notifications. `deliver_notification` records `delivered_at_ms`
 once, and notification retention prunes delivered history separately from the
 bounded pending set. The harness drains pending notifications oldest-first
-through the `libharness` idle synthetic-message hook.
+through the `libharness` idle synthetic-message hook, and the store can signal
+an optional nonblocking wake descriptor whenever a pending notification exists
+so the host idle wait wakes without polling.
 
 ## Host contracts
 

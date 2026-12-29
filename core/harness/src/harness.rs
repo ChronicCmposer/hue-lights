@@ -43,7 +43,7 @@ pub struct HarnessOptions {
     metrics_warning: ToolMetricsWarning,
     scheduler_store: Option<SchedulerStore>,
     scheduler_clock: Arc<dyn SchedulerClock>,
-    scheduler_sleeper: Arc<dyn SchedulerSleeper>,
+    scheduler_sleeper: Option<Arc<dyn SchedulerSleeper>>,
     scheduler_executor: Option<Arc<dyn ScheduledWriteExecutor>>,
 }
 
@@ -62,7 +62,7 @@ impl HarnessOptions {
             metrics_warning: default_tool_metrics_warning(),
             scheduler_store: None,
             scheduler_clock: Arc::new(SystemSchedulerClock),
-            scheduler_sleeper: Arc::new(ThreadSchedulerSleeper),
+            scheduler_sleeper: None,
             scheduler_executor: None,
         }
     }
@@ -118,7 +118,7 @@ impl HarnessOptions {
     }
 
     pub fn with_scheduler_sleeper(mut self, sleeper: Arc<dyn SchedulerSleeper>) -> Self {
-        self.scheduler_sleeper = sleeper;
+        self.scheduler_sleeper = Some(sleeper);
         self
     }
 
@@ -246,7 +246,10 @@ impl Harness {
                         None => backend.clone(),
                     };
                 let clock = options.scheduler_clock.clone();
-                let sleeper = options.scheduler_sleeper.clone();
+                let sleeper: Arc<dyn SchedulerSleeper> =
+                    options.scheduler_sleeper.clone().unwrap_or_else(|| {
+                        Arc::new(ThreadSchedulerSleeper::new(scheduler_store.clone()))
+                    });
                 let engine_host = EngineHost::new(
                     resolver,
                     observed,

@@ -85,6 +85,71 @@ fn expect_validation(result: Result<impl std::fmt::Debug, SchedulerError>, needl
 }
 
 #[test]
+fn store_wait_for_wake_returns_after_a_write_from_another_clone() {
+    let path = store_path("store_wake_write");
+    let writer = SchedulerStore::new(&path);
+    let waiter = writer.clone();
+    let seen = waiter.wake_generation();
+    let (sender, receiver) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let returned = waiter.wait_for_wake(seen, Some(Duration::from_secs(5)));
+        let _ = sender.send(returned);
+    });
+    thread::sleep(Duration::from_millis(20));
+    writer
+        .add_job(
+            1_000,
+            new_job("req-wake", Trigger::RunAt { run_at_ms: 60_000 }),
+        )
+        .expect("add job");
+    let returned = receiver
+        .recv_timeout(Duration::from_secs(2))
+        .expect("waiter returned after write");
+    assert!(returned > seen);
+    handle.join().expect("waiter thread");
+}
+
+#[test]
+fn store_wait_for_wake_times_out_without_a_write() {
+    let path = store_path("store_wake_timeout");
+    let store = SchedulerStore::new(&path);
+    let seen = store.wake_generation();
+    let started = Instant::now();
+    let returned = store.wait_for_wake(seen, Some(Duration::from_millis(50)));
+    assert_eq!(returned, seen);
+    assert!(started.elapsed() >= Duration::from_millis(40));
+}
+
+#[test]
+fn store_load_shared_sees_writes_from_an_independent_handle() {
+    let path = store_path("store_cache_invalidation");
+    let first = SchedulerStore::new(&path);
+    assert_eq!(first.load_shared().expect("initial load").jobs().len(), 0);
+    let created = created_job(
+        first
+            .add_job(
+                1_000,
+                new_job("req-cache-a", Trigger::RunAt { run_at_ms: 60_000 }),
+            )
+            .expect("first add"),
+    );
+    assert_eq!(first.load_shared().expect("load after write").jobs().len(), 1);
+    let second = SchedulerStore::new(&path);
+    let second_job = created_job(
+        second
+            .add_job(
+                2_000,
+                new_job("req-cache-b", Trigger::RunAt { run_at_ms: 120_000 }),
+            )
+            .expect("second add"),
+    );
+    let reloaded = first.load_shared().expect("load after external write");
+    let ids: Vec<&str> = reloaded.jobs().iter().map(|job| job.job_id()).collect();
+    assert!(ids.contains(&created.job_id()));
+    assert!(ids.contains(&second_job.job_id()));
+}
+
+#[test]
 fn model_parsing_and_validation_rejects_invalid_shapes() {
     assert!(TargetSpec::from_id("light-1", Some(TargetKind::Light)).is_ok());
     expect_validation(
@@ -776,6 +841,67 @@ fn store_pending_notification_hint_tracks_load_and_writes() {
     let reloaded = fresh.load().expect("load delivered");
     assert!(reloaded.notifications()[0].is_delivered());
     assert!(!fresh.has_pending_notifications_hint());
+}
+
+#[test]
+fn store_notification_wake_fd_is_signaled_when_notifications_are_pending() {
+    let path = store_path("notification-wake-fd");
+    let store = SchedulerStore::new(&path);
+    store.load().expect("load empty");
+    let mut fds = [0 as libc::c_int; 2];
+    assert_eq!(
+        unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
+        0
+    );
+    let mut drained = [0u8; 8];
+    assert_eq!(
+        unsafe { libc::read(fds[0], drained.as_mut_ptr().cast(), drained.len()) },
+        -1
+    );
+    store.set_notification_wake_fd(fds[1]);
+    assert_eq!(
+        unsafe { libc::read(fds[0], drained.as_mut_ptr().cast(), drained.len()) },
+        -1
+    );
+    let mut data = SchedulerData::new();
+    let job = created_job(
+        data.add_job(1000, new_job("wake-job", Trigger::Delay { delay_ms: 1000 }))
+            .expect("add job"),
+    );
+    data.mark_terminal(
+        job.job_id(),
+        TerminalResult::new(TerminalStatus::Fired, 2000),
+    )
+    .expect("terminal");
+    data.admit_notification(
+        job.job_id(),
+        TerminalStatus::Fired,
+        2000,
+        "scheduled job fired",
+        Map::new(),
+    )
+    .expect("admit");
+    store.save(&data).expect("save pending");
+    assert_eq!(
+        unsafe { libc::read(fds[0], drained.as_mut_ptr().cast(), drained.len()) },
+        1
+    );
+    store
+        .update(|data| {
+            data.deliver_notification(&notification_id_for_job(job.job_id()), 3000)
+                .map(|_| ())
+        })
+        .expect("deliver");
+    assert!(!store.has_pending_notifications_hint());
+    assert_eq!(
+        unsafe { libc::read(fds[0], drained.as_mut_ptr().cast(), drained.len()) },
+        -1
+    );
+    store.clear_notification_wake_fd();
+    unsafe {
+        libc::close(fds[0]);
+        libc::close(fds[1]);
+    }
 }
 
 #[test]

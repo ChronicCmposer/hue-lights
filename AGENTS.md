@@ -103,19 +103,19 @@ Published hue-lights releases:
 Per-crate pins live under `third_party/<crate>/`; `third_party/README.md`
 documents the layout and each pin group. The pinned `libharness` source is the
 stripped `linux/aarch64` musl release archive
-`libharness-linux-aarch64-musl-v0.3.36.tar.gz` from
+`libharness-linux-aarch64-musl-v0.3.37.tar.gz` from
 `ChronicCmposer/harness`:
 
-- Release: `https://github.com/ChronicCmposer/harness/releases/tag/v0.3.36`
-- Tag commit: `7cb1f28a4b77e1127f895e9d808c3d52f51d6021`
+- Release: `https://github.com/ChronicCmposer/harness/releases/tag/v0.3.37`
+- Tag commit: `60a5520400b6a38ddfd5d3aa1d537f0e2c1db3b9`
 - Asset URL:
-  `https://github.com/ChronicCmposer/harness/releases/download/v0.3.36/libharness-linux-aarch64-musl-v0.3.36.tar.gz`
+  `https://github.com/ChronicCmposer/harness/releases/download/v0.3.37/libharness-linux-aarch64-musl-v0.3.37.tar.gz`
 - Archive SHA-256:
-  `81b2393b2f38287e6403a7887db03be048207dc5bd47ff49c7ddcdc45148c184`
+  `d5d7a74d8fb07303c1ec86a8e579425c3b22df74317bc41abaa0266f27d16b90`
 - `lib/libharness.a` SHA-256:
-  `db1e576d287dad21ae2223e8b4c482a7815aa0c6f0a74c65428cf25f195089b8`
+  `8c3090e5e8551ebf6f714c98e75fdf4fb23af110af7e9e685c22c1e933ce398f`
 - `include/libharness.h` SHA-256:
-  `fcdc6b5eba6cac6facc852a15c3dbe3dfc37797518fd1b393377230a16fd2cad`
+  `fac35b233c72734408fcb003c54a709b5445b0817e1de6a149e4a7e3c872c06c`
 
 The published archive is stripped: `lib/libharness.a` has no `.debug_*`
 sections and keeps its linkable `libharness_*` symbols. The hue harness binary

@@ -266,7 +266,7 @@ impl SchedulerEngine {
 
     pub fn readiness(&self) -> Result<EngineReadiness, EngineError> {
         let now_ms = self.host.clock.now_ms();
-        let data = self.store.load().map_err(EngineError::Store)?;
+        let data = self.store.load_shared().map_err(EngineError::Store)?;
         let next_due_at_ms = data.next_pending_time_due_at_ms();
         let mut waits = Vec::new();
         if let Some(due_at_ms) = next_due_at_ms {
@@ -320,7 +320,7 @@ impl SchedulerEngine {
 
     fn run_due_anchor_job(&self) -> Result<Option<JobRunReport>, EngineError> {
         let now_ms = self.host.clock.now_ms();
-        let data = self.store.load().map_err(EngineError::Store)?;
+        let data = self.store.load_shared().map_err(EngineError::Store)?;
         let pending_ids = data.pending_anchor_job_ids();
         if pending_ids.is_empty() {
             return Ok(None);

@@ -38,6 +38,7 @@ struct LibharnessSessionOptions {
     config_path: *const c_char,
     external_message_next: Option<ExternalMessageNextCallback>,
     external_message_ack: Option<ExternalMessageAckCallback>,
+    external_message_wake: Option<ExternalMessageWakeCallback>,
 }
 
 pub type ToolExecutorCallback = unsafe extern "C" fn(
@@ -76,6 +77,9 @@ pub type ExternalMessageAckCallback = unsafe extern "C" fn(
     user_data: *mut c_void,
     message_id: *const c_char,
 ) -> c_int;
+
+pub type ExternalMessageWakeCallback =
+    unsafe extern "C" fn(user_data: *mut c_void, wake_fd: c_int);
 
 unsafe extern "C" {
     fn libharness_session_run(
@@ -157,6 +161,7 @@ pub struct SessionOptions<'a> {
     pub config_path: &'a str,
     pub external_message_next: Option<ExternalMessageNextCallback>,
     pub external_message_ack: Option<ExternalMessageAckCallback>,
+    pub external_message_wake: Option<ExternalMessageWakeCallback>,
 }
 
 pub fn load_config(config_path: Option<&str>) -> Result<LoadedConfig, String> {
@@ -296,6 +301,7 @@ pub fn run_session(options: &SessionOptions<'_>) -> Result<u8, String> {
         config_path: config_path_c.as_ptr(),
         external_message_next: options.external_message_next,
         external_message_ack: options.external_message_ack,
+        external_message_wake: options.external_message_wake,
     };
     let mut exit_code: c_int = 0;
     let mut error: *mut c_char = ptr::null_mut();

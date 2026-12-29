@@ -3,11 +3,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hue_scheduler::{SchedulerClock, SchedulerEngine, SchedulerSleeper};
+use hue_scheduler::{SchedulerClock, SchedulerEngine, SchedulerSleeper, SchedulerStore};
 use libhue::HueError;
 
-const MAX_IDLE_SLEEP_SLICE_MS: u64 = 100;
-const IDLE_POLL_INTERVAL_MS: u64 = 200;
+const RETRY_WAIT_MS: u64 = 200;
 
 pub(crate) struct SystemSchedulerClock;
 
@@ -20,16 +19,26 @@ impl SchedulerClock for SystemSchedulerClock {
     }
 }
 
-pub(crate) struct ThreadSchedulerSleeper;
+pub(crate) struct ThreadSchedulerSleeper {
+    store: SchedulerStore,
+}
+
+impl ThreadSchedulerSleeper {
+    pub(crate) fn new(store: SchedulerStore) -> Self {
+        Self { store }
+    }
+}
 
 impl SchedulerSleeper for ThreadSchedulerSleeper {
     fn sleep(&self, duration: Duration) {
-        thread::sleep(duration);
+        let seen = self.store.armed_wait();
+        self.store.wait_for_wake(seen, Some(duration));
     }
 }
 
 pub(crate) struct SchedulerWorker {
     stop: Arc<AtomicBool>,
+    store: SchedulerStore,
     join: Option<JoinHandle<()>>,
 }
 
@@ -40,20 +49,24 @@ impl SchedulerWorker {
     ) -> Result<Self, HueError> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
+        let store = engine.store().clone();
+        let store_thread = store.clone();
         let join = thread::Builder::new()
             .name("hue-scheduler".to_owned())
-            .spawn(move || run_worker(engine, sleeper, stop_thread))
+            .spawn(move || run_worker(engine, store_thread, sleeper, stop_thread))
             .map_err(|error| {
                 HueError::config(format!("failed to spawn scheduler worker: {error}"))
             })?;
         Ok(Self {
             stop,
+            store,
             join: Some(join),
         })
     }
 
     pub(crate) fn shutdown(&mut self) -> Result<(), HueError> {
         self.stop.store(true, Ordering::SeqCst);
+        self.store.notify_wake();
         let Some(join) = self.join.take() else {
             return Ok(());
         };
@@ -68,30 +81,48 @@ impl Drop for SchedulerWorker {
     }
 }
 
-fn run_worker(engine: SchedulerEngine, sleeper: Arc<dyn SchedulerSleeper>, stop: Arc<AtomicBool>) {
+fn run_worker(
+    engine: SchedulerEngine,
+    store: SchedulerStore,
+    sleeper: Arc<dyn SchedulerSleeper>,
+    stop: Arc<AtomicBool>,
+) {
     while !stop.load(Ordering::SeqCst) {
+        let seen = store.wake_generation();
         match engine.readiness() {
             Ok(readiness) => {
                 if readiness.is_due() {
                     match engine.run_due_jobs() {
                         Ok(reports) if !reports.is_empty() => continue,
-                        Ok(_) => sleep_slice(&sleeper, Duration::from_millis(1)),
-                        Err(_) => sleep_slice(&sleeper, Duration::from_millis(IDLE_POLL_INTERVAL_MS)),
+                        Ok(_) => sleep_slice(&store, &sleeper, seen, Duration::from_millis(RETRY_WAIT_MS)),
+                        Err(_) => sleep_slice(&store, &sleeper, seen, Duration::from_millis(RETRY_WAIT_MS)),
                     }
                     continue;
                 }
-                let wait_ms = readiness
-                    .wait_ms()
-                    .unwrap_or(IDLE_POLL_INTERVAL_MS)
-                    .min(MAX_IDLE_SLEEP_SLICE_MS)
-                    .max(1);
-                sleep_slice(&sleeper, Duration::from_millis(wait_ms));
+                match readiness.wait_ms() {
+                    Some(wait_ms) => {
+                        sleep_slice(&store, &sleeper, seen, Duration::from_millis(wait_ms));
+                    }
+                    None => {
+                        store.wait_for_wake(seen, None);
+                    }
+                }
             }
-            Err(_) => sleep_slice(&sleeper, Duration::from_millis(IDLE_POLL_INTERVAL_MS)),
+            Err(_) => sleep_slice(&store, &sleeper, seen, Duration::from_millis(RETRY_WAIT_MS)),
         }
     }
 }
 
-fn sleep_slice(sleeper: &Arc<dyn SchedulerSleeper>, duration: Duration) {
+fn sleep_slice(
+    store: &SchedulerStore,
+    sleeper: &Arc<dyn SchedulerSleeper>,
+    seen: u64,
+    duration: Duration,
+) {
+    store.arm_wait(seen);
     sleeper.sleep(duration);
 }
+
+#[cfg(test)]
+#[path = "../tests/scheduler_worker_test.rs"]
+mod scheduler_worker_test;

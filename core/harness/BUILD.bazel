@@ -159,6 +159,7 @@ rust_library(
         "//core/libhue:libhue",
         "//core/scheduler:scheduler",
         "//core/tools:tools",
+        "//third_party/libc:libc",
         "//third_party/serde_json:serde_json",
         "//third_party/tokio:tokio",
     ],
@@ -234,6 +235,22 @@ rust_test(
         "//third_party/serde_json:serde_json",
         "//third_party/tokio:tokio",
         "//third_party/tokio_rustls:tokio_rustls",
+    ],
+)
+
+rust_test(
+    name = "scheduler_worker_test",
+    srcs = [
+        "src/scheduler_worker.rs",
+        "tests/scheduler_worker_test.rs",
+    ],
+    crate_name = "scheduler_worker_test",
+    crate_root = "src/scheduler_worker.rs",
+    edition = "2024",
+    deps = [
+        "//core/libhue:libhue",
+        "//core/scheduler:scheduler",
+        "//third_party/serde_json:serde_json",
     ],
 )
 

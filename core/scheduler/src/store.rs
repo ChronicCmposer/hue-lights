@@ -1,9 +1,10 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -130,11 +131,95 @@ impl SchedulerOwnerLock {
     }
 }
 
+#[derive(Debug)]
+struct StoreWake {
+    generation: Mutex<u64>,
+    condvar: Condvar,
+}
+
+impl StoreWake {
+    fn new() -> Self {
+        Self {
+            generation: Mutex::new(0),
+            condvar: Condvar::new(),
+        }
+    }
+
+    fn notify(&self) {
+        let mut generation = self
+            .generation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *generation = generation.wrapping_add(1);
+        self.condvar.notify_all();
+    }
+
+    fn generation(&self) -> u64 {
+        *self
+            .generation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn wait(&self, seen: u64, timeout: Option<Duration>) -> u64 {
+        let mut generation = self
+            .generation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *generation != seen {
+            return *generation;
+        }
+        generation = match timeout {
+            Some(duration) => self
+                .condvar
+                .wait_timeout(generation, duration)
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0,
+            None => self
+                .condvar
+                .wait(generation)
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        };
+        *generation
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoreFileKey {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_seconds: i64,
+    mtime_nanoseconds: i64,
+}
+
+impl StoreFileKey {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            len: metadata.len(),
+            mtime_seconds: metadata.mtime(),
+            mtime_nanoseconds: metadata.mtime_nsec(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct StoreCacheEntry {
+    key: StoreFileKey,
+    data: Arc<SchedulerData>,
+}
+
 #[derive(Debug, Clone)]
 pub struct SchedulerStore {
     path: PathBuf,
     lock_timeout: Duration,
     pending_hint: Arc<AtomicBool>,
+    notification_wake_fd: Arc<AtomicI32>,
+    wake: Arc<StoreWake>,
+    armed_wait: Arc<AtomicU64>,
+    cache: Arc<Mutex<Option<StoreCacheEntry>>>,
 }
 
 impl SchedulerStore {
@@ -143,6 +228,10 @@ impl SchedulerStore {
             path: path.into(),
             lock_timeout: DEFAULT_STORE_LOCK_TIMEOUT,
             pending_hint: Arc::new(AtomicBool::new(true)),
+            notification_wake_fd: Arc::new(AtomicI32::new(-1)),
+            wake: Arc::new(StoreWake::new()),
+            armed_wait: Arc::new(AtomicU64::new(0)),
+            cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -151,11 +240,55 @@ impl SchedulerStore {
             path: path.into(),
             lock_timeout,
             pending_hint: Arc::new(AtomicBool::new(true)),
+            notification_wake_fd: Arc::new(AtomicI32::new(-1)),
+            wake: Arc::new(StoreWake::new()),
+            armed_wait: Arc::new(AtomicU64::new(0)),
+            cache: Arc::new(Mutex::new(None)),
         }
     }
 
     pub fn has_pending_notifications_hint(&self) -> bool {
         self.pending_hint.load(Ordering::Acquire)
+    }
+
+    pub fn set_notification_wake_fd(&self, fd: libc::c_int) {
+        self.notification_wake_fd.store(fd, Ordering::Release);
+        if self.has_pending_notifications_hint() {
+            self.notify_notification_wake_fd();
+        }
+    }
+
+    pub fn clear_notification_wake_fd(&self) {
+        self.notification_wake_fd.store(-1, Ordering::Release);
+    }
+
+    fn notify_notification_wake_fd(&self) {
+        let fd = self.notification_wake_fd.load(Ordering::Acquire);
+        if fd < 0 {
+            return;
+        }
+        let byte = [1u8; 1];
+        let _ = unsafe { libc::write(fd, byte.as_ptr().cast(), 1) };
+    }
+
+    pub fn wake_generation(&self) -> u64 {
+        self.wake.generation()
+    }
+
+    pub fn wait_for_wake(&self, seen: u64, timeout: Option<Duration>) -> u64 {
+        self.wake.wait(seen, timeout)
+    }
+
+    pub fn notify_wake(&self) {
+        self.wake.notify();
+    }
+
+    pub fn arm_wait(&self, seen: u64) {
+        self.armed_wait.store(seen, Ordering::Release);
+    }
+
+    pub fn armed_wait(&self) -> u64 {
+        self.armed_wait.load(Ordering::Acquire)
     }
 
     fn record_pending_hint(&self, data: &SchedulerData) {
@@ -164,6 +297,9 @@ impl SchedulerStore {
             .iter()
             .any(|notification| !notification.is_delivered());
         self.pending_hint.store(pending, Ordering::Release);
+        if pending {
+            self.notify_notification_wake_fd();
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -193,6 +329,13 @@ impl SchedulerStore {
         Ok(data)
     }
 
+    pub fn load_shared(&self) -> Result<Arc<SchedulerData>, SchedulerError> {
+        let _lock = self.acquire_store_lock()?;
+        let data = self.read_shared_unlocked()?;
+        self.record_pending_hint(&data);
+        Ok(data)
+    }
+
     pub fn update<T>(
         &self,
         update: impl FnOnce(&mut SchedulerData) -> Result<T, SchedulerError>,
@@ -208,7 +351,7 @@ impl SchedulerStore {
         update: impl FnOnce(&mut SchedulerData) -> Result<T, E>,
     ) -> Result<Result<T, E>, SchedulerError> {
         let _lock = self.acquire_store_lock()?;
-        let mut data = self.read_unlocked()?;
+        let mut data = (*self.read_shared_unlocked()?).clone();
         match update(&mut data) {
             Ok(value) => {
                 data.enforce_retention();
@@ -226,7 +369,7 @@ impl SchedulerStore {
         update: impl FnOnce(&mut SchedulerData) -> Result<Option<T>, E>,
     ) -> Result<Result<Option<T>, E>, SchedulerError> {
         let _lock = self.acquire_store_lock()?;
-        let mut data = self.read_unlocked()?;
+        let mut data = (*self.read_shared_unlocked()?).clone();
         match update(&mut data) {
             Ok(Some(value)) => {
                 data.enforce_retention();
@@ -246,7 +389,7 @@ impl SchedulerStore {
         new_job: NewJob,
     ) -> Result<AddJobOutcome, SchedulerError> {
         let _lock = self.acquire_store_lock()?;
-        let mut data = self.read_unlocked()?;
+        let mut data = (*self.read_shared_unlocked()?).clone();
         let outcome = data.add_job(now_ms, new_job)?;
         if outcome.is_created() {
             data.enforce_retention();
@@ -268,11 +411,21 @@ impl SchedulerStore {
     }
 
     fn read_unlocked(&self) -> Result<SchedulerData, SchedulerError> {
+        let data = self.read_shared_unlocked()?;
+        Ok((*data).clone())
+    }
+
+    fn read_shared_unlocked(&self) -> Result<Arc<SchedulerData>, SchedulerError> {
         let path_label = self.path.display().to_string();
         let file = match File::open(&self.path) {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                return Ok(SchedulerData::default());
+                let mut cache = self
+                    .cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *cache = None;
+                return Ok(Arc::new(SchedulerData::default()));
             }
             Err(error) => {
                 return Err(SchedulerError::StoreIo {
@@ -285,6 +438,18 @@ impl SchedulerStore {
             path: path_label.clone(),
             message: error.to_string(),
         })?;
+        let key = StoreFileKey::from_metadata(&metadata);
+        {
+            let cache = self
+                .cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = cache.as_ref() {
+                if entry.key == key {
+                    return Ok(entry.data.clone());
+                }
+            }
+        }
         if metadata.len() > MAX_SCHEDULER_FILE_BYTES {
             return Err(SchedulerError::StoreTooLarge {
                 path: path_label,
@@ -338,7 +503,34 @@ impl SchedulerStore {
             message: error.to_string(),
         })?;
         data.enforce_retention();
-        Ok(data)
+        let shared = Arc::new(data);
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *cache = Some(StoreCacheEntry {
+            key,
+            data: shared.clone(),
+        });
+        Ok(shared)
+    }
+
+    fn cache_store(&self, data: &SchedulerData) {
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match fs::metadata(&self.path) {
+            Ok(metadata) => {
+                *cache = Some(StoreCacheEntry {
+                    key: StoreFileKey::from_metadata(&metadata),
+                    data: Arc::new(data.clone()),
+                });
+            }
+            Err(_) => {
+                *cache = None;
+            }
+        }
     }
 
     fn write_unlocked(&self, data: &SchedulerData) -> Result<(), SchedulerError> {
@@ -382,6 +574,8 @@ impl SchedulerStore {
             message: error.to_string(),
         })?;
         sync_parent_dir(&self.path)?;
+        self.cache_store(data);
+        self.wake.notify();
         Ok(())
     }
 }

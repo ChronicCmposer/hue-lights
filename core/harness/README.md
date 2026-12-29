@@ -402,6 +402,11 @@ engine, and injected host contracts.
 executor setters for deterministic tests. Without a scheduler store, the
 control plane is absent and no scheduler worker starts.
 
+The worker thread never polls: it asks the engine for the next readiness
+deadline and blocks on the shared scheduler store wake signal with that
+duration (no timeout when nothing is scheduled). Store writes notify the signal,
+and shutdown sets the stop flag and notifies the signal before joining.
+
 The host passes the scheduler store path and `SchedulerStore` from
 `core/harness/src/host/state_path.rs` and `host/mod.rs`; open, lock, recovery,
 and resolution failures all surface as redacted startup failures.
@@ -432,8 +437,13 @@ to the scheduler store file, job ID, and notification ID. `hue_list_scheduled`
 and its detail view continue to show terminal jobs while notifications drain.
 
 When the shared scheduler store hint reports no pending notification, the idle
-poll returns without reading the store file. The host acknowledges a
-notification only after the synthetic turn succeeds.
+poll returns without reading the store file. The host also registers the
+`libharness` external-message wake callback: the session passes a nonblocking
+wake-pipe write descriptor, the host records it in the scheduler store, and a
+store write that leaves a pending notification writes one byte so the shared
+input wait blocks on the descriptor instead of timing out every 100 ms. The
+host closes the descriptor and clears it from the store when the session ends.
+The host acknowledges a notification only after the synthetic turn succeeds.
 A failed or cancelled turn leaves `delivered_at_ms` unset so the same
 notification stays pending for retry on a later idle turn or restart. Frame
 text and metadata are redacted for the configured model `apiToken` and Hue

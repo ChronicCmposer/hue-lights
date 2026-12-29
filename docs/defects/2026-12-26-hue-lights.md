@@ -935,3 +935,11 @@ Checked: Complete plan diff across `/root/dev/hue-lights` (`401c5bd..HEAD` plus 
 - Resolution or next step: Added quantization-aware requested-state matching for `dimming.brightness` (0.5), `color_temperature.mirek` (1), and `color.xy.x`/`color.xy.y` (0.005) in `core/harness/src/backend.rs`; added `disconnected_listener_verifies_hue_quantized_brightness` in `core/harness/tests/backend_test.rs`.
 
 Checked: Verified `//core/scheduler:scheduler_test`, `//core/harness:backend_test`, `//core/harness:host_test`, `//core/harness:host_binary_test`, `//core/harness:e2e_test`, `//core/tools:mutation_tools_test`, `//core/tools:read_tools_test`, and both comment lints; `bazel run //tools:verify --jobs=1` then passed the full build and 126/126 tests.
+
+### POST-04
+- Severity: High
+- Category: Scheduler worker / idle CPU
+- Status: fixed
+- Evidence: A running `hue_harness` process used about 50% average CPU with no scheduled work; `/proc/<pid>/task/*/stat` sampling put `hue-scheduler` (TID 1143343) at 32.4% of one core with 2,663,692 voluntary context switches, while `hue-sse-listener` and the four `hue-service-*` workers were near zero. `scheduler.json` was 1.8 MB.
+- Description: The scheduler worker slept at most 100 ms per iteration and called `engine.readiness()` on every wake, which re-read, JSON-decoded, and validated the full up-to-1.8 MB `scheduler.json` from disk under an `flock` roughly 10 times per second even with nothing due. When `run_due_jobs` returned no reports the worker also slept 1 ms, an uncovered 1000-reloads-per-second spin path.
+- Resolution or next step: `SchedulerStore` now caches the decoded `SchedulerData` (keyed by device, inode, size, and modification time under the short store lock) and exposes `load_shared`; engine readiness polls use it. The store also shares a wake generation and `Condvar` across clones; every successful write notifies it. `SchedulerWorker` now blocks in `wait_for_wake` until the next readiness deadline, any store write, or shutdown, and the 1 ms retry branch is replaced by a 200 ms wake-visible retry wait. Added store wake/cache tests in `core/scheduler/tests/scheduler_test.rs` and `core/harness:scheduler_worker_test` (firing, wake-from-idle on job creation, prompt shutdown while waiting for a far-future job). Updated scheduler and harness READMEs.

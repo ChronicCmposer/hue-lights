@@ -11,6 +11,7 @@ use std::io::BufRead;
 use std::os::raw::{c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hue_harness_core::{
@@ -64,6 +65,19 @@ struct NotificationState {
     secrets: Vec<String>,
     stderr: SharedWriter,
     frame: Mutex<Option<CString>>,
+    wake_fd: AtomicI32,
+}
+
+impl Drop for NotificationState {
+    fn drop(&mut self) {
+        let fd = self.wake_fd.swap(-1, Ordering::AcqRel);
+        self.inbox.store().clear_notification_wake_fd();
+        if fd >= 0 {
+            unsafe {
+                let _ = libc::close(fd);
+            }
+        }
+    }
 }
 
 struct CallbackContext {
@@ -298,6 +312,39 @@ unsafe extern "C" fn external_message_next_callback(user_data: *mut c_void) -> *
     match outcome {
         Ok(pointer) => pointer,
         Err(_) => ptr::null(),
+    }
+}
+
+unsafe extern "C" fn external_message_wake_callback(user_data: *mut c_void, wake_fd: c_int) {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if wake_fd >= 0 && user_data.is_null() {
+            unsafe {
+                let _ = libc::close(wake_fd);
+            }
+            return;
+        }
+        if wake_fd < 0 {
+            return;
+        }
+        let context = unsafe { &*(user_data as *const CallbackContext) };
+        let Some(state) = context.notifications.as_ref() else {
+            unsafe {
+                let _ = libc::close(wake_fd);
+            }
+            return;
+        };
+        let previous = state.wake_fd.swap(wake_fd, Ordering::AcqRel);
+        if previous >= 0 {
+            unsafe {
+                let _ = libc::close(previous);
+            }
+        }
+        state.inbox.store().set_notification_wake_fd(wake_fd);
+    }));
+    if outcome.is_err() && wake_fd >= 0 {
+        unsafe {
+            let _ = libc::close(wake_fd);
+        }
     }
 }
 
@@ -630,6 +677,7 @@ fn run_session(
         secrets: vec![config.api_token.clone(), app_key.to_owned()],
         stderr: stderr.clone(),
         frame: Mutex::new(None),
+        wake_fd: AtomicI32::new(-1),
     });
     let external_messages_enabled = notification_state.is_some();
     let context = Box::new(CallbackContext {
@@ -658,6 +706,8 @@ fn run_session(
             .then_some(external_message_next_callback),
         external_message_ack: external_messages_enabled
             .then_some(external_message_ack_callback),
+        external_message_wake: external_messages_enabled
+            .then_some(external_message_wake_callback),
     });
     unsafe { drop(Box::from_raw(context_pointer)) };
     match result {
