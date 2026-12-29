@@ -1,6 +1,6 @@
 ---
-status: active
-phase: 7
+status: complete
+phase: 8
 updated: 2026-12-29
 ---
 
@@ -285,15 +285,15 @@ was checked against the v2.6.7 source tree (tag commit
 
 ### Phase P8: Hue-lights full verification, defect audit, and plan close
 
-- [ ] P8.1 Run the complete hue-lights verification gate after P5-P7:
+- [x] P8.1 Run the complete hue-lights verification gate after P5-P7:
   `bazel build --remote_download_outputs=all --workspace_status_command=/bin/true //third_party/workspace-tools:workspace_status --jobs=1`,
   `bazel build //... --jobs=1`,
   `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors`,
   and `bazel run //tools:verify --jobs=1`. Record exact results.
-- [ ] P8.2 Audit all changed files for ownership `999:992`, directories `0770`, files `0660`,
+- [x] P8.2 Audit all changed files for ownership `999:992`, directories `0770`, files `0660`,
   comment-free source rules, synchronized plan copies, and complete defect-log history. Verify
   no unauthorized hue-lights push/tag/publish occurred.
-- [ ] P8.3 Review final diff and classify/log defects (`P8-NN` or `No defects found.`); if the
+- [x] P8.3 Review final diff and classify/log defects (`P8-NN` or `No defects found.`); if the
   release and dependency bump are complete and all acceptance tests pass, mark this plan
   `status: complete` and commit locally in `/root/dev/hue-lights`. Do not release hue-lights.
 
@@ -309,3 +309,5 @@ was checked against the v2.6.7 source tree (tag commit
 - 2026-12-29: Phase P6 complete (P6.1-P6.5). `SchedulerInbox` now returns pending notifications oldest-first and tracks injected IDs in memory so each pending notification is returned by the existing external-message callback at most once per process until acknowledged, clearing tracking on successful acknowledgement and notification-state teardown; `pending_batch`/`next_pending` cover oldest-first batching and the host callback preserves the pending hint, wake fd refresh for newly admitted notices, and redacted synthetic frames. The host acknowledgement callback acknowledges each batch ID independently, updates the scheduler store only for acknowledged IDs, surfaces failures through libharness without losing pending notifications, and keeps banner `text` and `completed_at` metadata redacted and available. `core/harness/README.md` documents `notificationColor` and the batch/ack lifecycle. Verification: `bazel build //core/harness/... //core/scheduler:scheduler --jobs=1` passed (15 targets); `bazel test //core/harness:host_test //core/harness:host_binary_test //core/harness:scheduler_worker_test //core/harness:startup_test //core/scheduler:scheduler_test --jobs=1 --nocache_test_results --test_output=errors` passed 5/5; `bazel test //core/harness:notifications_test --jobs=1 --nocache_test_results --test_output=errors` passed 1/1. Review found no defects; no open Critical or High defect; Phase P7 may proceed.
 
 - 2026-12-29: Phase P7 complete (P7.1-P7.4). Extended `core/harness/tests/e2e_test.rs` with loopback-model and loopback-Hue coverage for three pending notifications rendered as three banner+compact-frame blocks oldest-first and injected as separate synthetic messages in one plain non-TTY step, mid-turn notification arrival displayed and injected at the next safe step without output corruption, a pending user prompt sharing one model step with notifications, failed-step retention with no duplicate injection and acknowledgement on the next successful step, one-shot no-display and no-ack behavior, and `notificationColor` ANSI block output through the shared config JSON on a PTY; updated the existing notification e2e input from `/quit` to EOF so notification polling runs before exit. Updated `core/harness/README.md` verification coverage and `core/scheduler/README.md` notification delivery documentation. Verification: `bazel build //core/harness/... //core/scheduler:scheduler --jobs=1` passed (15 targets); `bazel test //core/harness:e2e_test //core/harness:host_binary_test //core/harness:host_test //core/harness:scheduler_worker_test //core/scheduler:scheduler_test --jobs=1 --nocache_test_results --test_output=errors` passed 5/5. Review found no defects; no open Critical or High defect; committed locally in `/root/dev/hue-lights`; Phase P8 may proceed.
+
+- 2026-12-29: Phase P8 complete (P8.1-P8.3). Full hue-lights verification gate passed: `bazel build --remote_download_outputs=all --workspace_status_command=/bin/true //third_party/workspace-tools:workspace_status --jobs=1` (1 target up-to-date); `bazel build //... --jobs=1` passed (257 targets, 5,159 actions); `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors` passed 128/128; `bazel run //tools:verify --jobs=1` passed 128/128. Audit of all P5-P7 changed files and phase records confirmed owner:group `999:992`, directories `0770`, files `0660`, comment-free sources (`tools/lint/c:no_comments` and `tools/lint/starlark:no_comments` passed), synchronized plan copies, and complete defect-log history P1-P8; `git describe` is `v0.1.9-3-g6fd4f4e` with no new tag, `origin/main` and `github/main` remain at `e287044`, and no hue-lights push, tag, publish, or release occurred. Review found no defects; plan marked `status: complete`; committed locally in `/root/dev/hue-lights`. All acceptance tests 1-9 pass; no open Critical or High defect.
