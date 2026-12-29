@@ -70,14 +70,14 @@ No overlay or patch files are needed for these crates.
 `third_party/linters` pins the precompiled Starlark and C lint archives, and
 `third_party/workspace-tools` pins the build-provenance and publish binaries.
 `third_party/libharness` pins the stripped `libharness` `linux/aarch64` musl
-release archive `libharness-linux-aarch64-musl-v0.3.37.tar.gz`
-(`d5d7a74d8fb07303c1ec86a8e579425c3b22df74317bc41abaa0266f27d16b90`) from
-`ChronicCmposer/harness` release `v0.3.37`
-(`https://github.com/ChronicCmposer/harness/releases/tag/v0.3.37`, tag commit
-`60a5520400b6a38ddfd5d3aa1d537f0e2c1db3b9`, asset
-`https://github.com/ChronicCmposer/harness/releases/download/v0.3.37/libharness-linux-aarch64-musl-v0.3.37.tar.gz`),
+release archive `libharness-linux-aarch64-musl-v0.3.38.tar.gz`
+(`df979c35f8aa4b1d8e6ea37a2e29f44d48e4d3146a53500787417ad919c1b70b`) from
+`ChronicCmposer/harness` release `v0.3.38`
+(`https://github.com/ChronicCmposer/harness/releases/tag/v0.3.38`, tag commit
+`86bd41684f2527d065a7dcd8245d7c1d41f70f36`, asset
+`https://github.com/ChronicCmposer/harness/releases/download/v0.3.38/libharness-linux-aarch64-musl-v0.3.38.tar.gz`),
 verifies the extracted `lib/libharness.a`
-(`8c3090e5e8551ebf6f714c98e75fdf4fb23af110af7e9e685c22c1e933ce398f`) and
+(`fe95bd729101160e6e6eac793adc8a4e7ed1351950acb9d590c836071727cf46`) and
 `include/libharness.h`
 (`fac35b233c72734408fcb003c54a709b5445b0817e1de6a149e4a7e3c872c06c`), and
 exposes a `cc_import`/`cc_library` `libharness` target. Its extension uses
@@ -90,8 +90,9 @@ and retains the linkable `libharness_*` symbols, including
 `external_message_wake` idle external-message hook callbacks on
 `libharness_session_options`.
 `//tools/smoke:libharness_smoke_test` links the archive, checks the pinned
-build version and commit, and verifies `libharness_session_run` and
-`libharness_config_resolve_path`.
+build version and commit, verifies `libharness_session_run` and
+`libharness_config_resolve_path`, and checks that shared config loading
+accepts `notificationColor` and rejects an invalid value.
 `third_party/bun` pins the Bun `1.4.4` `linux/aarch64` redistributable used
 to bundle the project-local OpenCode release plugin and run its TypeScript
 tests; it is a binary pin and registers the `//third_party/bun:bun_linux_aarch64`

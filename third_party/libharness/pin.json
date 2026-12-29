@@ -1,12 +1,12 @@
 {
   "name": "libharness",
-  "version": "0.3.37",
-  "upstream": "https://github.com/ChronicCmposer/harness/releases/download/v0.3.37/libharness-linux-aarch64-musl-v0.3.37.tar.gz",
-  "sha256": "d5d7a74d8fb07303c1ec86a8e579425c3b22df74317bc41abaa0266f27d16b90",
+  "version": "0.3.38",
+  "upstream": "https://github.com/ChronicCmposer/harness/releases/download/v0.3.38/libharness-linux-aarch64-musl-v0.3.38.tar.gz",
+  "sha256": "df979c35f8aa4b1d8e6ea37a2e29f44d48e4d3146a53500787417ad919c1b70b",
   "owner_repo": "ChronicCmposer/harness",
-  "asset": "libharness-linux-aarch64-musl-v0.3.37.tar.gz",
+  "asset": "libharness-linux-aarch64-musl-v0.3.38.tar.gz",
   "binary_path": "lib/libharness.a",
-  "binary_sha256": "8c3090e5e8551ebf6f714c98e75fdf4fb23af110af7e9e685c22c1e933ce398f",
+  "binary_sha256": "fe95bd729101160e6e6eac793adc8a4e7ed1351950acb9d590c836071727cf46",
   "header_path": "include/libharness.h",
   "header_sha256": "fac35b233c72734408fcb003c54a709b5445b0817e1de6a149e4a7e3c872c06c",
   "strip_prefix": ""

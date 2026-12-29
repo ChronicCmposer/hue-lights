@@ -54,10 +54,10 @@ and the redacting tool executor, the startup snapshot as `initial_context`, the
 `hue-harness` program label, the optional one-shot prompt, and the Hue
 application key as a shared redaction secret. `libharness` owns the shared
 renderer, TTY raw-mode editor, REPL commands, stats, prompt selection, and
-graceful/forced shutdown. The four shared color fields (`textColor`,
-`thinkingTextColor`, `toolCallColor`, `agentResponseColor`) come from the
-common config schema. Keep the host free of custom observer, text sink, or tool
-log sink code.
+graceful/forced shutdown. The shared color fields (`textColor`,
+`thinkingTextColor`, `toolCallColor`, `agentResponseColor`,
+`notificationColor`) come from the common config schema. Keep the host free
+of custom observer, text sink, or tool log sink code.
 
 Verify the shared session work with:
 
@@ -103,17 +103,17 @@ Published hue-lights releases:
 Per-crate pins live under `third_party/<crate>/`; `third_party/README.md`
 documents the layout and each pin group. The pinned `libharness` source is the
 stripped `linux/aarch64` musl release archive
-`libharness-linux-aarch64-musl-v0.3.37.tar.gz` from
+`libharness-linux-aarch64-musl-v0.3.38.tar.gz` from
 `ChronicCmposer/harness`:
 
-- Release: `https://github.com/ChronicCmposer/harness/releases/tag/v0.3.37`
-- Tag commit: `60a5520400b6a38ddfd5d3aa1d537f0e2c1db3b9`
+- Release: `https://github.com/ChronicCmposer/harness/releases/tag/v0.3.38`
+- Tag commit: `86bd41684f2527d065a7dcd8245d7c1d41f70f36`
 - Asset URL:
-  `https://github.com/ChronicCmposer/harness/releases/download/v0.3.37/libharness-linux-aarch64-musl-v0.3.37.tar.gz`
+  `https://github.com/ChronicCmposer/harness/releases/download/v0.3.38/libharness-linux-aarch64-musl-v0.3.38.tar.gz`
 - Archive SHA-256:
-  `d5d7a74d8fb07303c1ec86a8e579425c3b22df74317bc41abaa0266f27d16b90`
+  `df979c35f8aa4b1d8e6ea37a2e29f44d48e4d3146a53500787417ad919c1b70b`
 - `lib/libharness.a` SHA-256:
-  `8c3090e5e8551ebf6f714c98e75fdf4fb23af110af7e9e685c22c1e933ce398f`
+  `fe95bd729101160e6e6eac793adc8a4e7ed1351950acb9d590c836071727cf46`
 - `include/libharness.h` SHA-256:
   `fac35b233c72734408fcb003c54a709b5445b0817e1de6a149e4a7e3c872c06c`
 
