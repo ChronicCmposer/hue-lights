@@ -1,6 +1,6 @@
 ---
 status: active
-phase: 6
+phase: 7
 updated: 2026-12-29
 ---
 
@@ -266,7 +266,7 @@ was checked against the v2.6.7 source tree (tag commit
 
 ### Phase P7: Hue-lights end-to-end coverage and documentation
 
-- [ ] P7.1 Extend the hue-lights harness end-to-end tests with committed fixtures/loopback mocks
+- [x] P7.1 Extend the hue-lights harness end-to-end tests with committed fixtures/loopback mocks
   to cover: three pending notifications displayed as three banner+compact-frame blocks in
   oldest-first order and delivered as separate synthetic messages in one model step; mid-turn
   arrival printed and injected at the next safe step without corrupting output; pending user
@@ -274,13 +274,13 @@ was checked against the v2.6.7 source tree (tag commit
   duplicate injection and acknowledgement on the next successful step; one-shot no-display
   behavior; non-TTY plain output; and `notificationColor` ANSI configuration through the shared
   config JSON.
-- [ ] P7.2 Update `core/harness/README.md`, `core/scheduler/README.md` if affected, and any
+- [x] P7.2 Update `core/harness/README.md`, `core/scheduler/README.md` if affected, and any
   shared configuration tables to document `notificationColor` and notification display behavior.
   Keep the plan and defect logs synchronized.
-- [ ] P7.3 Verify:
+- [x] P7.3 Verify:
   `bazel build //core/harness/... //core/scheduler:scheduler --jobs=1` and
   `bazel test //core/harness:e2e_test //core/harness:host_binary_test //core/harness:host_test //core/harness:scheduler_worker_test //core/scheduler:scheduler_test --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P7.4 Review the diff, classify and log defects (`P7-NN` or `No defects found.`) in both
+- [x] P7.4 Review the diff, classify and log defects (`P7-NN` or `No defects found.`) in both
   defect logs, and commit locally in `/root/dev/hue-lights`.
 
 ### Phase P8: Hue-lights full verification, defect audit, and plan close
@@ -307,3 +307,5 @@ was checked against the v2.6.7 source tree (tag commit
 - 2026-12-29: Phase P5 complete (P5.1-P5.4). Updated `third_party/libharness/pin.json` to `0.3.38` with archive SHA-256 `df979c35f8aa4b1d8e6ea37a2e29f44d48e4d3146a53500787417ad919c1b70b`, `lib/libharness.a` SHA-256 `fe95bd729101160e6e6eac793adc8a4e7ed1351950acb9d590c836071727cf46`, and unchanged `include/libharness.h` SHA-256 `fac35b233c72734408fcb003c54a709b5445b0817e1de6a149e4a7e3c872c06c`; updated the `AGENTS.md` provenance and shared-color record (five fields including `notificationColor`) and the `third_party/README.md` pin record. `include/libharness.h` is byte-identical to v0.3.37 (`LibharnessSessionOptions` and callback ABI unchanged), so `core/harness/src/host/ffi.rs` needed no adaptation and callback registration and wake behavior are preserved unchanged for P6. Extended `tools/smoke/libharness_smoke_test.rs` for pinned version `0.3.38`/commit `86bd41684f2527d065a7dcd8245d7c1d41f70f36` and added `libharness_config_load` checks accepting `notificationColor` and rejecting `#12345`. Verification: `bazel build //core/harness/... //tools/smoke:libharness_smoke_test --jobs=1` passed (14 targets, 3,991 actions after bootstrapping `workspace_status`); `bazel test //tools/smoke:libharness_smoke_test --jobs=1 --nocache_test_results --test_output=errors` passed 1/1; `bazel test //third_party:third_party_verification //third_party:verifier_test --jobs=1 --nocache_test_results --test_output=errors` passed 89/89. Review: P5-01 Info fixed environment note; no open Critical or High defect; committed locally in `/root/dev/hue-lights`; Phase P6 may proceed.
 
 - 2026-12-29: Phase P6 complete (P6.1-P6.5). `SchedulerInbox` now returns pending notifications oldest-first and tracks injected IDs in memory so each pending notification is returned by the existing external-message callback at most once per process until acknowledged, clearing tracking on successful acknowledgement and notification-state teardown; `pending_batch`/`next_pending` cover oldest-first batching and the host callback preserves the pending hint, wake fd refresh for newly admitted notices, and redacted synthetic frames. The host acknowledgement callback acknowledges each batch ID independently, updates the scheduler store only for acknowledged IDs, surfaces failures through libharness without losing pending notifications, and keeps banner `text` and `completed_at` metadata redacted and available. `core/harness/README.md` documents `notificationColor` and the batch/ack lifecycle. Verification: `bazel build //core/harness/... //core/scheduler:scheduler --jobs=1` passed (15 targets); `bazel test //core/harness:host_test //core/harness:host_binary_test //core/harness:scheduler_worker_test //core/harness:startup_test //core/scheduler:scheduler_test --jobs=1 --nocache_test_results --test_output=errors` passed 5/5; `bazel test //core/harness:notifications_test --jobs=1 --nocache_test_results --test_output=errors` passed 1/1. Review found no defects; no open Critical or High defect; Phase P7 may proceed.
+
+- 2026-12-29: Phase P7 complete (P7.1-P7.4). Extended `core/harness/tests/e2e_test.rs` with loopback-model and loopback-Hue coverage for three pending notifications rendered as three banner+compact-frame blocks oldest-first and injected as separate synthetic messages in one plain non-TTY step, mid-turn notification arrival displayed and injected at the next safe step without output corruption, a pending user prompt sharing one model step with notifications, failed-step retention with no duplicate injection and acknowledgement on the next successful step, one-shot no-display and no-ack behavior, and `notificationColor` ANSI block output through the shared config JSON on a PTY; updated the existing notification e2e input from `/quit` to EOF so notification polling runs before exit. Updated `core/harness/README.md` verification coverage and `core/scheduler/README.md` notification delivery documentation. Verification: `bazel build //core/harness/... //core/scheduler:scheduler --jobs=1` passed (15 targets); `bazel test //core/harness:e2e_test //core/harness:host_binary_test //core/harness:host_test //core/harness:scheduler_worker_test //core/scheduler:scheduler_test --jobs=1 --nocache_test_results --test_output=errors` passed 5/5. Review found no defects; no open Critical or High defect; committed locally in `/root/dev/hue-lights`; Phase P8 may proceed.

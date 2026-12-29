@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{Shutdown as SocketShutdown, TcpListener, TcpStream};
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -11,7 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use hue_scheduler::{
     AddJobOutcome, Baseline, JobOptions, NewJob, SchedulerStore,
     TargetKind as SchedulerTargetKind, TargetResult, TargetResultStatus, TargetSpec,
-    TargetWriteSpec, TerminalResult, TerminalStatus, Trigger, WriteSpec, notification_id_for_job,
+    TargetWriteSpec, TerminalResult, TerminalStatus, Trigger, WriteSpec, format_utc_ms,
+    notification_id_for_job,
 };
 use libhue::{BridgeEndpoint, LightState};
 use rustls::ServerConfig;
@@ -202,18 +205,34 @@ fn write_config(dir: &TempDir, base_url: &str) -> PathBuf {
     path
 }
 
-fn seed_e2e_scheduler_notification(
+fn write_colored_config(dir: &TempDir, base_url: &str) -> PathBuf {
+    let path = write_config(dir, base_url);
+    let mut document: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("read config"))
+            .expect("config JSON");
+    document["textColor"] = json!("#000000");
+    document["thinkingTextColor"] = json!("#ff0000");
+    document["toolCallColor"] = json!("#0000ff");
+    document["agentResponseColor"] = json!("#00ff00");
+    document["notificationColor"] = json!("#ff00ff");
+    std::fs::write(&path, document.to_string()).expect("write colored config");
+    path
+}
+
+fn e2e_scheduler_store(data_dir: &Path) -> SchedulerStore {
+    let scheduler_path = data_dir.join("hue-lights").join("scheduler.json");
+    std::fs::create_dir_all(scheduler_path.parent().expect("scheduler parent"))
+        .expect("scheduler dir");
+    SchedulerStore::new(scheduler_path)
+}
+
+fn seed_e2e_terminal_job(
     data_dir: &Path,
     created_at_ms: u64,
     completed_at_ms: u64,
     request_id: &str,
-    text: &str,
-    extra_metadata: Value,
-) -> (String, String) {
-    let scheduler_path = data_dir.join("hue-lights").join("scheduler.json");
-    std::fs::create_dir_all(scheduler_path.parent().expect("scheduler parent"))
-        .expect("scheduler dir");
-    let store = SchedulerStore::new(scheduler_path);
+) -> String {
+    let store = e2e_scheduler_store(data_dir);
     let baseline = Baseline::new(BTreeMap::from([(
         "light-a".to_owned(),
         json!({"on": {"on": false}}),
@@ -236,7 +255,6 @@ fn seed_e2e_scheduler_notification(
         AddJobOutcome::Created(job) | AddJobOutcome::Existing(job) => job,
     };
     let job_id = job.job_id().to_owned();
-    let notification_id = notification_id_for_job(&job_id);
     let terminal = TerminalResult::new(TerminalStatus::Fired, completed_at_ms)
         .with_summary("completed in e2e test")
         .with_diagnostics(vec!["e2e test completed".to_owned()])
@@ -246,12 +264,36 @@ fn seed_e2e_scheduler_notification(
                 .with_diagnostics(vec!["ok".to_owned()]),
         ])
         .with_attempts(1);
+    let job_id_for_update = job_id.clone();
+    store
+        .update(|data| {
+            data.mark_terminal(&job_id_for_update, terminal)?;
+            Ok(())
+        })
+        .expect("seed e2e terminal job");
+    job_id
+}
+
+fn admit_e2e_scheduler_notification(
+    data_dir: &Path,
+    job_id: &str,
+    completed_at_ms: u64,
+    request_id: &str,
+    text: &str,
+    extra_metadata: Value,
+) -> String {
+    let store = e2e_scheduler_store(data_dir);
+    let notification_id = notification_id_for_job(job_id);
     let mut metadata = serde_json::Map::new();
     metadata.insert("notification_id".to_owned(), json!(notification_id));
     metadata.insert("job_id".to_owned(), json!(job_id));
     metadata.insert("request_id".to_owned(), json!(request_id));
     metadata.insert("status".to_owned(), json!("fired"));
     metadata.insert("completed_at_ms".to_owned(), json!(completed_at_ms));
+    metadata.insert(
+        "completed_at".to_owned(),
+        json!(format_utc_ms(completed_at_ms)),
+    );
     metadata.insert("bridge_time_zone".to_owned(), json!("UTC"));
     metadata.insert("summary".to_owned(), json!("completed in e2e test"));
     if let Some(extra) = extra_metadata.as_object() {
@@ -259,11 +301,10 @@ fn seed_e2e_scheduler_notification(
             metadata.insert(key.clone(), value.clone());
         }
     }
-    let job_id_for_update = job_id.clone();
+    let job_id_for_update = job_id.to_owned();
     let metadata_for_update = metadata.clone();
     store
         .update(|data| {
-            data.mark_terminal(&job_id_for_update, terminal.clone())?;
             data.admit_notification(
                 &job_id_for_update,
                 TerminalStatus::Fired,
@@ -273,7 +314,27 @@ fn seed_e2e_scheduler_notification(
             )?;
             Ok(())
         })
-        .expect("seed e2e scheduler notification");
+        .expect("admit e2e scheduler notification");
+    notification_id
+}
+
+fn seed_e2e_scheduler_notification(
+    data_dir: &Path,
+    created_at_ms: u64,
+    completed_at_ms: u64,
+    request_id: &str,
+    text: &str,
+    extra_metadata: Value,
+) -> (String, String) {
+    let job_id = seed_e2e_terminal_job(data_dir, created_at_ms, completed_at_ms, request_id);
+    let notification_id = admit_e2e_scheduler_notification(
+        data_dir,
+        &job_id,
+        completed_at_ms,
+        request_id,
+        text,
+        extra_metadata,
+    );
     (job_id, notification_id)
 }
 
@@ -368,6 +429,211 @@ fn tool_envelopes(request: &CapturedRequest) -> Vec<Value> {
         .collect()
 }
 
+fn synthetic_messages(request: &CapturedRequest) -> Vec<String> {
+    request
+        .messages()
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .filter(|content| content.contains("[synthetic_event"))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn plain_notification_frames(stdout: &str) -> Vec<Value> {
+    let lines: Vec<&str> = stdout.lines().collect();
+    let banners: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.starts_with("[notification] "))
+        .map(|(index, _)| index)
+        .collect();
+    let mut frames = Vec::new();
+    for (position, index) in banners.iter().enumerate() {
+        let frame_index = *index + 1;
+        assert!(frame_index < lines.len(), "{stdout}");
+        assert!(
+            lines[frame_index].starts_with("{\"id\":\"notification-"),
+            "{stdout}"
+        );
+        if let Some(next) = banners.get(position + 1) {
+            assert!(index < next, "{stdout}");
+        }
+        frames.push(
+            serde_json::from_str::<Value>(lines[frame_index]).expect("notification frame JSON"),
+        );
+    }
+    frames
+}
+
+fn terminal_flags(fd: i32) -> libc::termios {
+    let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { libc::tcgetattr(fd, &mut termios) },
+        0,
+        "tcgetattr failed"
+    );
+    termios
+}
+
+fn open_pty() -> Option<(File, File)> {
+    unsafe {
+        let master_fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        if master_fd < 0 {
+            return None;
+        }
+        if libc::grantpt(master_fd) != 0 || libc::unlockpt(master_fd) != 0 {
+            libc::close(master_fd);
+            return None;
+        }
+        let mut name = [0 as libc::c_char; 128];
+        if libc::ptsname_r(master_fd, name.as_mut_ptr(), name.len()) != 0 {
+            libc::close(master_fd);
+            return None;
+        }
+        let slave_fd = libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
+        if slave_fd < 0 {
+            libc::close(master_fd);
+            return None;
+        }
+        let mut termios: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(slave_fd, &mut termios) != 0 {
+            libc::close(slave_fd);
+            libc::close(master_fd);
+            return None;
+        }
+        termios.c_lflag &= !libc::ECHO;
+        if libc::tcsetattr(slave_fd, libc::TCSANOW, &termios) != 0 {
+            libc::close(slave_fd);
+            libc::close(master_fd);
+            return None;
+        }
+        Some((File::from_raw_fd(master_fd), File::from_raw_fd(slave_fd)))
+    }
+}
+
+struct PtySession {
+    master: File,
+    control_slave: File,
+    child: Child,
+    output: Vec<u8>,
+    before: libc::termios,
+}
+
+impl PtySession {
+    fn spawn(args: &[String], envs: &[(&str, &str)]) -> Option<Self> {
+        let (master, slave) = open_pty()?;
+        let before = terminal_flags(slave.as_raw_fd());
+        let stdin = slave.try_clone().ok()?;
+        let stdout = slave.try_clone().ok()?;
+        let stderr = slave.try_clone().ok()?;
+        let mut command = Command::new(binary_path());
+        command.args(args);
+        command.env_clear();
+        for (name, value) in envs {
+            command.env(name, value);
+        }
+        command.stdin(Stdio::from(stdin));
+        command.stdout(Stdio::from(stdout));
+        command.stderr(Stdio::from(stderr));
+        let child = command.spawn().expect("spawn harness binary in pty");
+        Some(Self {
+            master,
+            control_slave: slave,
+            child,
+            output: Vec::new(),
+            before,
+        })
+    }
+
+    fn output(&self) -> String {
+        String::from_utf8_lossy(&self.output).into_owned()
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) {
+        self.master.write_all(bytes).expect("write pty");
+    }
+
+    fn pump(&mut self, timeout: Duration) {
+        let fd = self.master.as_raw_fd();
+        let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+        let mut pollfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+        if ready <= 0 {
+            return;
+        }
+        let mut buffer = [0_u8; 4096];
+        let read = unsafe {
+            libc::read(
+                fd,
+                buffer.as_mut_ptr().cast::<libc::c_void>(),
+                buffer.len(),
+            )
+        };
+        if read > 0 {
+            self.output.extend_from_slice(&buffer[..read as usize]);
+        }
+    }
+
+    fn read_until<F>(&mut self, timeout: Duration, label: &str, predicate: F) -> String
+    where
+        F: Fn(&str) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let text = self.output();
+            if predicate(&text) {
+                return text;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                panic!("timed out waiting for {label}; output: {text:?}");
+            }
+            self.pump((deadline - now).min(Duration::from_millis(50)));
+        }
+    }
+
+    fn wait_exit(&mut self, timeout: Duration) -> i32 {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("try_wait") {
+                for _ in 0..4 {
+                    self.pump(Duration::from_millis(10));
+                }
+                return status.code().unwrap_or(-1);
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                panic!("child did not exit; output: {}", self.output());
+            }
+            self.pump(Duration::from_millis(20));
+        }
+    }
+
+    fn restored(&self) -> bool {
+        let current = terminal_flags(self.control_slave.as_raw_fd());
+        current.c_iflag == self.before.c_iflag
+            && current.c_oflag == self.before.c_oflag
+            && current.c_cflag == self.before.c_cflag
+            && current.c_lflag == self.before.c_lflag
+            && current.c_cc[libc::VMIN as usize] == self.before.c_cc[libc::VMIN as usize]
+            && current.c_cc[libc::VTIME as usize] == self.before.c_cc[libc::VTIME as usize]
+    }
+}
+
+impl Drop for PtySession {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 struct ResponseSpec {
     status: &'static str,
     content_type: Option<&'static str>,
@@ -375,6 +641,14 @@ struct ResponseSpec {
 }
 
 impl ResponseSpec {
+    fn status(status: &'static str, body: Value) -> Self {
+        Self {
+            status,
+            content_type: Some("application/json"),
+            body: body.to_string().into_bytes(),
+        }
+    }
+
     fn sse(events: Vec<Value>) -> Self {
         let mut body = String::new();
         for event in &events {
@@ -463,8 +737,8 @@ fn text_events(content: &str) -> Vec<Value> {
     ]
 }
 
-fn tool_call_events(calls: &[(&str, &str, &str)]) -> Vec<Value> {
-    let deltas: Vec<Value> = calls
+fn tool_call_deltas(calls: &[(&str, &str, &str)]) -> Vec<Value> {
+    calls
         .iter()
         .enumerate()
         .map(|(index, (id, name, arguments))| {
@@ -478,8 +752,21 @@ fn tool_call_events(calls: &[(&str, &str, &str)]) -> Vec<Value> {
                 }
             })
         })
-        .collect();
+        .collect()
+}
+
+fn tool_call_events(calls: &[(&str, &str, &str)]) -> Vec<Value> {
+    let deltas = tool_call_deltas(calls);
     vec![
+        json!({"choices": [{"index": 0, "delta": {"tool_calls": deltas}}]}),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+    ]
+}
+
+fn text_and_tool_call_events(content: &str, calls: &[(&str, &str, &str)]) -> Vec<Value> {
+    let deltas = tool_call_deltas(calls);
+    vec![
+        json!({"choices": [{"index": 0, "delta": {"content": content}}]}),
         json!({"choices": [{"index": 0, "delta": {"tool_calls": deltas}}]}),
         json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
     ]
@@ -2293,7 +2580,7 @@ fn scheduler_notification_delivers_through_binary_and_lists_terminal_detail() {
         "--bridge".to_owned(),
         bridge.endpoint.to_string(),
     ];
-    let output = run_binary(&args, Some("/quit\n"), &envs);
+    let output = run_binary(&args, None, &envs);
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -2351,4 +2638,463 @@ fn scheduler_notification_delivers_through_binary_and_lists_terminal_detail() {
     assert!(notification.is_delivered());
     let log_contents = std::fs::read_to_string(&log_path).expect("state log");
     assert_no_secrets(&output, &log_contents);
+}
+
+#[test]
+fn batch_of_three_notifications_renders_plain_blocks_oldest_first_and_injects_in_one_step() {
+    let temp = TempDir::new("notify-batch");
+    let fingerprint = cert_fingerprint(SERVER_CERT_DER);
+    let bridge = TestBridge::start(e2e_resources());
+    let log_path = temp.path().join("state.jsonl");
+    let log_text = log_path.to_string_lossy().into_owned();
+    let data_dir = temp.path().join("xdg-data");
+    let data_text = data_dir.to_string_lossy().into_owned();
+    let envs = bridge_env(&fingerprint, &log_text, &data_text);
+    let (job_one, notification_one) = seed_e2e_scheduler_notification(
+        &data_dir,
+        1_000,
+        2_000,
+        "req-e2e-batch-1",
+        &format!("First batch notice token {MODEL_TOKEN} key {APP_KEY}"),
+        json!({"detail": format!("token {MODEL_TOKEN} key {APP_KEY}")}),
+    );
+    let (job_two, notification_two) = seed_e2e_scheduler_notification(
+        &data_dir,
+        3_000,
+        4_000,
+        "req-e2e-batch-2",
+        "Second batch notice.",
+        json!({"detail": "second"}),
+    );
+    let (job_three, notification_three) = seed_e2e_scheduler_notification(
+        &data_dir,
+        5_000,
+        6_000,
+        "req-e2e-batch-3",
+        "Third batch notice.",
+        json!({"detail": "third"}),
+    );
+    let model = MockModel::start(|_, _| ResponseSpec::sse(text_events("Batch handled.")));
+    let config = write_colored_config(&temp, model.base_url());
+    let args = vec![
+        "--config".to_owned(),
+        config.display().to_string(),
+        "--bridge".to_owned(),
+        bridge.endpoint.to_string(),
+    ];
+    let output = run_binary(&args, None, &envs);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr_text(&output));
+    let stdout = stdout_text(&output);
+    assert!(stdout.contains("Batch handled."), "{stdout}");
+    assert_eq!(stdout.matches("Batch handled.").count(), 1, "{stdout}");
+    assert!(!stdout.contains("\x1b["), "{stdout}");
+    assert!(stderr_text(&output).is_empty(), "{}", stderr_text(&output));
+    assert_no_secret("stdout", &stdout, MODEL_TOKEN);
+    assert_no_secret("stdout", &stdout, APP_KEY);
+    let first_banner = stdout
+        .find("[notification] First batch notice token [REDACTED] key [REDACTED]")
+        .expect("first banner");
+    let second_banner = stdout
+        .find("[notification] Second batch notice.")
+        .expect("second banner");
+    let third_banner = stdout
+        .find("[notification] Third batch notice.")
+        .expect("third banner");
+    assert!(first_banner < second_banner && second_banner < third_banner, "{stdout}");
+    assert!(stdout.contains("\u{00b7} 1970-01-01T00:00:02.000Z"), "{stdout}");
+    assert!(stdout.contains("\u{00b7} 1970-01-01T00:00:04.000Z"), "{stdout}");
+    assert!(stdout.contains("\u{00b7} 1970-01-01T00:00:06.000Z"), "{stdout}");
+    let frames = plain_notification_frames(&stdout);
+    assert_eq!(frames.len(), 3, "{stdout}");
+    assert_eq!(frames[0]["id"], json!(notification_one));
+    assert_eq!(frames[1]["id"], json!(notification_two));
+    assert_eq!(frames[2]["id"], json!(notification_three));
+    for frame in &frames {
+        assert_eq!(frame["source"], json!("hue-scheduler"));
+        assert_eq!(frame["kind"], json!("scheduled_job_terminal"));
+        assert!(frame["metadata"]["completed_at"].is_string(), "{frame}");
+    }
+    let requests = model.requests();
+    assert_eq!(requests.len(), 1);
+    let synthetic = synthetic_messages(&requests[0]);
+    assert_eq!(synthetic.len(), 3, "{synthetic:?}");
+    assert!(synthetic[0].contains(&notification_one), "{synthetic:?}");
+    assert!(synthetic[0].contains(&job_one), "{synthetic:?}");
+    assert!(synthetic[0].contains("First batch notice"), "{synthetic:?}");
+    assert!(synthetic[1].contains(&notification_two), "{synthetic:?}");
+    assert!(synthetic[1].contains(&job_two), "{synthetic:?}");
+    assert!(synthetic[2].contains(&notification_three), "{synthetic:?}");
+    assert!(synthetic[2].contains(&job_three), "{synthetic:?}");
+    let body = String::from_utf8_lossy(&requests[0].body);
+    assert_no_secret("model request", &body, MODEL_TOKEN);
+    assert_no_secret("model request", &body, APP_KEY);
+    assert!(!body.contains(APP_KEY), "{body}");
+    let data = SchedulerStore::new(data_dir.join("hue-lights").join("scheduler.json"))
+        .load()
+        .expect("load scheduler store");
+    for notification_id in [&notification_one, &notification_two, &notification_three] {
+        let notification = data
+            .notifications()
+            .iter()
+            .find(|notification| notification.notification_id() == notification_id)
+            .expect("notification retained");
+        assert!(notification.is_delivered(), "{notification_id}");
+    }
+}
+
+#[test]
+fn mid_turn_notification_prints_and_injects_at_next_safe_step() {
+    let temp = TempDir::new("notify-mid-turn");
+    let fingerprint = cert_fingerprint(SERVER_CERT_DER);
+    let bridge = TestBridge::start(e2e_resources());
+    let log_path = temp.path().join("state.jsonl");
+    let log_text = log_path.to_string_lossy().into_owned();
+    let data_dir = temp.path().join("xdg-data");
+    let data_text = data_dir.to_string_lossy().into_owned();
+    let envs = bridge_env(&fingerprint, &log_text, &data_text);
+    let job_id = seed_e2e_terminal_job(&data_dir, 1_000, 2_000, "req-e2e-mid-turn");
+    let notification_id = notification_id_for_job(&job_id);
+    let store_root = data_dir.clone();
+    let job_for_handler = job_id.clone();
+    let model = MockModel::start(move |index, _| match index {
+        0 => ResponseSpec::sse(tool_call_events(&[(
+            "call-list-1",
+            "hue_list_scheduled",
+            "{}",
+        )])),
+        1 => {
+            admit_e2e_scheduler_notification(
+                &store_root,
+                &job_for_handler,
+                4_000,
+                "req-e2e-mid-turn",
+                "Mid-turn arrival notice.",
+                json!({"detail": "mid-turn"}),
+            );
+            ResponseSpec::sse(text_and_tool_call_events(
+                "Step two text.",
+                &[("call-list-2", "hue_list_scheduled", "{}")],
+            ))
+        }
+        _ => ResponseSpec::sse(text_events("Mid-turn handled.")),
+    });
+    let config = write_config(&temp, model.base_url());
+    let args = vec![
+        "--config".to_owned(),
+        config.display().to_string(),
+        "--bridge".to_owned(),
+        bridge.endpoint.to_string(),
+    ];
+    let output = run_binary(&args, Some("inspect\n"), &envs);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr_text(&output));
+    let stdout = stdout_text(&output);
+    assert!(stderr_text(&output).is_empty(), "{}", stderr_text(&output));
+    assert!(stdout.contains("Step two text."), "{stdout}");
+    assert_eq!(stdout.matches("Step two text.").count(), 1, "{stdout}");
+    assert!(stdout.contains("Mid-turn handled."), "{stdout}");
+    let step_two_at = stdout.find("Step two text.").expect("step two text");
+    let banner_at = stdout
+        .find("[notification] Mid-turn arrival notice.")
+        .expect("mid-turn banner");
+    let answer_at = stdout.find("Mid-turn handled.").expect("answer");
+    assert!(step_two_at < banner_at && banner_at < answer_at, "{stdout}");
+    let frames = plain_notification_frames(&stdout);
+    assert_eq!(frames.len(), 1, "{stdout}");
+    assert_eq!(frames[0]["id"], json!(notification_id));
+    assert!(stdout.contains("\u{00b7} 1970-01-01T00:00:04.000Z"), "{stdout}");
+    let requests = model.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(synthetic_messages(&requests[0]).is_empty());
+    assert!(synthetic_messages(&requests[1]).is_empty());
+    let synthetic = synthetic_messages(&requests[2]);
+    assert_eq!(synthetic.len(), 1, "{synthetic:?}");
+    assert!(synthetic[0].contains(&notification_id), "{synthetic:?}");
+    assert!(synthetic[0].contains(&job_id), "{synthetic:?}");
+    assert!(synthetic[0].contains("Mid-turn arrival notice."), "{synthetic:?}");
+    let data = SchedulerStore::new(data_dir.join("hue-lights").join("scheduler.json"))
+        .load()
+        .expect("load scheduler store");
+    let notification = data
+        .notifications()
+        .iter()
+        .find(|notification| notification.notification_id() == notification_id)
+        .expect("notification");
+    assert!(notification.is_delivered());
+}
+
+#[test]
+fn pending_user_prompt_and_notifications_share_one_model_step() {
+    let temp = TempDir::new("notify-shared-step");
+    let fingerprint = cert_fingerprint(SERVER_CERT_DER);
+    let bridge = TestBridge::start(e2e_resources());
+    let log_path = temp.path().join("state.jsonl");
+    let log_text = log_path.to_string_lossy().into_owned();
+    let data_dir = temp.path().join("xdg-data");
+    let data_text = data_dir.to_string_lossy().into_owned();
+    let envs = bridge_env(&fingerprint, &log_text, &data_text);
+    let (_, notification_one) = seed_e2e_scheduler_notification(
+        &data_dir,
+        1_000,
+        2_000,
+        "req-e2e-shared-1",
+        "Shared step notice one.",
+        json!({}),
+    );
+    let (_, notification_two) = seed_e2e_scheduler_notification(
+        &data_dir,
+        3_000,
+        4_000,
+        "req-e2e-shared-2",
+        "Shared step notice two.",
+        json!({}),
+    );
+    let model = MockModel::start(|_, _| ResponseSpec::sse(text_events("Shared step handled.")));
+    let config = write_config(&temp, model.base_url());
+    let args = vec![
+        "--config".to_owned(),
+        config.display().to_string(),
+        "--bridge".to_owned(),
+        bridge.endpoint.to_string(),
+    ];
+    let output = run_binary(&args, Some("hello shared\n"), &envs);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr_text(&output));
+    let stdout = stdout_text(&output);
+    assert!(stdout.contains("[I]> "), "{stdout}");
+    assert!(stdout.contains("Shared step handled."), "{stdout}");
+    assert!(stderr_text(&output).is_empty(), "{}", stderr_text(&output));
+    assert_eq!(plain_notification_frames(&stdout).len(), 2, "{stdout}");
+    let requests = model.requests();
+    assert_eq!(requests.len(), 1);
+    let messages = requests[0].messages();
+    assert!(
+        messages
+            .iter()
+            .any(|message| message["role"] == "user" && message["content"] == "hello shared"),
+        "{messages:?}"
+    );
+    let synthetic = synthetic_messages(&requests[0]);
+    assert_eq!(synthetic.len(), 2, "{synthetic:?}");
+    assert!(synthetic[0].contains(&notification_one), "{synthetic:?}");
+    assert!(synthetic[1].contains(&notification_two), "{synthetic:?}");
+    let data = SchedulerStore::new(data_dir.join("hue-lights").join("scheduler.json"))
+        .load()
+        .expect("load scheduler store");
+    for notification_id in [&notification_one, &notification_two] {
+        let notification = data
+            .notifications()
+            .iter()
+            .find(|notification| notification.notification_id() == notification_id)
+            .expect("notification");
+        assert!(notification.is_delivered());
+    }
+}
+
+#[test]
+fn failed_notification_step_retains_messages_without_duplicates_and_acks_later() {
+    let temp = TempDir::new("notify-failed-step");
+    let fingerprint = cert_fingerprint(SERVER_CERT_DER);
+    let bridge = TestBridge::start(e2e_resources());
+    let log_path = temp.path().join("state.jsonl");
+    let log_text = log_path.to_string_lossy().into_owned();
+    let data_dir = temp.path().join("xdg-data");
+    let data_text = data_dir.to_string_lossy().into_owned();
+    let envs = bridge_env(&fingerprint, &log_text, &data_text);
+    let (_, notification_one) = seed_e2e_scheduler_notification(
+        &data_dir,
+        1_000,
+        2_000,
+        "req-e2e-retry-1",
+        "Retained notice one.",
+        json!({}),
+    );
+    let (_, notification_two) = seed_e2e_scheduler_notification(
+        &data_dir,
+        3_000,
+        4_000,
+        "req-e2e-retry-2",
+        "Retained notice two.",
+        json!({}),
+    );
+    let model = MockModel::start(|index, _| match index {
+        0 => ResponseSpec::status(
+            "500 Internal Server Error",
+            json!({"error": "upstream unavailable"}),
+        ),
+        _ => ResponseSpec::sse(text_events("Recovered after failure.")),
+    });
+    let config = write_config(&temp, model.base_url());
+    let args = vec![
+        "--config".to_owned(),
+        config.display().to_string(),
+        "--bridge".to_owned(),
+        bridge.endpoint.to_string(),
+    ];
+    let output = run_binary(&args, Some("first\nsecond\n"), &envs);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr_text(&output));
+    let stdout = stdout_text(&output);
+    let stderr = stderr_text(&output);
+    assert!(stderr.contains("HTTP 500"), "{stderr}");
+    assert!(stdout.contains("Recovered after failure."), "{stdout}");
+    assert_eq!(stdout.matches("Recovered after failure.").count(), 1, "{stdout}");
+    assert_eq!(plain_notification_frames(&stdout).len(), 2, "{stdout}");
+    assert_eq!(
+        stdout.matches("[notification] Retained notice one.").count(),
+        1,
+        "{stdout}"
+    );
+    assert_eq!(
+        stdout.matches("[notification] Retained notice two.").count(),
+        1,
+        "{stdout}"
+    );
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    let first_batch = synthetic_messages(&requests[0]);
+    assert_eq!(first_batch.len(), 2, "{first_batch:?}");
+    assert!(first_batch[0].contains(&notification_one), "{first_batch:?}");
+    assert!(first_batch[1].contains(&notification_two), "{first_batch:?}");
+    let second_batch = synthetic_messages(&requests[1]);
+    assert_eq!(second_batch.len(), 2, "{second_batch:?}");
+    assert!(second_batch[0].contains(&notification_one), "{second_batch:?}");
+    assert!(second_batch[1].contains(&notification_two), "{second_batch:?}");
+    let second_messages = requests[1].messages();
+    assert!(
+        second_messages
+            .iter()
+            .any(|message| message["role"] == "user" && message["content"] == "second"),
+        "{second_messages:?}"
+    );
+    let data = SchedulerStore::new(data_dir.join("hue-lights").join("scheduler.json"))
+        .load()
+        .expect("load scheduler store");
+    for notification_id in [&notification_one, &notification_two] {
+        let notification = data
+            .notifications()
+            .iter()
+            .find(|notification| notification.notification_id() == notification_id)
+            .expect("notification");
+        assert!(notification.is_delivered(), "{notification_id}");
+    }
+}
+
+#[test]
+fn one_shot_mode_never_displays_or_delivers_notifications() {
+    let temp = TempDir::new("notify-one-shot");
+    let fingerprint = cert_fingerprint(SERVER_CERT_DER);
+    let bridge = TestBridge::start(e2e_resources());
+    let log_path = temp.path().join("state.jsonl");
+    let log_text = log_path.to_string_lossy().into_owned();
+    let data_dir = temp.path().join("xdg-data");
+    let data_text = data_dir.to_string_lossy().into_owned();
+    let envs = bridge_env(&fingerprint, &log_text, &data_text);
+    let (_, notification_id) = seed_e2e_scheduler_notification(
+        &data_dir,
+        1_000,
+        2_000,
+        "req-e2e-one-shot",
+        "One-shot hidden notice.",
+        json!({}),
+    );
+    let model = MockModel::start(|_, _| ResponseSpec::sse(text_events("One shot answer.")));
+    let config = write_config(&temp, model.base_url());
+    let args = vec![
+        "--config".to_owned(),
+        config.display().to_string(),
+        "--bridge".to_owned(),
+        bridge.endpoint.to_string(),
+        "One shot prompt".to_owned(),
+    ];
+    let output = run_binary(&args, None, &envs);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr_text(&output));
+    let stdout = stdout_text(&output);
+    assert!(stdout.contains("One shot answer."), "{stdout}");
+    assert!(!stdout.contains("[notification]"), "{stdout}");
+    assert!(!stdout.contains("\"id\":\"notification-"), "{stdout}");
+    assert!(stderr_text(&output).is_empty(), "{}", stderr_text(&output));
+    let requests = model.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(synthetic_messages(&requests[0]).is_empty());
+    let data = SchedulerStore::new(data_dir.join("hue-lights").join("scheduler.json"))
+        .load()
+        .expect("load scheduler store");
+    let notification = data
+        .notifications()
+        .iter()
+        .find(|notification| notification.notification_id() == notification_id)
+        .expect("notification");
+    assert!(!notification.is_delivered());
+}
+
+#[test]
+fn tty_notification_block_uses_configured_notification_color() {
+    let temp = TempDir::new("notify-color-tty");
+    let fingerprint = cert_fingerprint(SERVER_CERT_DER);
+    let bridge = TestBridge::start(e2e_resources());
+    let log_path = temp.path().join("state.jsonl");
+    let log_text = log_path.to_string_lossy().into_owned();
+    let data_dir = temp.path().join("xdg-data");
+    let data_text = data_dir.to_string_lossy().into_owned();
+    let mut envs = bridge_env(&fingerprint, &log_text, &data_text);
+    envs.push(("TERM", "xterm-256color"));
+    let (_, notification_id) = seed_e2e_scheduler_notification(
+        &data_dir,
+        1_000,
+        2_000,
+        "req-e2e-color",
+        &format!("Colored e2e notice token {MODEL_TOKEN} key {APP_KEY}"),
+        json!({"detail": format!("token {MODEL_TOKEN}")}),
+    );
+    let model = MockModel::start(|_, _| ResponseSpec::sse(text_events("Color handled.")));
+    let config = write_colored_config(&temp, model.base_url());
+    let args = vec![
+        "--config".to_owned(),
+        config.display().to_string(),
+        "--bridge".to_owned(),
+        bridge.endpoint.to_string(),
+    ];
+    let Some(mut pty) = PtySession::spawn(&args, &envs) else {
+        eprintln!("environment-blocked: PTY creation is not available");
+        return;
+    };
+    pty.read_until(Duration::from_secs(10), "colored notification answer", |text| {
+        text.contains("Color handled.")
+    });
+    pty.read_until(Duration::from_secs(10), "prompt after notification", |text| {
+        text.rsplit_once("Color handled.")
+            .map(|(_, tail)| tail.contains("[I]> "))
+            .unwrap_or(false)
+    });
+    pty.write_all(b"/exit\r");
+    let code = pty.wait_exit(Duration::from_secs(10));
+    let output = pty.output();
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("\x1b[38;5;201m[notification] Colored e2e notice token [REDACTED] key [REDACTED]"),
+        "{output:?}"
+    );
+    assert!(
+        output.contains("\x1b[38;5;201m{\"id\":\"notification-"),
+        "{output:?}"
+    );
+    assert!(
+        output.contains("\u{00b7} 1970-01-01T00:00:02.000Z\x1b[0m"),
+        "{output:?}"
+    );
+    assert!(pty.restored(), "terminal was not restored");
+    assert_no_secret("pty output", &output, MODEL_TOKEN);
+    assert_no_secret("pty output", &output, APP_KEY);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 1);
+    let synthetic = synthetic_messages(&requests[0]);
+    assert_eq!(synthetic.len(), 1, "{synthetic:?}");
+    assert!(synthetic[0].contains(&notification_id), "{synthetic:?}");
+    let data = SchedulerStore::new(data_dir.join("hue-lights").join("scheduler.json"))
+        .load()
+        .expect("load scheduler store");
+    let notification = data
+        .notifications()
+        .iter()
+        .find(|notification| notification.notification_id() == notification_id)
+        .expect("notification");
+    assert!(notification.is_delivered());
 }

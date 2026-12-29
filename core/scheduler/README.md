@@ -157,10 +157,13 @@ and a persisted `result_ref` for the scheduler store file, job ID, and
 notification ID. Admission is idempotent, so recovery and restarts do not
 duplicate notifications. `deliver_notification` records `delivered_at_ms`
 once, and notification retention prunes delivered history separately from the
-bounded pending set. The harness drains pending notifications oldest-first
-through the `libharness` idle synthetic-message hook, and the store can signal
-an optional nonblocking wake descriptor whenever a pending notification exists
-so the host idle wait wakes without polling.
+bounded pending set. The harness drains pending notifications oldest-first in
+one batch at `libharness` step boundaries, with each notice kept
+as its own synthetic message for the next model step and acknowledged by the
+host only after that step succeeds; failed steps retain the messages without
+re-injection and acknowledge them on the next successful step. The store can
+signal an optional nonblocking wake descriptor whenever a pending notification
+exists so the host idle wait wakes without polling.
 
 ## Host contracts
 

@@ -624,7 +624,11 @@ errors, reasoning/tool/response rendering, per-step stats, REPL summary,
 one-shot stats without prompt or summary, REPL commands, PTY raw-mode editor
 behavior, terminal restoration, exit codes, and Hue-specific redaction.
 `e2e_test` drives the real stripped binary against loopback Hue TLS and model
-SSE mocks with committed certificate fixtures. `live_test` in this package and
+SSE mocks with committed certificate fixtures, including scheduler notification
+batch display and single-step injection, mid-turn arrival at the next safe step,
+shared user-prompt and notification steps, failed-step retention and later
+acknowledgement, one-shot non-delivery, plain non-TTY output, and
+`notificationColor` ANSI blocks on a TTY. `live_test` in this package and
 in `//core/libhue` stays `#[ignore]` by default and requires `HUE_LIVE_BRIDGE=1`
 plus the trust variables; mutation tests also require `HUE_LIVE_MUTATE=1` and
 restore the original state. `//tools/smoke:libharness_smoke_test` links the
