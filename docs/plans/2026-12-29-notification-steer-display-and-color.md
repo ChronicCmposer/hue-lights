@@ -1,6 +1,6 @@
 ---
 status: active
-phase: 5
+phase: 6
 updated: 2026-12-29
 ---
 
@@ -243,25 +243,25 @@ was checked against the v2.6.7 source tree (tag commit
 
 ### Phase P6: Hue-lights host notification inbox batching, display data, and ack lifecycle
 
-- [ ] P6.1 Extend `core/harness/src/notification_inbox.rs` and the host callback path so each
+- [x] P6.1 Extend `core/harness/src/notification_inbox.rs` and the host callback path so each
   pending scheduler notification is returned by the existing external-message callback at most
   once per process until acknowledged. Fetch all pending notifications for a batch in oldest-first
   order, keep the pending-notification hint and wake fd correct for newly admitted notices, and
   clear injected tracking on successful acknowledgement and state teardown. Preserve durable
   redaction of the full synthetic frame and its metadata.
-- [ ] P6.2 Make the host acknowledgement callback accept each batch ID independently and update
+- [x] P6.2 Make the host acknowledgement callback accept each batch ID independently and update
   the scheduler store only for acknowledged IDs; a failed or partially failed acknowledgement must
   surface through the existing libharness error path without losing pending notifications. Add
   unit tests for oldest-first batching, injected-once tracking, ack clearing, wake/hint refresh,
   malformed/redacted frames, and acknowledgement errors.
-- [ ] P6.3 Update `core/harness/src/host/notifications.rs` helpers/tests so the full compact frame
+- [x] P6.3 Update `core/harness/src/host/notifications.rs` helpers/tests so the full compact frame
   and the information needed for the libharness banner (`text` and `completed_at` metadata) remain
   redacted and available. Update `core/harness/README.md` and host test fixtures for the new
   notification color/config and batch behavior.
-- [ ] P6.4 Verify:
+- [x] P6.4 Verify:
   `bazel build //core/harness/... //core/scheduler:scheduler --jobs=1` and
   `bazel test //core/harness:host_test //core/harness:host_binary_test //core/harness:scheduler_worker_test //core/harness:startup_test //core/scheduler:scheduler_test --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P6.5 Review the diff, classify and log defects (`P6-NN` or `No defects found.`) in both
+- [x] P6.5 Review the diff, classify and log defects (`P6-NN` or `No defects found.`) in both
   defect logs, and commit locally in `/root/dev/hue-lights`.
 
 ### Phase P7: Hue-lights end-to-end coverage and documentation
@@ -305,3 +305,5 @@ was checked against the v2.6.7 source tree (tag commit
 - 2026-12-29: Phase P4 complete (P4.1-P4.4). Synced `main` by merging `github/main` (`14315f4`, P18-P21) into local `main` at clean merge commit `86bd41684f2527d065a7dcd8245d7c1d41f70f36` without dropping P1-P3, pushed synced `main` to `github` and `origin`, and passed the full Harness gate: `bazel build --remote_download_outputs=all --workspace_status_command=/bin/true //third_party/workspace-tools:workspace_status --jobs=1`; `bazel build //... --jobs=1` (133 actions after shutting down an idle `/root/dev/harness` Bazel server to avoid an OOM-killed link); `bazel test //third_party/... //core/... //tools/... //deploy/... //plugins/... --jobs=1 --nocache_test_results --test_output=errors` (250/250 passed); `bazel run //tools:verify --jobs=1` (248/248 passed). Released `libharness v0.3.38`: `bazel run //:bump_version -- patch` created and pushed annotated tag `v0.3.38` at `86bd41684f2527d065a7dcd8245d7c1d41f70f36`; `bazel build --config=release --jobs=1 //:libharness_linux_aarch64_musl //:harness_opencode_arm64_deployment` and `bazel run --config=release --jobs=1 //:publish` passed after bootstrapping release-config `workspace_status`; published `/root/Downloads/libharness-linux-aarch64-musl-v0.3.38.tar.gz` (17,385,918 bytes, SHA-256 `df979c35f8aa4b1d8e6ea37a2e29f44d48e4d3146a53500787417ad919c1b70b`) and `/root/Downloads/harness-opencode-arm64-deployment-v0.3.38.tar.gz` (274,872,211 bytes, SHA-256 `03bda4c243c10927c5d888886324fdbdc5b3873ef43e4e721cc63d33808828a1`). Extracted archive: `BUILD-INFO.txt` `GIT_TAG=v0.3.38`/`GIT_COMMIT=86bd41684f2527d065a7dcd8245d7c1d41f70f36`, `lib/libharness.a` (56,028,208 bytes, SHA-256 `fe95bd729101160e6e6eac793adc8a4e7ed1351950acb9d590c836071727cf46`), `include/libharness.h` (4,111 bytes, SHA-256 `fac35b233c72734408fcb003c54a709b5445b0817e1de6a149e4a7e3c872c06c`, unchanged ABI), `README.md` (16,737 bytes, SHA-256 `cef54df1bdacef41517a5bbe9668a96ddf5b1ebac227e757cd1ca232bfdebd75`). GitHub release `https://github.com/ChronicCmposer/harness/releases/tag/v0.3.38` asset `libharness-linux-aarch64-musl-v0.3.38.tar.gz` matches size 17,385,918 bytes and digest `sha256:df979c35f8aa4b1d8e6ea37a2e29f44d48e4d3146a53500787417ad919c1b70b`. Updated `README.md` release provenance to `v0.3.38` (P4-03 Low fixed) and logged P4-01/P4-02 Info fixed environment notes (OOM-killed link and release-config `workspace_status` bootstrap). Post-release verification: `bazel test //tools/dot-opencode/... //tools/bump_version:bump_version_test //tools/libharness_archive:archive_test //core/framework:build_info_test //core/framework:c_api_test //core/framework:session_test //core/framework:config_file_test --jobs=1 --nocache_test_results --test_output=errors` passed 9/9; `bazel run //tools:verify --jobs=1` passed 248/248. Review: P4-01 Info fixed, P4-02 Info fixed, P4-03 Low fixed; no open Critical or High defect; release docs committed locally in `/root/dev/harness-wake`; Phase P5 may proceed.
 
 - 2026-12-29: Phase P5 complete (P5.1-P5.4). Updated `third_party/libharness/pin.json` to `0.3.38` with archive SHA-256 `df979c35f8aa4b1d8e6ea37a2e29f44d48e4d3146a53500787417ad919c1b70b`, `lib/libharness.a` SHA-256 `fe95bd729101160e6e6eac793adc8a4e7ed1351950acb9d590c836071727cf46`, and unchanged `include/libharness.h` SHA-256 `fac35b233c72734408fcb003c54a709b5445b0817e1de6a149e4a7e3c872c06c`; updated the `AGENTS.md` provenance and shared-color record (five fields including `notificationColor`) and the `third_party/README.md` pin record. `include/libharness.h` is byte-identical to v0.3.37 (`LibharnessSessionOptions` and callback ABI unchanged), so `core/harness/src/host/ffi.rs` needed no adaptation and callback registration and wake behavior are preserved unchanged for P6. Extended `tools/smoke/libharness_smoke_test.rs` for pinned version `0.3.38`/commit `86bd41684f2527d065a7dcd8245d7c1d41f70f36` and added `libharness_config_load` checks accepting `notificationColor` and rejecting `#12345`. Verification: `bazel build //core/harness/... //tools/smoke:libharness_smoke_test --jobs=1` passed (14 targets, 3,991 actions after bootstrapping `workspace_status`); `bazel test //tools/smoke:libharness_smoke_test --jobs=1 --nocache_test_results --test_output=errors` passed 1/1; `bazel test //third_party:third_party_verification //third_party:verifier_test --jobs=1 --nocache_test_results --test_output=errors` passed 89/89. Review: P5-01 Info fixed environment note; no open Critical or High defect; committed locally in `/root/dev/hue-lights`; Phase P6 may proceed.
+
+- 2026-12-29: Phase P6 complete (P6.1-P6.5). `SchedulerInbox` now returns pending notifications oldest-first and tracks injected IDs in memory so each pending notification is returned by the existing external-message callback at most once per process until acknowledged, clearing tracking on successful acknowledgement and notification-state teardown; `pending_batch`/`next_pending` cover oldest-first batching and the host callback preserves the pending hint, wake fd refresh for newly admitted notices, and redacted synthetic frames. The host acknowledgement callback acknowledges each batch ID independently, updates the scheduler store only for acknowledged IDs, surfaces failures through libharness without losing pending notifications, and keeps banner `text` and `completed_at` metadata redacted and available. `core/harness/README.md` documents `notificationColor` and the batch/ack lifecycle. Verification: `bazel build //core/harness/... //core/scheduler:scheduler --jobs=1` passed (15 targets); `bazel test //core/harness:host_test //core/harness:host_binary_test //core/harness:scheduler_worker_test //core/harness:startup_test //core/scheduler:scheduler_test --jobs=1 --nocache_test_results --test_output=errors` passed 5/5; `bazel test //core/harness:notifications_test --jobs=1 --nocache_test_results --test_output=errors` passed 1/1. Review found no defects; no open Critical or High defect; Phase P7 may proceed.

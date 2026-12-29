@@ -188,3 +188,97 @@ fn truncate_utf8(value: &str, max_bytes: usize) -> String {
     }
     value[..end].to_owned()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn notification(text: &str, metadata: Value) -> SchedulerNotification {
+        serde_json::from_value(json!({
+            "notification_id": "notification-job-1",
+            "job_id": "job-1",
+            "status": "fired",
+            "created_at_ms": 1000,
+            "text": text,
+            "metadata": metadata,
+        }))
+        .expect("notification")
+    }
+
+    fn parse_frame(frame: &str) -> Value {
+        serde_json::from_str(frame).expect("frame JSON")
+    }
+
+    #[test]
+    fn frame_preserves_redacted_text_and_completed_at_for_banner() {
+        let item = notification(
+            "Completed with token secret-token and key app-key",
+            json!({
+                "completed_at": "2026-12-29T06:58:54.000Z",
+                "detail": "secret-token",
+                "nested": {"key": "app-key"},
+            }),
+        );
+        let frame = build_frame(&item, &["secret-token", "app-key"]).expect("frame");
+        let value = parse_frame(&frame);
+        let text = value["text"].as_str().expect("text");
+        assert!(text.contains("[REDACTED]"), "{text}");
+        assert!(!text.contains("secret-token"), "{text}");
+        assert!(!text.contains("app-key"), "{text}");
+        assert_eq!(value["source"], json!(FRAME_SOURCE));
+        assert_eq!(value["kind"], json!(FRAME_KIND));
+        assert_eq!(value["id"], json!("notification-job-1"));
+        assert_eq!(
+            value["metadata"]["completed_at"],
+            json!("2026-12-29T06:58:54.000Z")
+        );
+        assert_eq!(value["metadata"]["detail"], json!("[REDACTED]"));
+        assert_eq!(value["metadata"]["nested"]["key"], json!("[REDACTED]"));
+        assert!(!frame.contains("secret-token"), "{frame}");
+        assert!(!frame.contains("app-key"), "{frame}");
+    }
+
+    #[test]
+    fn oversized_metadata_compacts_but_keeps_completed_at_and_valid_json() {
+        let padding = "s".repeat(2000);
+        let item = notification(
+            "Completed",
+            json!({
+                "completed_at": "2026-12-29T06:58:54.000Z",
+                "summary": "scheduled job terminal",
+                "padding": padding,
+            }),
+        );
+        let frame = build_frame(&item, &["s"]).expect("frame");
+        assert!(frame.len() <= MAX_FRAME_BYTES, "{}", frame.len());
+        let value = parse_frame(&frame);
+        assert_eq!(
+            value["metadata"]["completed_at"],
+            json!("2026-12-29T06:58:54.000Z")
+        );
+        assert_eq!(value["metadata"]["truncated"], json!(true));
+        assert_eq!(value["text"], json!("Completed"));
+    }
+
+    #[test]
+    fn oversized_or_special_text_stays_within_frame_limit_and_parses() {
+        let text = format!("{}\n\"quoted\" \u{00e9} tail", "x".repeat(80_000));
+        let item = notification(
+            &text,
+            json!({"completed_at": "2026-12-29T06:58:54.000Z"}),
+        );
+        let frame = build_frame(&item, &[]).expect("frame");
+        assert!(frame.len() <= MAX_FRAME_BYTES, "{}", frame.len());
+        let value = parse_frame(&frame);
+        assert!(
+            value["text"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())
+        );
+        assert_eq!(
+            value["metadata"]["completed_at"],
+            json!("2026-12-29T06:58:54.000Z")
+        );
+    }
+}

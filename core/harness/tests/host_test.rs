@@ -1,22 +1,26 @@
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::fs::OpenOptions;
 use std::io::{self, Cursor, Read, Write};
 use std::net::{Shutdown as SocketShutdown, TcpListener, TcpStream};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use hue_harness_core::SchedulerInbox;
 use hue_harness_host::{
     Command, HostStreams, METRICS_LOG_FILE, RunOptions, SCHEDULER_FILE, SharedWriter,
     STATE_LOG_ENV, build_snapshot, parse_args, resolve_metrics_log_path,
     resolve_scheduler_store_path, resolve_state_log_path, run_host,
 };
 use hue_scheduler::{
-    AddJobOutcome, Baseline, JobOptions, JobStatus, NewJob, SchedulerStore,
+    AddJobOutcome, Baseline, JobOptions, JobStatus, NewJob, SchedulerClock, SchedulerStore,
     TargetKind as SchedulerTargetKind, TargetResult, TargetResultStatus, TargetSpec,
-    TargetWriteSpec, TerminalResult, TerminalStatus, Trigger, WriteSpec, notification_id_for_job,
+    TargetWriteSpec, TerminalResult, TerminalStatus, Trigger, WriteSpec, format_utc_ms,
+    notification_id_for_job,
 };
 use libhue::{
     BridgeEndpoint, GroupedLightResource, HueError, LightResource, LightState, RoomResource,
@@ -255,6 +259,7 @@ fn write_colored_config(dir: &TempDir, name: &str, spec: &ConfigSpec<'_>) -> Pat
     document["thinkingTextColor"] = json!("#ff0000");
     document["toolCallColor"] = json!("#0000ff");
     document["agentResponseColor"] = json!("#00ff00");
+    document["notificationColor"] = json!("#ff00ff");
     std::fs::write(&path, document.to_string()).expect("write colored config");
     path
 }
@@ -316,18 +321,14 @@ fn scheduler_store_path_for(data_root: &Path) -> PathBuf {
     data_root.join("hue-lights").join(SCHEDULER_FILE)
 }
 
-fn seed_scheduler_notification(
-    data_root: &Path,
+fn admit_scheduler_notification(
+    store: &SchedulerStore,
     created_at_ms: u64,
     completed_at_ms: u64,
     request_id: &str,
     text: &str,
     extra_metadata: Value,
 ) -> (String, String) {
-    let scheduler_path = scheduler_store_path_for(data_root);
-    std::fs::create_dir_all(scheduler_path.parent().expect("scheduler parent"))
-        .expect("scheduler dir");
-    let store = SchedulerStore::new(scheduler_path);
     let baseline = Baseline::new(BTreeMap::from([(
         "light-a".to_owned(),
         json!({"on": {"on": false}}),
@@ -366,6 +367,10 @@ fn seed_scheduler_notification(
     metadata.insert("request_id".to_owned(), json!(request_id));
     metadata.insert("status".to_owned(), json!("fired"));
     metadata.insert("completed_at_ms".to_owned(), json!(completed_at_ms));
+    metadata.insert(
+        "completed_at".to_owned(),
+        json!(format_utc_ms(completed_at_ms)),
+    );
     metadata.insert("bridge_time_zone".to_owned(), json!("UTC"));
     metadata.insert("summary".to_owned(), json!("completed in host test"));
     if let Some(extra) = extra_metadata.as_object() {
@@ -389,6 +394,28 @@ fn seed_scheduler_notification(
         })
         .expect("seed scheduler notification");
     (job_id, notification_id)
+}
+
+fn seed_scheduler_notification(
+    data_root: &Path,
+    created_at_ms: u64,
+    completed_at_ms: u64,
+    request_id: &str,
+    text: &str,
+    extra_metadata: Value,
+) -> (String, String) {
+    let scheduler_path = scheduler_store_path_for(data_root);
+    std::fs::create_dir_all(scheduler_path.parent().expect("scheduler parent"))
+        .expect("scheduler dir");
+    let store = SchedulerStore::new(scheduler_path);
+    admit_scheduler_notification(
+        &store,
+        created_at_ms,
+        completed_at_ms,
+        request_id,
+        text,
+        extra_metadata,
+    )
 }
 
 fn assert_no_secret(label: &str, text: &str, secret: &str) {
@@ -2485,6 +2512,65 @@ fn color_role_parity_maps_config_colors_and_plain_non_tty() {
 }
 
 #[test]
+fn notification_block_uses_shared_notification_color_on_tty_and_plain_output() {
+    let temp = TempDir::new("notification-color");
+    let bridge = TestBridge::start(snapshot_resources());
+    let log_path = temp.path().join("state.jsonl");
+    let data_root = temp.path().join("xdg-data");
+    seed_scheduler_notification(
+        &data_root,
+        1_000,
+        2_000,
+        "req-notify-color",
+        &format!("Colored notification token {MODEL_TOKEN} key {APP_KEY}"),
+        json!({"detail": format!("token {MODEL_TOKEN}")}),
+    );
+    let model = MockOpenAi::start(|_, _| ResponseSpec::sse(text_events("Color handled.", "stop")));
+    let config = write_colored_config(&temp, "config.json", &default_spec(model.base_url()));
+    let env = host_env(&log_path);
+    let args = host_args(&config, &bridge, None);
+    let (code, stdout, stderr) = run_capture_ttys(&args, "hello\n", &env, no_discovery, true);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("Color handled."), "{stdout}");
+    assert!(stderr.is_empty(), "{stderr}");
+    assert!(
+        stdout.contains("\x1b[38;5;201m[notification] Colored notification"),
+        "{stdout:?}"
+    );
+    assert!(
+        stdout.contains("\x1b[38;5;201m{\"id\":\"notification-"),
+        "{stdout:?}"
+    );
+    assert!(stdout.contains("\u{00b7} 1970-01-01T00:00:02.000Z\x1b[0m"), "{stdout:?}");
+    assert_no_secret("stdout", &stdout, MODEL_TOKEN);
+    assert_no_secret("stdout", &stdout, APP_KEY);
+
+    seed_scheduler_notification(
+        &data_root,
+        3_000,
+        4_000,
+        "req-notify-color-plain",
+        &format!("Colored notification token {MODEL_TOKEN} key {APP_KEY}"),
+        json!({"detail": format!("token {MODEL_TOKEN}")}),
+    );
+    let plain_model = MockOpenAi::start(|_, _| ResponseSpec::sse(text_events("Plain handled.", "stop")));
+    let plain_config = write_colored_config(
+        &temp,
+        "plain.json",
+        &default_spec(plain_model.base_url()),
+    );
+    let plain_args = host_args(&plain_config, &bridge, None);
+    let (code, stdout, stderr) = run_capture(&plain_args, "", &env, no_discovery);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("Plain handled."), "{stdout}");
+    assert!(stdout.contains("[notification] Colored notification"), "{stdout}");
+    assert!(!stdout.contains("\x1b["), "{stdout:?}");
+    assert!(stderr.is_empty(), "{stderr}");
+    assert_no_secret("stdout", &stdout, MODEL_TOKEN);
+    assert_no_secret("stdout", &stdout, APP_KEY);
+}
+
+#[test]
 fn invalid_config_color_fails_startup_with_shared_error() {
     let temp = TempDir::new("color-invalid");
     let bridge = TestBridge::start(snapshot_resources());
@@ -2840,51 +2926,65 @@ fn scheduler_notifications_drain_at_idle_acknowledge_and_redact() {
         "Second scheduled notification body.",
         json!({"detail": "plain metadata"}),
     );
-    let model = MockOpenAi::start(|index, _| match index {
-        0 => ResponseSpec::sse(text_events("First handled.", "stop")),
-        _ => ResponseSpec::sse(text_events("Second handled.", "stop")),
-    });
+    let model = MockOpenAi::start(|_, _| ResponseSpec::sse(text_events("Batch handled.", "stop")));
     let config = write_config(&temp, "config.json", &default_spec(model.base_url()));
     let env = host_env(&log_path);
     let args = host_args(&config, &bridge, None);
-    let (code, stdout, stderr) = run_capture(&args, "/quit\n", &env, no_discovery);
+    let (code, stdout, stderr) = run_capture(&args, "", &env, no_discovery);
     assert_eq!(code, 0, "{stderr}");
-    assert!(stdout.contains("First handled."), "{stdout}");
-    assert!(stdout.contains("Second handled."), "{stdout}");
-    assert_eq!(stdout.matches("First handled.").count(), 1, "{stdout}");
-    assert_eq!(stdout.matches("Second handled.").count(), 1, "{stdout}");
-    assert!(stdout.contains("turns=2"), "{stdout}");
+    assert!(stdout.contains("Batch handled."), "{stdout}");
+    assert_eq!(stdout.matches("Batch handled.").count(), 1, "{stdout}");
+    assert!(stdout.contains("turns=1"), "{stdout}");
     assert!(!stdout.contains("\x1b["), "{stdout}");
     assert!(stderr.is_empty(), "{stderr}");
     assert_no_secret("stdout", &stdout, MODEL_TOKEN);
     assert_no_secret("stdout", &stdout, APP_KEY);
-    assert_eq!(model.request_count(), 2);
-    let requests = model.requests();
-    for (index, request) in requests.iter().enumerate() {
-        let content = request
-            .messages()
-            .iter()
-            .filter_map(|message| message["content"].as_str())
-            .filter(|content| content.contains("[synthetic_event"))
-            .last()
-            .expect("synthetic event message")
-            .to_owned();
-        if index == 0 {
-            assert!(content.contains(&notification_one), "{content}");
-            assert!(content.contains(&job_one), "{content}");
-            assert!(content.contains("First scheduled notification body"), "{content}");
-            assert!(!content.contains(&notification_two), "{content}");
-        } else {
-            assert!(content.contains(&notification_two), "{content}");
-            assert!(content.contains(&job_two), "{content}");
-            assert!(content.contains("Second scheduled notification body"), "{content}");
-            assert!(!content.contains(&notification_one), "{content}");
-        }
-        let body = String::from_utf8_lossy(&request.body);
-        assert!(!body.contains(MODEL_TOKEN), "{body}");
-        assert!(!body.contains(APP_KEY), "{body}");
-        assert!(body.contains("[REDACTED]"), "{body}");
+    assert_eq!(model.request_count(), 1);
+    let request = &model.requests()[0];
+    let messages = request.messages();
+    let synthetic: Vec<String> = messages
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .filter(|content| content.contains("[synthetic_event"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(synthetic.len(), 2, "{synthetic:?}");
+    assert!(synthetic[0].contains(&notification_one), "{synthetic:?}");
+    assert!(synthetic[0].contains(&job_one), "{synthetic:?}");
+    assert!(synthetic[0].contains("First scheduled notification body"), "{synthetic:?}");
+    assert!(!synthetic[0].contains(&notification_two), "{synthetic:?}");
+    assert!(synthetic[1].contains(&notification_two), "{synthetic:?}");
+    assert!(synthetic[1].contains(&job_two), "{synthetic:?}");
+    assert!(synthetic[1].contains("Second scheduled notification body"), "{synthetic:?}");
+    assert!(!synthetic[1].contains(&notification_one), "{synthetic:?}");
+    let first_banner = stdout
+        .find("[notification] First scheduled notification body")
+        .expect("first banner");
+    let second_banner = stdout
+        .find("[notification] Second scheduled notification body")
+        .expect("second banner");
+    assert!(first_banner < second_banner, "{stdout}");
+    assert!(stdout.contains("\u{00b7} 1970-01-01T00:00:02.000Z"), "{stdout}");
+    assert!(stdout.contains("\u{00b7} 1970-01-01T00:00:04.000Z"), "{stdout}");
+    let frame_lines: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.starts_with("{\"id\":\"notification-"))
+        .collect();
+    assert_eq!(frame_lines.len(), 2, "{stdout}");
+    for line in &frame_lines {
+        let frame: Value = serde_json::from_str(line).expect("notification frame JSON");
+        assert_eq!(frame["source"], json!("hue-scheduler"));
+        assert_eq!(frame["kind"], json!("scheduled_job_terminal"));
+        assert!(frame["metadata"]["completed_at"].is_string(), "{line}");
+        assert!(!line.contains(MODEL_TOKEN), "{line}");
+        assert!(!line.contains(APP_KEY), "{line}");
     }
+    assert!(frame_lines[0].contains(&notification_one), "{:?}", frame_lines);
+    assert!(frame_lines[1].contains(&notification_two), "{:?}", frame_lines);
+    let body = String::from_utf8_lossy(&request.body);
+    assert!(!body.contains(MODEL_TOKEN), "{body}");
+    assert!(!body.contains(APP_KEY), "{body}");
+    assert!(body.contains("[REDACTED]"), "{body}");
     let data = SchedulerStore::new(scheduler_store_path_for(&data_root))
         .load()
         .expect("load scheduler store");
@@ -2960,7 +3060,7 @@ fn failed_scheduler_notification_turn_stays_pending_for_retry() {
     );
     let env = host_env(&log_path);
     let args = host_args(&failed_config, &bridge, None);
-    let (code, stdout, stderr) = run_capture(&args, "/quit\n", &env, no_discovery);
+    let (code, stdout, stderr) = run_capture(&args, "", &env, no_discovery);
     assert_eq!(code, 0, "{stderr}");
     assert!(stderr.contains("HTTP 500"), "{stderr}");
     assert_no_secret("stderr", &stderr, MODEL_TOKEN);
@@ -2990,7 +3090,7 @@ fn failed_scheduler_notification_turn_stays_pending_for_retry() {
         &default_spec(retry_model.base_url()),
     );
     let retry_args = host_args(&retry_config, &bridge, None);
-    let (code, stdout, stderr) = run_capture(&retry_args, "/quit\n", &env, no_discovery);
+    let (code, stdout, stderr) = run_capture(&retry_args, "", &env, no_discovery);
     assert_eq!(code, 0, "{stderr}");
     assert!(stdout.contains("Recovered notice."), "{stdout}");
     assert_eq!(stdout.matches("Recovered notice.").count(), 1, "{stdout}");
@@ -3038,7 +3138,7 @@ fn scheduler_notification_turn_can_call_tools() {
     let config = write_config(&temp, "config.json", &default_spec(model.base_url()));
     let env = host_env(&log_path);
     let args = host_args(&config, &bridge, None);
-    let (code, stdout, stderr) = run_capture(&args, "/quit\n", &env, no_discovery);
+    let (code, stdout, stderr) = run_capture(&args, "", &env, no_discovery);
     assert_eq!(code, 0, "{stderr}");
     assert!(stdout.contains("Called build info."), "{stdout}");
     assert!(stderr.is_empty(), "{stderr}");
@@ -3060,6 +3160,80 @@ fn scheduler_notification_turn_can_call_tools() {
         .find(|notification| notification.notification_id() == notification_id)
         .expect("notification");
     assert!(notification.is_delivered());
+}
+
+#[test]
+fn failed_acknowledgement_surfaces_through_libharness_without_losing_pending_notification() {
+    let temp = TempDir::new("scheduler-notify-ack-failure");
+    let bridge = TestBridge::start(snapshot_resources());
+    let log_path = temp.path().join("state.jsonl");
+    let data_root = temp.path().join("xdg-data");
+    let (_job_id, notification_id) = seed_scheduler_notification(
+        &data_root,
+        1_000,
+        2_000,
+        "req-notify-ack-failure",
+        "Ack failure notification.",
+        json!({}),
+    );
+    let scheduler_path = scheduler_store_path_for(&data_root);
+    let lock_path = SchedulerStore::new(&scheduler_path).store_lock_path();
+    let lock_thread: Arc<Mutex<Option<thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+    let lock_thread_for_handler = Arc::clone(&lock_thread);
+    let model = MockOpenAi::start(move |_, _| {
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("open scheduler lock");
+        assert_eq!(
+            unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(3_000));
+            unsafe {
+                libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
+            }
+            drop(lock_file);
+        });
+        *lock_thread_for_handler
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+        ResponseSpec::sse(text_events("Step succeeded.", "stop"))
+    });
+    let config = write_config(&temp, "config.json", &default_spec(model.base_url()));
+    let env = host_env(&log_path);
+    let args = host_args(&config, &bridge, None);
+    let (code, stdout, stderr) = run_capture(&args, "", &env, no_discovery);
+    if let Some(handle) = lock_thread
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+    {
+        handle.join().expect("join lock thread");
+    }
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stdout.contains("Step succeeded."), "{stdout}");
+    assert!(stderr.contains("hue-harness:"), "{stderr}");
+    assert!(stderr.contains("acknowledge"), "{stderr}");
+    assert!(
+        stderr.contains("external message acknowledge callback returned 1"),
+        "{stderr}"
+    );
+    assert_no_secret("stderr", &stderr, MODEL_TOKEN);
+    assert_no_secret("stderr", &stderr, APP_KEY);
+    assert_eq!(model.request_count(), 1);
+    let data = SchedulerStore::new(&scheduler_path)
+        .load()
+        .expect("load scheduler store");
+    let notification = data
+        .notifications()
+        .iter()
+        .find(|notification| notification.notification_id() == notification_id)
+        .expect("pending notification");
+    assert!(!notification.is_delivered());
 }
 
 #[test]
@@ -3100,4 +3274,135 @@ fn startup_failure_does_not_acknowledge_scheduler_notification() {
         .find(|notification| notification.notification_id() == notification_id)
         .expect("pending notification");
     assert!(!notification.is_delivered());
+}
+
+struct InboxClock(u64);
+
+impl SchedulerClock for InboxClock {
+    fn now_ms(&self) -> u64 {
+        self.0
+    }
+}
+
+fn read_wake_byte(fd: i32) -> Option<u8> {
+    let mut byte = [0u8; 1];
+    let read = unsafe { libc::read(fd, byte.as_mut_ptr().cast(), 1) };
+    (read == 1).then_some(byte[0])
+}
+
+#[test]
+fn scheduler_inbox_batches_oldest_first_once_until_acknowledged() {
+    let temp = TempDir::new("inbox-batch");
+    let data_root = temp.path().join("xdg-data");
+    let (_, second) = seed_scheduler_notification(
+        &data_root,
+        5_000,
+        6_000,
+        "req-inbox-2",
+        "Second notification.",
+        json!({}),
+    );
+    let (_, first) = seed_scheduler_notification(
+        &data_root,
+        1_000,
+        2_000,
+        "req-inbox-1",
+        "First notification.",
+        json!({}),
+    );
+    let store = SchedulerStore::new(scheduler_store_path_for(&data_root));
+    let inbox = SchedulerInbox::new(store.clone(), Arc::new(InboxClock(10_000)));
+    let batch = inbox.pending_batch().expect("pending batch");
+    let ids: Vec<&str> = batch
+        .iter()
+        .map(|notification| notification.notification_id())
+        .collect();
+    assert_eq!(ids, vec![first.as_str(), second.as_str()]);
+    let one = inbox
+        .next_pending()
+        .expect("next pending")
+        .expect("first pending");
+    assert_eq!(one.notification_id(), first);
+    let two = inbox
+        .next_pending()
+        .expect("next pending")
+        .expect("second pending");
+    assert_eq!(two.notification_id(), second);
+    assert!(inbox.next_pending().expect("next pending").is_none());
+    assert!(inbox.next_pending().expect("next pending").is_none());
+    let error = inbox
+        .acknowledge("notification-missing")
+        .expect_err("missing notification acknowledgement must fail");
+    assert!(error.to_string().contains("notification-missing"), "{error}");
+    assert!(inbox.next_pending().expect("next pending").is_none());
+    assert_eq!(inbox.pending_batch().expect("pending batch").len(), 2);
+    inbox.acknowledge(&first).expect("acknowledge first");
+    let data = store.load().expect("load store");
+    let first_record = data
+        .notifications()
+        .iter()
+        .find(|notification| notification.notification_id() == first)
+        .expect("first notification");
+    assert!(first_record.is_delivered());
+    let second_record = data
+        .notifications()
+        .iter()
+        .find(|notification| notification.notification_id() == second)
+        .expect("second notification");
+    assert!(!second_record.is_delivered());
+    assert_eq!(first_record.delivered_at_ms(), Some(10_000));
+    assert!(inbox.next_pending().expect("next pending").is_none());
+    let remaining = inbox.pending_batch().expect("pending batch");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].notification_id(), second);
+    inbox.clear_injected();
+    let again = inbox
+        .next_pending()
+        .expect("next pending")
+        .expect("redelivered after clear");
+    assert_eq!(again.notification_id(), second);
+    inbox.acknowledge(&second).expect("acknowledge second");
+    assert!(inbox.pending_batch().expect("pending batch").is_empty());
+    assert!(inbox.next_pending().expect("next pending").is_none());
+}
+
+#[test]
+fn scheduler_inbox_refreshes_hint_and_wake_fd_for_new_admissions_and_ack() {
+    let temp = TempDir::new("inbox-wake");
+    let data_root = temp.path().join("xdg-data");
+    let scheduler_path = scheduler_store_path_for(&data_root);
+    std::fs::create_dir_all(scheduler_path.parent().expect("scheduler parent"))
+        .expect("scheduler dir");
+    let store = SchedulerStore::new(&scheduler_path);
+    let inbox = SchedulerInbox::new(store.clone(), Arc::new(InboxClock(10_000)));
+    assert!(store.load().expect("initial load").notifications().is_empty());
+    assert!(!store.has_pending_notifications_hint());
+    let mut fds = [-1_i32; 2];
+    assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK) }, 0);
+    store.set_notification_wake_fd(fds[1]);
+    assert!(read_wake_byte(fds[0]).is_none());
+    let (_job_id, notification_id) = admit_scheduler_notification(
+        &store,
+        1_000,
+        2_000,
+        "req-inbox-wake",
+        "Wake notification.",
+        json!({}),
+    );
+    assert!(store.has_pending_notifications_hint());
+    assert_eq!(read_wake_byte(fds[0]), Some(1));
+    let claimed = inbox
+        .next_pending()
+        .expect("next pending")
+        .expect("pending notification");
+    assert_eq!(claimed.notification_id(), notification_id);
+    while read_wake_byte(fds[0]).is_some() {}
+    inbox.acknowledge(&notification_id).expect("acknowledge");
+    assert!(!store.has_pending_notifications_hint());
+    assert!(read_wake_byte(fds[0]).is_none());
+    store.clear_notification_wake_fd();
+    unsafe {
+        let _ = libc::close(fds[0]);
+        let _ = libc::close(fds[1]);
+    }
 }

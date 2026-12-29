@@ -133,6 +133,18 @@ rust_test(
     ],
 )
 
+rust_test(
+    name = "notifications_test",
+    srcs = ["src/host/notifications.rs"],
+    crate_name = "notifications_test",
+    crate_root = "src/host/notifications.rs",
+    edition = "2024",
+    deps = [
+        "//core/scheduler:scheduler",
+        "//third_party/serde_json:serde_json",
+    ],
+)
+
 rust_library(
     name = "hue_harness_host",
     srcs = [
@@ -200,6 +212,7 @@ rust_test(
         "//core/libhue:libhue",
         "//core/scheduler:scheduler",
         "//core/tools:tools",
+        "//third_party/libc:libc",
         "//third_party/ring:ring",
         "//third_party/rustls:rustls",
         "//third_party/serde_json:serde_json",

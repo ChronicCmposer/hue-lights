@@ -37,11 +37,13 @@ Known fields, defaults, and validation:
 | `thinkingTextColor` | no | `#b0b0b0` | Shared reasoning section color as `#RRGGBB` |
 | `toolCallColor` | no | `#ffffff` | Shared tool call/result color as `#RRGGBB` |
 | `agentResponseColor` | no | `#ffffff` | Shared agent response color as `#RRGGBB` |
+| `notificationColor` | no | `#ffffff` | Shared scheduler notification block color as `#RRGGBB` |
 
-All four color fields are part of the shared `CommonConfig` schema, accept
+All five color fields are part of the shared `CommonConfig` schema, accept
 case-insensitive `#RRGGBB` values, and fail validation with a field-specific
 error that never echoes the input. They map to the prompt/text, thinking,
-tool-call, and agent-response ANSI roles when color output is enabled.
+tool-call, agent-response, and notification ANSI roles when color output is
+enabled.
 
 Unknown fields, wrong types, and invalid values fail config loading. With
 `bootstrap = 1`, a missing config on an interactive TTY prompts for the optional
@@ -423,32 +425,55 @@ notification keeps its `delivered_at_ms` record for history and is never sent
 again.
 
 The host registers the `libharness` external-message callbacks only after
-`Harness::start` succeeds. In interactive REPL mode, `libharness` polls the
-oldest pending notification at idle boundaries (before a prompt and during the
-shared input waits), never during an active model turn and never in one-shot
-mode. Each notification becomes one synthetic event turn, not a normal user
-instruction, labelled `[synthetic_event origin="external"
+`Harness::start` succeeds and only for interactive REPL mode (TTY editor and
+non-TTY stdin); one-shot mode never polls, displays, injects, or acknowledges
+notifications. At the top of each agent step boundary, before context
+projection and the next model request, `libharness` calls the external-message
+callback repeatedly. The host returns every pending scheduler notification in
+oldest-first order, each at most once per process until acknowledged, and the
+shared session promotes the whole batch into the active turn with `steer`
+semantics: every notification stays its own synthetic message, not a normal
+user instruction, labelled `[synthetic_event origin="external"
 source="hue-scheduler" kind="scheduled_job_terminal" id="..."
-metadata={...}]` with the notification text and host metadata. The frame
-carries the job ID, request ID, status, trigger and anchor details, created,
-scheduled, and completed UTC instants, bridge time zone, per-target result
-summaries, skipped and drift details, diagnostics, and a `result_ref` pointing
-to the scheduler store file, job ID, and notification ID. `hue_list_scheduled`
-and its detail view continue to show terminal jobs while notifications drain.
+metadata={...}]` with the redacted notification text and host metadata, so the
+next model step sees the batch in one request. A pending user prompt and
+pending notifications at an idle boundary share the same model step.
 
-When the shared scheduler store hint reports no pending notification, the idle
-poll returns without reading the store file. The host also registers the
+Before the model step that includes a notification, `libharness` prints one
+two-line block per notification oldest-first: the banner
+`[notification] <redacted frame text> · <completed_at UTC>` and the compact
+full synthetic frame JSON on the next line. The whole block uses
+`notificationColor` when ANSI output is enabled and stays unstyled on plain
+non-TTY output. The frame carries the job ID, request ID, status, trigger and
+anchor details, created, scheduled, and completed UTC instants, bridge time
+zone, per-target result summaries, skipped and drift details, diagnostics, and
+a `result_ref` pointing to the scheduler store file, job ID, and notification
+ID. `hue_list_scheduled` and its detail view continue to show terminal jobs
+while notifications drain. Frame text and metadata, including the banner
+`text` and `completed_at` fields, are redacted for the configured model
+`apiToken` and Hue application key before entering model history or display.
+
+When the shared scheduler store hint reports no pending notification, the
+callback returns without reading the store file. The host also registers the
 `libharness` external-message wake callback: the session passes a nonblocking
 wake-pipe write descriptor, the host records it in the scheduler store, and a
 store write that leaves a pending notification writes one byte so the shared
-input wait blocks on the descriptor instead of timing out every 100 ms. The
-host closes the descriptor and clears it from the store when the session ends.
-The host acknowledges a notification only after the synthetic turn succeeds.
-A failed or cancelled turn leaves `delivered_at_ms` unset so the same
-notification stays pending for retry on a later idle turn or restart. Frame
-text and metadata are redacted for the configured model `apiToken` and Hue
-application key before entering model history or display. Notification poll,
-frame, and acknowledgement errors are reported as redacted
+input wait blocks on the descriptor instead of timing out every 100 ms. Newly
+admitted notices refresh the pending hint and wake the descriptor. The host
+closes the descriptor and clears it from the store when the session ends.
+
+The host tracks injected notification IDs in memory and acknowledges each
+batch ID independently through the acknowledgement callback, updating the
+scheduler store only for the acknowledged ID and clearing its injected
+tracking on success. A notification batch is acknowledged only after the model
+step that first includes its messages completes successfully. A failed or
+cancelled step leaves `delivered_at_ms` unset so the notification stays
+pending; its injected synthetic messages stay in history without re-injection,
+polling continues, and the next successful model step acknowledges them.
+Injected tracking is also cleared when the session notification state is torn
+down. A failed or partially failed acknowledgement surfaces through the
+existing `libharness` error path without losing pending notifications.
+Notification poll, frame, and acknowledgement errors are reported as redacted
 `hue-harness: ...` stderr lines and do not acknowledge the pending item.
 
 ## Host command-line interface

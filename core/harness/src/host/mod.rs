@@ -70,6 +70,7 @@ struct NotificationState {
 
 impl Drop for NotificationState {
     fn drop(&mut self) {
+        self.inbox.clear_injected();
         let fd = self.wake_fd.swap(-1, Ordering::AcqRel);
         self.inbox.store().clear_notification_wake_fd();
         if fd >= 0 {
@@ -275,7 +276,7 @@ unsafe extern "C" fn external_message_next_callback(user_data: *mut c_void) -> *
         if !state.inbox.store().has_pending_notifications_hint() {
             return ptr::null();
         }
-        let notification = match state.inbox.oldest_pending() {
+        let notification = match state.inbox.next_pending() {
             Ok(Some(notification)) => notification,
             Ok(None) => return ptr::null(),
             Err(error) => {
