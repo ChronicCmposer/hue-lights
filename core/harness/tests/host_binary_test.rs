@@ -59,6 +59,60 @@ fn assert_model_tool_definitions(tools: &[Value]) {
     for name in NEW_SCHEDULING_TOOL_NAMES {
         find(name);
     }
+    for name in [
+        "hue_create_group",
+        "hue_update_group",
+        "hue_delete_group",
+        "hue_set_group_members",
+    ] {
+        find(name);
+    }
+    assert_eq!(
+        find("hue_create_group")["function"]["description"],
+        json!("Create a Hue room or zone with metadata (name and archetype required, optional appdata and image) and optional initial members; rooms accept lights and devices and zones accept lights only; confirms the new group through events or a live read.")
+    );
+    assert_eq!(
+        find("hue_update_group")["function"]["description"],
+        json!("Update metadata on a Hue room or zone selected by id or name; metadata is required and sets at least one of name, archetype, appdata, or image; children are never changed.")
+    );
+    assert_eq!(
+        find("hue_delete_group")["function"]["description"],
+        json!("Delete a Hue room or zone selected by id or name and confirm the removal through events or a live read; scenes, smart scenes, or behavior instances referencing the group require force true; deleting a non-empty group detaches its members and reports them.")
+    );
+    assert_eq!(
+        find("hue_set_group_members")["function"]["description"],
+        json!("Add or remove members on one or more Hue rooms or zones selected by id or name; rooms accept lights and devices and zones accept lights only, room lights map to their owning device, allow_empty and allow_room_reassign default to false, and targets whose membership already matches return unchanged/no_change without a write; confirms each write through events or a live read.")
+    );
+    let create_parameters = &find("hue_create_group")["function"]["parameters"];
+    assert_eq!(create_parameters["additionalProperties"], json!(false));
+    assert_eq!(create_parameters["required"], json!(["kind", "metadata"]));
+    assert_eq!(
+        create_parameters["properties"]["kind"]["enum"],
+        json!(["room", "zone"])
+    );
+    assert_eq!(
+        create_parameters["properties"]["metadata"]["required"],
+        json!(["name", "archetype"])
+    );
+    let update_parameters = &find("hue_update_group")["function"]["parameters"];
+    assert_eq!(update_parameters["additionalProperties"], json!(false));
+    assert_eq!(update_parameters["required"], json!(["group", "metadata"]));
+    assert_eq!(
+        update_parameters["properties"]["metadata"]["minProperties"],
+        json!(1)
+    );
+    let delete_parameters = &find("hue_delete_group")["function"]["parameters"];
+    assert_eq!(delete_parameters["required"], json!(["group"]));
+    assert_eq!(
+        delete_parameters["properties"]["force"]["type"],
+        json!("boolean")
+    );
+    let members_parameters = &find("hue_set_group_members")["function"]["parameters"];
+    assert_eq!(members_parameters["required"], json!(["targets"]));
+    let targets = &members_parameters["properties"]["targets"];
+    assert_eq!(targets["minItems"], json!(1));
+    assert_eq!(targets["maxItems"], json!(32));
+    assert_eq!(targets["items"]["required"], json!(["group"]));
     assert_eq!(
         find("hue_list_smart_scenes")["function"]["description"],
         json!("List Hue smart scenes as compact rows (id, name, group_id, state, transition_duration, active_timeslot); set detail true for full smart scene resources including week_timeslots; optional ids filter; fresh/max_age_ms force or bound a live read.")

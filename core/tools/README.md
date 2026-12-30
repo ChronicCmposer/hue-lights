@@ -517,6 +517,12 @@ callback.
   than the returned rows.
 - The host-side cache treats an incoming empty object `{}` in an update event as
   absent, matching `null`; see `core/harness/README.md` for the merge rules.
+- Room and zone `children` writes replace the full member list and the bridge
+  exposes no conditional write; membership uses a live pre-read and reports a
+  concurrent clobber as an unverified result with diagnostics rather than
+  rolling back. Emptying a group removes its `grouped_light` service, room
+  children accept `device` references only, zone children accept `light`
+  references only, and deleting a zone cascades to scenes referencing it.
 
 ## Verification
 

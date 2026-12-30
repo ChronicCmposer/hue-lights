@@ -105,6 +105,60 @@ fn assert_model_tool_definitions(tools: &[Value]) {
     for name in NEW_SCHEDULING_TOOL_NAMES {
         find(name);
     }
+    for name in [
+        "hue_create_group",
+        "hue_update_group",
+        "hue_delete_group",
+        "hue_set_group_members",
+    ] {
+        find(name);
+    }
+    assert_eq!(
+        find("hue_create_group")["function"]["description"],
+        json!("Create a Hue room or zone with metadata (name and archetype required, optional appdata and image) and optional initial members; rooms accept lights and devices and zones accept lights only; confirms the new group through events or a live read.")
+    );
+    assert_eq!(
+        find("hue_update_group")["function"]["description"],
+        json!("Update metadata on a Hue room or zone selected by id or name; metadata is required and sets at least one of name, archetype, appdata, or image; children are never changed.")
+    );
+    assert_eq!(
+        find("hue_delete_group")["function"]["description"],
+        json!("Delete a Hue room or zone selected by id or name and confirm the removal through events or a live read; scenes, smart scenes, or behavior instances referencing the group require force true; deleting a non-empty group detaches its members and reports them.")
+    );
+    assert_eq!(
+        find("hue_set_group_members")["function"]["description"],
+        json!("Add or remove members on one or more Hue rooms or zones selected by id or name; rooms accept lights and devices and zones accept lights only, room lights map to their owning device, allow_empty and allow_room_reassign default to false, and targets whose membership already matches return unchanged/no_change without a write; confirms each write through events or a live read.")
+    );
+    let create_parameters = &find("hue_create_group")["function"]["parameters"];
+    assert_eq!(create_parameters["additionalProperties"], json!(false));
+    assert_eq!(create_parameters["required"], json!(["kind", "metadata"]));
+    assert_eq!(
+        create_parameters["properties"]["kind"]["enum"],
+        json!(["room", "zone"])
+    );
+    assert_eq!(
+        create_parameters["properties"]["metadata"]["required"],
+        json!(["name", "archetype"])
+    );
+    let update_parameters = &find("hue_update_group")["function"]["parameters"];
+    assert_eq!(update_parameters["additionalProperties"], json!(false));
+    assert_eq!(update_parameters["required"], json!(["group", "metadata"]));
+    assert_eq!(
+        update_parameters["properties"]["metadata"]["minProperties"],
+        json!(1)
+    );
+    let delete_parameters = &find("hue_delete_group")["function"]["parameters"];
+    assert_eq!(delete_parameters["required"], json!(["group"]));
+    assert_eq!(
+        delete_parameters["properties"]["force"]["type"],
+        json!("boolean")
+    );
+    let members_parameters = &find("hue_set_group_members")["function"]["parameters"];
+    assert_eq!(members_parameters["required"], json!(["targets"]));
+    let targets = &members_parameters["properties"]["targets"];
+    assert_eq!(targets["minItems"], json!(1));
+    assert_eq!(targets["maxItems"], json!(32));
+    assert_eq!(targets["items"]["required"], json!(["group"]));
     assert_eq!(
         find("hue_list_smart_scenes")["function"]["description"],
         json!("List Hue smart scenes as compact rows (id, name, group_id, state, transition_duration, active_timeslot); set detail true for full smart scene resources including week_timeslots; optional ids filter; fresh/max_age_ms force or bound a live read.")
@@ -2014,6 +2068,88 @@ fn one_shot_tool_roundtrip_uses_real_hue_tools() {
     assert_eq!(metric["outcome"], json!("ok"));
     assert_no_secret("tool metrics", &metrics_contents, MODEL_TOKEN);
     assert_no_secret("tool metrics", &metrics_contents, APP_KEY);
+}
+
+#[test]
+fn one_shot_group_tools_reject_invalid_arguments_without_bridge_writes() {
+    let temp = TempDir::new("group-validation");
+    let bridge = TestBridge::start(snapshot_resources());
+    let log_path = temp.path().join("state.jsonl");
+    let model = MockOpenAi::start(|index, _| match index {
+        0 => ResponseSpec::sse(tool_call_events(&[
+            (
+                "call_create",
+                "hue_create_group",
+                r#"{"kind":"zone","metadata":{"name":"Bad","archetype":"not_a_room"}}"#,
+            ),
+            (
+                "call_update",
+                "hue_update_group",
+                r#"{"group":{"id":"room-living"},"metadata":{}}"#,
+            ),
+            (
+                "call_delete",
+                "hue_delete_group",
+                r#"{"group":{"id":"room-living"},"unexpected":true}"#,
+            ),
+            (
+                "call_members",
+                "hue_set_group_members",
+                r#"{"targets":[]}"#,
+            ),
+        ])),
+        _ => ResponseSpec::sse(text_events("Rejected group arguments.", "stop")),
+    });
+    let config = write_config(&temp, "config.json", &default_spec(model.base_url()));
+    let env = host_env(&log_path);
+    let args = host_args(&config, &bridge, Some("Check group arguments"));
+    let (code, stdout, stderr) = run_capture(&args, "", &env, no_discovery);
+    assert_eq!(code, 0, "host failed: {stderr}");
+    assert!(stdout.contains("Rejected group arguments."), "{stdout}");
+    assert!(stdout.contains("[hue_create_group]"), "{stdout}");
+    assert!(stdout.contains("[hue_update_group]"), "{stdout}");
+    assert!(stdout.contains("[hue_delete_group]"), "{stdout}");
+    assert!(stdout.contains("[hue_set_group_members]"), "{stdout}");
+    assert!(stderr.is_empty(), "{stderr}");
+    assert_no_secret("stdout", &stdout, MODEL_TOKEN);
+    assert_no_secret("stdout", &stdout, APP_KEY);
+    assert_no_secret("stderr", &stderr, MODEL_TOKEN);
+    assert_no_secret("stderr", &stderr, APP_KEY);
+
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    let results: Vec<Value> = requests[1]
+        .messages()
+        .into_iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| {
+            serde_json::from_str::<Value>(
+                message["content"].as_str().expect("tool content"),
+            )
+            .expect("tool envelope JSON")
+        })
+        .collect();
+    assert_eq!(results.len(), 4);
+    for result in &results {
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(result["error"]["category"], "validation", "{result}");
+        assert!(
+            result["error"]["message"]
+                .as_str()
+                .is_some_and(|message| !message.is_empty()),
+            "{result}"
+        );
+    }
+    assert_eq!(bridge.state.count_requests("POST", "/clip/v2/resource/room"), 0);
+    assert_eq!(bridge.state.count_requests("POST", "/clip/v2/resource/zone"), 0);
+    assert_eq!(
+        bridge.state.count_requests("PUT", "/clip/v2/resource/room/room-living"),
+        0
+    );
+    assert_eq!(
+        bridge.state.count_requests("DELETE", "/clip/v2/resource/room/room-living"),
+        0
+    );
 }
 
 #[test]

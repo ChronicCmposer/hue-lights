@@ -63,6 +63,60 @@ fn assert_model_tool_definitions(tools: &[Value]) {
     for name in NEW_SCHEDULING_TOOL_NAMES {
         find(name);
     }
+    for name in [
+        "hue_create_group",
+        "hue_update_group",
+        "hue_delete_group",
+        "hue_set_group_members",
+    ] {
+        find(name);
+    }
+    assert_eq!(
+        find("hue_create_group")["function"]["description"],
+        json!("Create a Hue room or zone with metadata (name and archetype required, optional appdata and image) and optional initial members; rooms accept lights and devices and zones accept lights only; confirms the new group through events or a live read.")
+    );
+    assert_eq!(
+        find("hue_update_group")["function"]["description"],
+        json!("Update metadata on a Hue room or zone selected by id or name; metadata is required and sets at least one of name, archetype, appdata, or image; children are never changed.")
+    );
+    assert_eq!(
+        find("hue_delete_group")["function"]["description"],
+        json!("Delete a Hue room or zone selected by id or name and confirm the removal through events or a live read; scenes, smart scenes, or behavior instances referencing the group require force true; deleting a non-empty group detaches its members and reports them.")
+    );
+    assert_eq!(
+        find("hue_set_group_members")["function"]["description"],
+        json!("Add or remove members on one or more Hue rooms or zones selected by id or name; rooms accept lights and devices and zones accept lights only, room lights map to their owning device, allow_empty and allow_room_reassign default to false, and targets whose membership already matches return unchanged/no_change without a write; confirms each write through events or a live read.")
+    );
+    let create_parameters = &find("hue_create_group")["function"]["parameters"];
+    assert_eq!(create_parameters["additionalProperties"], json!(false));
+    assert_eq!(create_parameters["required"], json!(["kind", "metadata"]));
+    assert_eq!(
+        create_parameters["properties"]["kind"]["enum"],
+        json!(["room", "zone"])
+    );
+    assert_eq!(
+        create_parameters["properties"]["metadata"]["required"],
+        json!(["name", "archetype"])
+    );
+    let update_parameters = &find("hue_update_group")["function"]["parameters"];
+    assert_eq!(update_parameters["additionalProperties"], json!(false));
+    assert_eq!(update_parameters["required"], json!(["group", "metadata"]));
+    assert_eq!(
+        update_parameters["properties"]["metadata"]["minProperties"],
+        json!(1)
+    );
+    let delete_parameters = &find("hue_delete_group")["function"]["parameters"];
+    assert_eq!(delete_parameters["required"], json!(["group"]));
+    assert_eq!(
+        delete_parameters["properties"]["force"]["type"],
+        json!("boolean")
+    );
+    let members_parameters = &find("hue_set_group_members")["function"]["parameters"];
+    assert_eq!(members_parameters["required"], json!(["targets"]));
+    let targets = &members_parameters["properties"]["targets"];
+    assert_eq!(targets["minItems"], json!(1));
+    assert_eq!(targets["maxItems"], json!(32));
+    assert_eq!(targets["items"]["required"], json!(["group"]));
     assert_eq!(
         find("hue_list_smart_scenes")["function"]["description"],
         json!("List Hue smart scenes as compact rows (id, name, group_id, state, transition_duration, active_timeslot); set detail true for full smart scene resources including week_timeslots; optional ids filter; fresh/max_age_ms force or bound a live read.")
@@ -189,6 +243,10 @@ fn wait_for_log_contains(path: &Path, needle: &str, timeout: Duration) {
 }
 
 fn write_config(dir: &TempDir, base_url: &str) -> PathBuf {
+    write_config_with_rounds(dir, base_url, 6)
+}
+
+fn write_config_with_rounds(dir: &TempDir, base_url: &str, max_tool_rounds: u64) -> PathBuf {
     let path = dir.path().join("config.json");
     let document = json!({
         "apiToken": MODEL_TOKEN,
@@ -199,7 +257,7 @@ fn write_config(dir: &TempDir, base_url: &str) -> PathBuf {
         "reservedOutputTokens": 1000,
         "safetyMarginTokens": 64,
         "maxToolOutputBytes": 16384,
-        "maxToolRounds": 6
+        "maxToolRounds": max_tool_rounds
     });
     std::fs::write(&path, document.to_string()).expect("write config");
     path
@@ -842,6 +900,19 @@ impl BridgeState {
         resources.push(resource);
     }
 
+    fn remove_resource(&self, kind: &str, id: &str) -> bool {
+        let mut resources = self
+            .resources
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = resources.len();
+        resources.retain(|existing| {
+            !(existing.get("id").and_then(Value::as_str) == Some(id)
+                && existing.get("type").and_then(Value::as_str) == Some(kind))
+        });
+        resources.len() != before
+    }
+
     fn requests(&self) -> Vec<RecordedRequest> {
         self.requests
             .lock()
@@ -870,17 +941,29 @@ impl BridgeState {
             .clone()
     }
 
-    fn emit_update(&self, event_id: &str, resources: Vec<Value>) {
+    fn emit_event(&self, operation: &str, event_id: &str, resources: Vec<Value>) {
         let payload = serde_json::to_string(&json!([{
             "id": event_id,
             "creationtime": "2026-12-27T00:00:00Z",
-            "type": "update",
+            "type": operation,
             "data": resources
         }]))
         .expect("payload");
         let _ = self.events.send(StreamMessage::Data(format!(
             "id: {event_id}\ndata: {payload}\n\n"
         )));
+    }
+
+    fn emit_update(&self, event_id: &str, resources: Vec<Value>) {
+        self.emit_event("update", event_id, resources);
+    }
+
+    fn emit_add(&self, event_id: &str, resources: Vec<Value>) {
+        self.emit_event("add", event_id, resources);
+    }
+
+    fn emit_delete(&self, event_id: &str, resources: Vec<Value>) {
+        self.emit_event("delete", event_id, resources);
     }
 
     fn stream_connects(&self) -> usize {
@@ -1183,7 +1266,8 @@ async fn serve_connection(
                 || path.starts_with("/clip/v2/resource/scene/")
                 || path.starts_with("/clip/v2/resource/room/")
                 || path.starts_with("/clip/v2/resource/zone/")
-                || path.starts_with("/clip/v2/resource/grouped_light/") =>
+                || path.starts_with("/clip/v2/resource/grouped_light/")
+                || path.starts_with("/clip/v2/resource/zigbee_device_discovery/") =>
         {
             let mut segments = path.rsplit('/');
             let id = segments.next().unwrap_or_default();
@@ -1196,6 +1280,28 @@ async fn serve_connection(
         ("PUT", path)
             if path.starts_with("/clip/v2/resource/light/")
                 || path.starts_with("/clip/v2/resource/grouped_light/") =>
+        {
+            if put_fails() {
+                (400, "{\"errors\":[{\"description\":\"rejected\"}],\"data\":[]}".to_owned())
+            } else {
+                let mut segments = path.rsplit('/');
+                let id = segments.next().unwrap_or_default();
+                let kind = segments.next().unwrap_or_default();
+                let patch: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                if state.apply_state(kind, id, &patch) {
+                    if let Some(resource) = state.resource_by_type_and_id(kind, id) {
+                        state.emit_update(&format!("evt-put-{id}"), vec![resource]);
+                    }
+                    let identifier = json!({"rid": id, "rtype": kind});
+                    (200, BridgeState::envelope(vec![identifier]))
+                } else {
+                    (404, BridgeState::envelope(Vec::new()))
+                }
+            }
+        }
+        ("PUT", path)
+            if path.starts_with("/clip/v2/resource/room/")
+                || path.starts_with("/clip/v2/resource/zone/") =>
         {
             if put_fails() {
                 (400, "{\"errors\":[{\"description\":\"rejected\"}],\"data\":[]}".to_owned())
@@ -1229,6 +1335,58 @@ async fn serve_connection(
                     .push((id.clone(), recall));
                 let identifier = json!({"rid": id, "rtype": "scene"});
                 (200, BridgeState::envelope(vec![identifier]))
+            }
+        }
+        ("POST", path)
+            if path == "/clip/v2/resource/room" || path == "/clip/v2/resource/zone" =>
+        {
+            if put_fails() {
+                (400, "{\"errors\":[{\"description\":\"rejected\"}],\"data\":[]}".to_owned())
+            } else {
+                let (kind, id) = if path == "/clip/v2/resource/room" {
+                    ("room", "room-new")
+                } else {
+                    ("zone", "zone-new")
+                };
+                let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let resource = json!({
+                    "id": id,
+                    "type": kind,
+                    "id_v1": "/groups/new",
+                    "children": request.get("children").cloned().unwrap_or_else(|| json!([])),
+                    "services": [],
+                    "metadata": request.get("metadata").cloned().unwrap_or_else(|| json!({}))
+                });
+                state.add_resource(resource.clone());
+                state.emit_add(&format!("evt-add-{id}"), vec![resource]);
+                (
+                    200,
+                    BridgeState::envelope(vec![json!({"rid": id, "rtype": kind})]),
+                )
+            }
+        }
+        ("DELETE", path)
+            if path.starts_with("/clip/v2/resource/room/")
+                || path.starts_with("/clip/v2/resource/zone/") =>
+        {
+            if put_fails() {
+                (400, "{\"errors\":[{\"description\":\"rejected\"}],\"data\":[]}".to_owned())
+            } else {
+                let mut segments = path.rsplit('/');
+                let id = segments.next().unwrap_or_default();
+                let kind = segments.next().unwrap_or_default();
+                if state.remove_resource(kind, id) {
+                    state.emit_delete(
+                        &format!("evt-delete-{id}"),
+                        vec![json!({"id": id, "type": kind})],
+                    );
+                    (
+                        200,
+                        BridgeState::envelope(vec![json!({"rid": id, "rtype": kind})]),
+                    )
+                } else {
+                    (404, BridgeState::envelope(Vec::new()))
+                }
             }
         }
         _ => (404, BridgeState::envelope(Vec::new())),
@@ -1425,6 +1583,17 @@ fn device_json() -> Value {
     })
 }
 
+fn zigbee_device_discovery_json() -> Value {
+    json!({
+        "id": "discovery-1",
+        "type": "zigbee_device_discovery",
+        "id_v1": "/discovery/1",
+        "owner": {"rid": "bridge-1", "rtype": "bridge"},
+        "status": "ready",
+        "action": {"action_type_values": ["search"]}
+    })
+}
+
 fn e2e_resources() -> Vec<Value> {
     vec![
         bridge_json(),
@@ -1433,11 +1602,13 @@ fn e2e_resources() -> Vec<Value> {
         group_json("room", "room-1", "Living Room", &["light-a", "light-b"]),
         group_json("zone", "zone-1", "Hall", &["light-a"]),
         grouped_light_json("grouped-room-1", "room-1", "room", false, 20.0),
+        grouped_light_json("grouped-zone-1", "zone-1", "zone", true, 50.0),
         scene_json("scene-1", "Evening", "room-1"),
         smart_scene_json("smart-1", "Morning ramp", "active"),
         behavior_script_json(),
         behavior_instance_json("running"),
         device_json(),
+        zigbee_device_discovery_json(),
     ]
 }
 
@@ -1680,9 +1851,24 @@ fn one_shot_lists_scheduling_and_diagnostic_resources() {
             "hue_list_resources",
             r#"{"type":"device"}"#,
         )])),
+        4 => ResponseSpec::sse(tool_call_events(&[(
+            "call-discovery-get",
+            "hue_get_resource",
+            r#"{"type":"zigbee_device_discovery","id":"discovery-1"}"#,
+        )])),
+        5 => ResponseSpec::sse(tool_call_events(&[(
+            "call-discovery-list",
+            "hue_list_resources",
+            r#"{"type":"zigbee_device_discovery"}"#,
+        )])),
+        6 => ResponseSpec::sse(tool_call_events(&[(
+            "call-diagnostic-rejected",
+            "hue_list_resources",
+            r#"{"type":"light"}"#,
+        )])),
         _ => ResponseSpec::sse(text_events("Scheduling resources listed.")),
     });
-    let config = write_config(&temp, model.base_url());
+    let config = write_config_with_rounds(&temp, model.base_url(), 12);
     let log_path = temp.path().join("state.jsonl");
     let log_text = log_path.to_string_lossy().into_owned();
     let data_dir = temp.path().join("xdg-data");
@@ -1706,7 +1892,7 @@ fn one_shot_lists_scheduling_and_diagnostic_resources() {
     assert_no_secret("stderr", &stderr_text(&output), APP_KEY);
 
     let requests = model.requests();
-    assert_eq!(requests.len(), 5);
+    assert_eq!(requests.len(), 8);
     let first = requests[0].json();
     let first_tools = first["tools"].as_array().expect("tools");
     assert_model_tool_definitions(first_tools);
@@ -1770,9 +1956,261 @@ fn one_shot_lists_scheduling_and_diagnostic_resources() {
     assert_eq!(devices[0]["name"], "Lamp device");
     assert_eq!(devices[0]["owner_id"], "bridge-1");
 
+    let discovery_result = tool_envelopes(&requests[5]);
+    assert_eq!(discovery_result.len(), 5);
+    assert_eq!(discovery_result[4]["ok"], true);
+    assert_eq!(discovery_result[4]["result"]["resource"]["id"], "discovery-1");
+    assert_eq!(
+        discovery_result[4]["result"]["resource"]["type"],
+        "zigbee_device_discovery"
+    );
+    assert_eq!(discovery_result[4]["result"]["resource"]["status"], "ready");
+    assert_eq!(
+        discovery_result[4]["result"]["resource"]["action"]["action_type_values"],
+        json!(["search"])
+    );
+
+    let discovery_list = tool_envelopes(&requests[6]);
+    assert_eq!(discovery_list.len(), 6);
+    assert_eq!(discovery_list[5]["ok"], true);
+    let discoveries = discovery_list[5]["result"]["resources"]
+        .as_array()
+        .expect("discovery resources");
+    assert_eq!(discoveries.len(), 1);
+    assert_eq!(discoveries[0]["id"], "discovery-1");
+    assert_eq!(discoveries[0]["type"], "zigbee_device_discovery");
+
+    let rejected_diagnostic = tool_envelopes(&requests[7]);
+    assert_eq!(rejected_diagnostic.len(), 7);
+    assert_eq!(rejected_diagnostic[6]["ok"], false);
+    assert_eq!(rejected_diagnostic[6]["error"]["category"], "validation");
+    assert!(rejected_diagnostic[6]["error"]["message"]
+        .as_str()
+        .expect("message")
+        .contains("zigbee_device_discovery"));
+
     let log_contents = std::fs::read_to_string(&log_path).expect("state log");
     assert_no_secret("state log", &log_contents, MODEL_TOKEN);
     assert_no_secret("state log", &log_contents, APP_KEY);
+}
+
+#[test]
+fn one_shot_group_lifecycle_and_membership_cover_writes_noops_and_errors() {
+    let temp = TempDir::new("group-lifecycle");
+    let fingerprint = cert_fingerprint(SERVER_CERT_DER);
+    let bridge = TestBridge::start(e2e_resources());
+    let model = MockModel::start(|index, _| match index {
+        0 => ResponseSpec::sse(tool_call_events(&[(
+            "call-create",
+            "hue_create_group",
+            r#"{"kind":"room","metadata":{"name":"Studio","archetype":"office"},"add":[{"id":"light-a","kind":"light"}],"request_id":"req-create"}"#,
+        )])),
+        1 => ResponseSpec::sse(tool_call_events(&[(
+            "call-update",
+            "hue_update_group",
+            r#"{"group":{"name":"Living Room","kind":"room"},"metadata":{"name":"Lounge"},"request_id":"req-update"}"#,
+        )])),
+        2 => ResponseSpec::sse(tool_call_events(&[(
+            "call-members",
+            "hue_set_group_members",
+            r#"{"targets":[{"group":{"id":"zone-1"},"add":[{"id":"light-b","kind":"light"}],"remove":[{"id":"light-a","kind":"light"}]}],"request_id":"req-members"}"#,
+        )])),
+        3 => ResponseSpec::sse(tool_call_events(&[(
+            "call-noop",
+            "hue_set_group_members",
+            r#"{"targets":[{"group":{"id":"zone-1"},"add":[{"id":"light-b","kind":"light"}]}]}"#,
+        )])),
+        4 => ResponseSpec::sse(tool_call_events(&[(
+            "call-empty",
+            "hue_set_group_members",
+            r#"{"targets":[{"group":{"id":"zone-1"},"remove":[{"id":"light-b","kind":"light"}]}]}"#,
+        )])),
+        5 => ResponseSpec::sse(tool_call_events(&[(
+            "call-blocked",
+            "hue_delete_group",
+            r#"{"group":{"id":"room-1"}}"#,
+        )])),
+        6 => ResponseSpec::sse(tool_call_events(&[(
+            "call-delete",
+            "hue_delete_group",
+            r#"{"group":{"id":"room-1"},"force":true,"request_id":"req-delete"}"#,
+        )])),
+        _ => ResponseSpec::sse(text_events("Group lifecycle complete.")),
+    });
+    let config = write_config_with_rounds(&temp, model.base_url(), 12);
+    let log_path = temp.path().join("state.jsonl");
+    let log_text = log_path.to_string_lossy().into_owned();
+    let data_dir = temp.path().join("xdg-data");
+    let data_text = data_dir.to_string_lossy().into_owned();
+    let envs = bridge_env(&fingerprint, &log_text, &data_text);
+    let args = vec![
+        "--config".to_owned(),
+        config.display().to_string(),
+        "--bridge".to_owned(),
+        bridge.endpoint.to_string(),
+        "Manage groups".to_owned(),
+    ];
+    let output = run_binary(&args, None, &envs);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr_text(&output));
+    let stdout = stdout_text(&output);
+    assert!(stdout.contains("Group lifecycle complete."), "{stdout}");
+    assert!(stderr_text(&output).is_empty(), "{}", stderr_text(&output));
+    let log_contents = std::fs::read_to_string(&log_path).expect("state log");
+    assert_no_secrets(&output, &log_contents);
+
+    let requests = model.requests();
+    assert_eq!(requests.len(), 8);
+    let first = requests[0].json();
+    assert_model_tool_definitions(first["tools"].as_array().expect("tools"));
+
+    let created = tool_envelopes(&requests[1]);
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0]["ok"], true);
+    assert_eq!(created[0]["result"]["request_id"], "req-create");
+    assert_eq!(created[0]["result"]["resource_id"], "room-new");
+    assert_eq!(created[0]["result"]["resource_type"], "room");
+    assert_eq!(created[0]["result"]["verified"], true);
+    assert_eq!(created[0]["result"]["status"], "applied_verified");
+    assert_eq!(created[0]["result"]["state"]["kind"], "room");
+    assert_eq!(created[0]["result"]["state"]["metadata"]["name"], "Studio");
+    assert_eq!(
+        created[0]["result"]["state"]["metadata"]["archetype"],
+        "office"
+    );
+    assert_eq!(
+        created[0]["result"]["state"]["children"],
+        json!([{"rid": "device-1", "rtype": "device"}])
+    );
+
+    let updated = tool_envelopes(&requests[2]);
+    assert_eq!(updated.len(), 2);
+    assert_eq!(updated[1]["ok"], true);
+    assert_eq!(updated[1]["result"]["request_id"], "req-update");
+    assert_eq!(updated[1]["result"]["resource_id"], "room-1");
+    assert_eq!(updated[1]["result"]["resource_type"], "room");
+    assert_eq!(updated[1]["result"]["verified"], true);
+    assert_eq!(updated[1]["result"]["status"], "applied_verified");
+    assert_eq!(updated[1]["result"]["state"]["kind"], "room");
+    assert_eq!(updated[1]["result"]["state"]["metadata"]["name"], "Lounge");
+    assert!(updated[1]["result"]["state"].get("children").is_none());
+
+    let members = tool_envelopes(&requests[3]);
+    assert_eq!(members.len(), 3);
+    assert_eq!(members[2]["ok"], true);
+    assert_eq!(members[2]["result"]["request_id"], "req-members");
+    assert_eq!(members[2]["result"]["verified"], true);
+    assert_eq!(members[2]["result"]["status"], "applied_verified");
+    let member = &members[2]["result"]["results"][0];
+    assert_eq!(member["resource_id"], "zone-1");
+    assert_eq!(member["resource_type"], "zone");
+    assert_eq!(member["verified"], true);
+    assert_eq!(member["status"], "applied_verified");
+    assert_eq!(member["reason"], "confirmed");
+    assert_eq!(member["state"]["kind"], "zone");
+    assert_eq!(member["state"]["changed"], true);
+    assert_eq!(member["state"]["added_light_ids"], json!(["light-b"]));
+    assert_eq!(member["state"]["removed_light_ids"], json!(["light-a"]));
+    assert_eq!(
+        member["state"]["affected_light_ids"],
+        json!(["light-a", "light-b"])
+    );
+    assert_eq!(member["state"]["grouped_light_id"], "grouped-zone-1");
+    assert_eq!(member["state"]["grouped_light_present"], true);
+
+    let noop = tool_envelopes(&requests[4]);
+    assert_eq!(noop.len(), 4);
+    assert_eq!(noop[3]["ok"], true);
+    assert_eq!(noop[3]["result"]["verified"], true);
+    assert_eq!(noop[3]["result"]["status"], "unchanged");
+    let noop_entry = &noop[3]["result"]["results"][0];
+    assert_eq!(noop_entry["resource_id"], "zone-1");
+    assert_eq!(noop_entry["status"], "unchanged");
+    assert_eq!(noop_entry["reason"], "no_change");
+    assert_eq!(noop_entry["verified"], true);
+    assert_eq!(noop_entry["state"]["changed"], false);
+    assert_eq!(noop_entry["state"]["added_light_ids"], json!([]));
+    assert_eq!(noop_entry["verification_attempts"], json!([]));
+
+    let empty = tool_envelopes(&requests[5]);
+    assert_eq!(empty.len(), 5);
+    assert_eq!(empty[4]["ok"], false);
+    assert_eq!(empty[4]["error"]["category"], "validation");
+    assert!(empty[4]["error"]["message"]
+        .as_str()
+        .expect("message")
+        .contains("allow_empty"));
+
+    let blocked = tool_envelopes(&requests[6]);
+    assert_eq!(blocked.len(), 6);
+    assert_eq!(blocked[5]["ok"], false);
+    assert_eq!(blocked[5]["error"]["category"], "validation");
+    let blocked_message = blocked[5]["error"]["message"].as_str().expect("message");
+    assert!(blocked_message.contains("scene-1"), "{blocked_message}");
+    assert!(blocked_message.contains("smart-1"), "{blocked_message}");
+    assert!(blocked_message.contains("force"), "{blocked_message}");
+
+    let deleted = tool_envelopes(&requests[7]);
+    assert_eq!(deleted.len(), 7);
+    assert_eq!(deleted[6]["ok"], true);
+    assert_eq!(deleted[6]["result"]["request_id"], "req-delete");
+    assert_eq!(deleted[6]["result"]["resource_id"], "room-1");
+    assert_eq!(deleted[6]["result"]["resource_type"], "room");
+    assert_eq!(deleted[6]["result"]["verified"], true);
+    assert_eq!(deleted[6]["result"]["status"], "applied_verified");
+    assert_eq!(deleted[6]["result"]["state"]["kind"], "room");
+    assert_eq!(
+        deleted[6]["result"]["state"]["detached_children"],
+        json!([
+            {"rid": "light-a", "rtype": "light"},
+            {"rid": "light-b", "rtype": "light"}
+        ])
+    );
+    assert_eq!(
+        deleted[6]["result"]["state"]["grouped_light_id"],
+        "grouped-room-1"
+    );
+    assert!(deleted[6]["result"]["state"].get("children").is_none());
+
+    let recorded = bridge.state.requests();
+    let create_room = recorded
+        .iter()
+        .find(|request| {
+            request.method == "POST" && request.target == "/clip/v2/resource/room"
+        })
+        .expect("create room request");
+    assert_eq!(
+        create_room.body_json(),
+        json!({
+            "metadata": {"name": "Studio", "archetype": "office"},
+            "children": [{"rid": "device-1", "rtype": "device"}]
+        })
+    );
+    let update_room = recorded
+        .iter()
+        .find(|request| {
+            request.method == "PUT" && request.target == "/clip/v2/resource/room/room-1"
+        })
+        .expect("update room request");
+    assert_eq!(
+        update_room.body_json(),
+        json!({"metadata": {"name": "Lounge"}})
+    );
+    let zone_puts: Vec<_> = recorded
+        .iter()
+        .filter(|request| {
+            request.method == "PUT" && request.target == "/clip/v2/resource/zone/zone-1"
+        })
+        .collect();
+    assert_eq!(zone_puts.len(), 1);
+    assert_eq!(
+        zone_puts[0].body_json(),
+        json!({"children": [{"rid": "light-b", "rtype": "light"}]})
+    );
+    assert_eq!(
+        bridge.state.count_requests("DELETE", "/clip/v2/resource/room/room-1"),
+        1
+    );
+    assert_eq!(bridge.state.count_requests("DELETE", "/clip/v2/resource/zone/zone-1"), 0);
 }
 
 #[test]

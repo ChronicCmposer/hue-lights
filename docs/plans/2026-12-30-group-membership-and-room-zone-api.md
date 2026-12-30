@@ -1,6 +1,6 @@
 ---
-status: in-progress
-phase: 6
+status: complete
+phase: 7
 updated: 2026-12-30
 ---
 
@@ -291,24 +291,24 @@ temporarily suppresses its action in scenes tied to that group and re-adding res
 
 ### Phase P7: end-to-end coverage, documentation, full verification, and plan close
 
-- [ ] P7.1 Add/update host and end-to-end tests (`core/harness/tests/e2e_test.rs`,
+- [x] P7.1 Add/update host and end-to-end tests (`core/harness/tests/e2e_test.rs`,
   `host_test.rs`, `host_binary_test.rs`, and any tool-list assertions) so all four new tools are
   exposed with correct schemas, dispatch, verification outcomes, error envelopes, and
   diagnostic allowlist behavior. Ensure fake/mock bridge fixtures cover create/update/delete
   group and membership flows without real network access.
-- [ ] P7.2 Synchronize documentation: `core/libhue/README.md`, `core/tools/README.md`,
+- [x] P7.2 Synchronize documentation: `core/libhue/README.md`, `core/tools/README.md`,
   `core/harness/README.md`, and any tool-count/known-limitation text; confirm documented tool
   names, parameter shapes, statuses, safety defaults, SSE/verification behavior, and capability
   limits match implementation.
-- [ ] P7.3 Run the full verification gate serially:
+- [x] P7.3 Run the full verification gate serially:
   `bazel build //... --jobs=1`,
   `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors`,
   and `bazel run //tools:verify --jobs=1`. Fix all failures before closing.
-- [ ] P7.4 Review the complete diff against the loaded philosophy skills and repository rules,
+- [x] P7.4 Review the complete diff against the loaded philosophy skills and repository rules,
   including comment-free sources, ownership/modes, bounded buffers, no host tools in Bazel
   actions, plan-copy synchronization, and contract compatibility. Classify and log final
   defects (`P7-NN` or `No defects found.`) in both logs.
-- [ ] P7.5 Mark all phase boxes complete, set `status: complete` and `phase: 7` in both plan
+- [x] P7.5 Mark all phase boxes complete, set `status: complete` and `phase: 7` in both plan
   copies, update the repository defect log if needed, and commit locally.
 
 ## Notes
@@ -323,3 +323,7 @@ temporarily suppresses its action in scenes tied to that group and re-adding res
 - 2026-12-30: Phase P4 complete (P4.1-P4.6). Added `WriteStatus::Unchanged` (`unchanged`, non-failure) and `WriteReason::NoChange` (`no_change`) with serialization/no-op contract tests and updated the harness scheduler status mapping for the new variant without changing existing write meanings. Added the `hue_set_group_members` tool constant, strict schema (1-32 targets, per-target `group` selector, optional `add`/`remove` member arrays up to 64, `allow_empty`/`allow_room_reassign` booleans, top-level `request_id`/`verify`), tool definition in resource order, and handler dispatch. Added `GroupMembershipTarget`, `GroupMembershipWriteState`/`GroupMembershipResult`, and `HueBackend::set_group_members`/`set_group_members_with_verification` with a default validation error until P6 implements the backend; result state covers per-target deltas, safety flags, added/removed/affected light IDs, device IDs, prior room IDs, affected scene/smart-scene/behavior-instance IDs, and grouped-light ID/presence. Tool-boundary validation rejects empty target changes, duplicate/overlapping member selectors, duplicate targets, explicit-zone device selectors, unknown fields, malformed selectors, and target/member limits without calling the backend; resolution-dependent validation stays with P6. Handler preserves existing write result fields and error envelopes with `results`, diagnostics, and request-id echo, and aggregates `unchanged`/`applied_*`/failure statuses. Added fake-backend and schema tests for tool order/count (34 tools), schema strictness, multiple targets, member selector kinds, per-target flags, no-op `unchanged`/`no_change` serialization, result state builders, request-id echo, error/validation envelopes, and backend validation-error mapping; updated `core/tools/README.md`. Verification: `bazel build //core/tools/... --jobs=1` passed (3 targets); `bazel test //core/tools:read_tools_test //core/tools:mutation_tools_test --jobs=1 --nocache_test_results --test_output=errors` passed 2/2. Review found no defects; no open Critical or High defect; committed locally in `/root/dev/hue-lights`; Phase P5 may proceed.
 
 - 2026-12-30: Phase P5 complete (P5.1-P5.5). Implemented `HueBackend` group lifecycle execution in `core/harness/src/backend.rs` for `hue_create_group`/`hue_update_group`/`hue_delete_group`: nested group selectors resolve by ID or case-insensitive exact name with optional room/zone kind against the store and report candidate lists without echoing rejected values; create resolves optional add members for rooms (mapping lights to owning devices, deduplicating devices, rejecting zone device members and room reassignment unless `allow_room_reassign` is true) or lights for zones and always sends metadata plus children; update rejects children and sends metadata only; delete always refreshes scenes, smart scenes, and behavior instances, refuses referenced groups unless `force` is true with dependent counts/IDs in the error context, allows non-empty deletes, and reports detached children plus the grouped-light ID; all three use the shared event-primary/live-GET-fallback resource write pipeline with verification controls and tool-layer request-id echo. Wired room/zone create/update/delete through `HueService` worker helpers. Added hermetic backend and service tests covering create/update/delete success, room light-to-device mapping, zone light members and empty creates, selector/name resolution and ambiguity, metadata-only updates, room reassign and member validation, dependent refusal with fresh reads, forced non-empty delete reporting, SSE confirmation, and disconnected live-GET fallback; updated `core/harness/README.md` and the stale host/binary/e2e model tool-count assertions to 35. Verification: `bazel build //core/harness/... --jobs=1` passed (14 targets); `bazel test //core/harness:backend_test //core/harness:service_test //core/harness:host_test //core/harness:e2e_test //core/harness:host_binary_test --jobs=1 --nocache_test_results --test_output=errors` passed 5/5; `bazel build //... --jobs=1` passed (257 targets); `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors` passed 128/128; `bazel run //tools:verify --jobs=1` passed 128/128. Review classified one Low fixed harness test-expectation defect (P5-01); no open Critical or High defect; committed locally in `/root/dev/hue-lights`; Phase P6 may proceed.
+
+- 2026-12-30: Phase P6 complete (P6.1-P6.6). Implemented `hue_set_group_members` execution in `core/harness/src/backend.rs`: live target and ownership pre-reads; member selector resolution with bounded candidate errors; room light-to-device mapping and deduplication; zone device rejection; non-member and resolved-overlap rejection; desired full-children computation preserving order and appending adds; per-target `allow_empty` and `allow_room_reassign` gates with prior-room reporting; no-op `unchanged`/`no_change` results without PUTs; sequential accepted-target writes under one shared confirmation deadline; set-based children verification with grouped-light presence checks through SSE events or disconnected live-GET fallback; affected ID reporting; and unverified clobber diagnostics without automatic rollback. Added hermetic backend coverage and opt-in live restoration coverage; updated `core/harness/README.md`. Verification: `bazel build //core/harness/... --jobs=1` passed (14 targets); `bazel test //core/harness:backend_test //core/harness:store_test //core/harness:host_test --jobs=1 --nocache_test_results --test_output=errors` passed 3/3. Review found no defects; no open Critical or High defect; committed locally in `/root/dev/hue-lights`; Phase P7 may proceed.
+
+- 2026-12-30: Phase P7 complete (P7.1-P7.5). Added tool-definition and schema assertions for `hue_create_group`, `hue_update_group`, `hue_delete_group`, and `hue_set_group_members` across the e2e, host, and host-binary harness tests; added a host validation test proving malformed group arguments return validation envelopes without bridge writes; extended the e2e mock bridge with room/zone POST/PUT/DELETE, `zigbee_device_discovery` reads, and group/grouped-light/light fixtures; and added e2e coverage for create, metadata update, confirmed membership with mapping and no-op no-PUT, `allow_empty` rejection, dependent-delete refusal with force-only deletion, detached children, request-id echo, and diagnostic allowlist rejection. Updated harness tool counts (34 Hue tools, 35 model tools) and capability-limit text in `core/harness/README.md` and `core/tools/README.md`. Full serial gate passed: `bazel build //... --jobs=1` (257 targets); `bazel test //third_party/... //core/... //tools/... --jobs=1 --nocache_test_results --test_output=errors` (128/128); `bazel run //tools:verify --jobs=1` (128/128). Review found no defects; no open Critical or High defect; committed locally in `/root/dev/hue-lights`.

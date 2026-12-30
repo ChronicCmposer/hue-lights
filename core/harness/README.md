@@ -8,7 +8,7 @@ This package builds three related pieces:
   state-update log.
 - `//core/harness:hue_harness_host` (`hue_harness_host`): the command-line host
   adapter that wraps the pinned `libharness` shared session C ABI, resolves the
-  scheduler store path, and exposes the 30 `hue_tools` tool definitions.
+  scheduler store path, and exposes the 34 `hue_tools` tool definitions.
 - `//core/harness:hue_harness` (`hue_harness`): the stripped `hue-harness`
   executable built from `src/main.rs`.
 
@@ -596,7 +596,7 @@ build-info constants used by `--version`, and passes the path returned by
 `config_path`. The resolved path is reported as `configPath`; config contents
 are never included. `libharness` auto-registers the read-only `build_info` tool
 in the shared session, so the tool definitions sent to the model contain
-`build_info` in addition to the 30 `hue_tools` definitions, for 31 model tools. Its output is
+`build_info` in addition to the 34 `hue_tools` definitions, for 35 model tools. Its output is
 `{"version", "commit", "configPath", "libharness": {"version", "commit"}}`, and
 the tool description is `Return build and configuration information for this
 harness.` The tool takes an empty object and reports no secrets. Normal binary execution
@@ -666,4 +666,11 @@ pinned archive and verifies its version, commit, `libharness_session_run`, and
   job or anchored job is marked `missed` on recovery rather than fired late.
   Pending jobs are capped at 32, delays at 24 hours, and terminal history at
   100 jobs.
+- Room and zone `children` writes replace the whole list and the bridge has no
+  conditional write; membership always performs a live pre-read, but a
+  concurrent edit after that read can still clobber the list and is reported
+  as an unverified result with diagnostics rather than rolled back. Emptying a
+  group removes its `grouped_light` service, room children accept `device`
+  references only, zone children accept `light` references only, and deleting
+  a zone cascades to scenes that reference it.
 - The `libharness` release pin targets `linux/aarch64` musl only.
