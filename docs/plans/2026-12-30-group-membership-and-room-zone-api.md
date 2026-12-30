@@ -1,6 +1,6 @@
 ---
 status: in-progress
-phase: 1
+phase: 2
 updated: 2026-12-30
 ---
 
@@ -159,26 +159,26 @@ temporarily suppresses its action in scenes tied to that group and re-adding res
 
 ### Phase P2: libhue room/zone lifecycle and group write models
 
-- [ ] P2.1 Add group write models in `core/libhue/src/scheduling.rs` or a focused module
+- [x] P2.1 Add group write models in `core/libhue/src/scheduling.rs` or a focused module
   exported from `lib.rs`: CLIP room-archetype enum, `GroupMetadataInput` (`name`, `archetype`,
   `appdata`, `image`), `GroupCreate`, and `GroupUpdate`. Validate names, archetype enum,
   non-empty update, optional fields, and serialize only set fields. Add shared child-reference
   validation: rooms accept `rtype: "device"`; zones accept `rtype: "light"`; reject duplicates.
-- [ ] P2.2 Add resource-specific client methods in `core/libhue/src/resources.rs` and
+- [x] P2.2 Add resource-specific client methods in `core/libhue/src/resources.rs` and
   `core/libhue/src/mutations.rs`: `get_room`, `get_zone`, `get_grouped_light`, `create_room`,
   `update_room`, `delete_room`, `create_zone`, `update_zone`, `delete_zone`. Create methods use
   `POST` and return the new `ResourceId`; update/delete use the existing mutation envelope
   handling and return `Result<(), HueError>`. Reuse shared internal group request helpers.
-- [ ] P2.3 Add hermetic tests in `core/libhue/tests/mutation_test.rs`,
+- [x] P2.3 Add hermetic tests in `core/libhue/tests/mutation_test.rs`,
   `core/libhue/tests/resource_test.rs`, and `core/libhue/tests/state_test.rs` if validation lives
   there, covering create/update/delete/get for rooms and zones, metadata validation, archetype
   rejection, child-type rejection, empty children, and bridge error propagation. Add opt-in
   live mutation coverage in `core/libhue/tests/live_test.rs` that captures and restores original
   group children/metadata and deletes any temporary group/scene. Update `core/libhue/README.md`.
-- [ ] P2.4 Verify:
+- [x] P2.4 Verify:
   `bazel build //core/libhue/... --jobs=1` and
   `bazel test //core/libhue:models_test //core/libhue:resource_test //core/libhue:mutation_test //core/libhue:state_test --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P2.5 Review the diff, classify and log defects (`P2-NN` or `No defects found.`), update
+- [x] P2.5 Review the diff, classify and log defects (`P2-NN` or `No defects found.`), update
   the plan copies, and commit locally.
 
 ### Phase P3: core/tools group lifecycle tools
@@ -314,3 +314,6 @@ temporarily suppresses its action in scenes tied to that group and re-adding res
 ## Notes
 
 - 2026-12-30: Phase P1 complete (P1.1-P1.5). `LightResource` now decodes and exposes typed optional read models for `alert`, `color_temperature_delta`, `content_configuration`, `dimming_delta`, `effects`, `effects_v2`, `gradient`, `identify`, `powerup`, `product_data`, `service_id`, `signaling`, and `timed_effects`, plus `dynamics.status_values` and `dynamics.speed_valid`; missing and empty optional objects still decode as absent, compact light rows are unchanged, and no writable light fields were added. Added `ZigbeeDeviceDiscoveryResource` with `action_type_values`, added `ResourceType::ZigbeeDeviceDiscovery`, extended `DiagnosticResourceType` with `zigbee_device_discovery` (ALL, parse, display, and diagnostic list/get paths), and added typed `list_zigbee_device_discoveries`/`get_zigbee_device_discovery` client reads. Updated diagnostic tool schema descriptions and tests for the expanded allowlist without adding tools. Verification: `bazel build //core/libhue/... //core/tools/... --jobs=1` passed (14 targets, 28 actions, after bootstrapping `workspace_status`); `bazel test //core/libhue:models_test //core/libhue:resource_test //core/libhue:state_test //core/tools:read_tools_test --jobs=1 --nocache_test_results --test_output=errors` passed 4/4; affected harness description assertions rechecked with `bazel test //core/harness:host_test //core/harness:e2e_test //core/harness:host_binary_test --jobs=1 --nocache_test_results --test_output=errors` passed 3/3. Review found no defects; no open Critical or High defect; committed locally in `/root/dev/hue-lights`; Phase P2 may proceed.
+
+
+- 2026-12-30: Phase P2 complete (P2.1-P2.5). Added `core/libhue/src/groups.rs` with the 40-value `RoomArchetype` enum, `GroupMetadataInput` (`name`, `archetype`, `appdata`, `image`), `GroupCreate`, and `GroupUpdate`; metadata, archetype, non-empty update, set-field-only serialization, and room `device`/zone `light` child-reference validation with duplicate rejection are enforced locally. Added `get_room`, `get_zone`, and `get_grouped_light` client reads and `create_room`, `update_room`, `delete_room`, `create_zone`, `update_zone`, and `delete_zone` writes over shared internal room/zone request helpers with POST/PUT/DELETE envelope confirmation, error mapping, and redaction. Added hermetic coverage in `state_test.rs`, `mutation_test.rs`, and `resource_test.rs` plus opt-in live mutation coverage in `live_test.rs` that restores original room metadata/children and deletes temporary room/zone groups; updated `core/libhue/README.md`. Verification: `bazel build //core/libhue/... --jobs=1` passed (11 targets); `bazel test //core/libhue:models_test //core/libhue:resource_test //core/libhue:mutation_test //core/libhue:state_test --jobs=1 --nocache_test_results --test_output=errors` passed 4/4. Review found no defects; no open Critical or High defect; committed locally in `/root/dev/hue-lights`; Phase P3 may proceed.

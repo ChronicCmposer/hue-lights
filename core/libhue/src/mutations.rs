@@ -3,8 +3,9 @@ use serde_json::{Map, Value};
 
 use crate::client::HueClient;
 use crate::error::{ErrorCategory, HueError};
+use crate::groups::{GroupCreate, GroupUpdate};
 use crate::models::{ResourceEnvelope, ResourceId, ResourceIdentifier, ResourceType};
-use crate::resources::{decode_envelope, map_not_found};
+use crate::resources::{GroupKind, decode_envelope, map_not_found};
 use crate::scheduling::{
     BehaviorInstanceCreate, BehaviorInstanceUpdate, ConfigurationValidation, SceneCreate,
     SmartSceneCreate, SmartSceneUpdate, validate_behavior_configuration,
@@ -119,6 +120,38 @@ impl HueClient {
             ResourceType::Scene,
             *recall,
         ))
+    }
+
+    pub async fn create_room(&self, request: &GroupCreate) -> Result<ResourceId, HueError> {
+        create_group(self, GroupKind::Room, request).await
+    }
+
+    pub async fn update_room(
+        &self,
+        id: &ResourceId,
+        request: &GroupUpdate,
+    ) -> Result<(), HueError> {
+        update_group(self, GroupKind::Room, id, request).await
+    }
+
+    pub async fn delete_room(&self, id: &ResourceId) -> Result<(), HueError> {
+        delete_group(self, GroupKind::Room, id).await
+    }
+
+    pub async fn create_zone(&self, request: &GroupCreate) -> Result<ResourceId, HueError> {
+        create_group(self, GroupKind::Zone, request).await
+    }
+
+    pub async fn update_zone(
+        &self,
+        id: &ResourceId,
+        request: &GroupUpdate,
+    ) -> Result<(), HueError> {
+        update_group(self, GroupKind::Zone, id, request).await
+    }
+
+    pub async fn delete_zone(&self, id: &ResourceId) -> Result<(), HueError> {
+        delete_group(self, GroupKind::Zone, id).await
     }
 
     pub async fn create_smart_scene(
@@ -250,6 +283,42 @@ impl HueClient {
             Err(error) => Err(error),
         }
     }
+}
+
+async fn create_group(
+    client: &HueClient,
+    kind: GroupKind,
+    request: &GroupCreate,
+) -> Result<ResourceId, HueError> {
+    request.validate(kind)?;
+    let kind_name = kind.as_str();
+    let what = format!("{kind_name} create");
+    let path = format!("/clip/v2/resource/{kind_name}");
+    send_create(client, &path, &what, kind_name, request).await
+}
+
+async fn update_group(
+    client: &HueClient,
+    kind: GroupKind,
+    id: &ResourceId,
+    request: &GroupUpdate,
+) -> Result<(), HueError> {
+    request.validate(kind)?;
+    let kind_name = kind.as_str();
+    let what = format!("{kind_name} {id}");
+    let path = format!("/clip/v2/resource/{kind_name}/{}", id.as_str());
+    send_mutation(client, &path, &what, id, kind_name, request).await
+}
+
+async fn delete_group(
+    client: &HueClient,
+    kind: GroupKind,
+    id: &ResourceId,
+) -> Result<(), HueError> {
+    let kind_name = kind.as_str();
+    let what = format!("{kind_name} {id}");
+    let path = format!("/clip/v2/resource/{kind_name}/{}", id.as_str());
+    send_delete(client, &path, &what, id, kind_name).await
 }
 
 fn encode_command_body<B: Serialize>(

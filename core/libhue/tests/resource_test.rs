@@ -1494,3 +1494,121 @@ fn zigbee_device_discovery_typed_and_diagnostic_reads_decode_resources() {
         server.stop().await;
     });
 }
+
+#[test]
+fn room_zone_and_grouped_light_single_reads_return_typed_resources() {
+    runtime().block_on(async {
+        let room = json!({
+            "id": "room-1",
+            "type": "room",
+            "id_v1": "/groups/1",
+            "children": [{"rid": "device-1", "rtype": "device"}],
+            "services": [{"rid": "gl-1", "rtype": "grouped_light"}],
+            "metadata": {"name": "Living", "archetype": "living_room"}
+        });
+        let zone = json!({
+            "id": "zone-1",
+            "type": "zone",
+            "children": [{"rid": "light-1", "rtype": "light"}],
+            "services": [{"rid": "gl-zone-1", "rtype": "grouped_light"}],
+            "metadata": {"name": "Kitchen zone", "archetype": "kitchen"}
+        });
+        let grouped = grouped_light_json("gl-1", "room-1", "room", true, 75.0, 300);
+        let server = MockBridge::start(vec![
+            ("/clip/v2/resource/room/room-1", ok_envelope(vec![room])),
+            ("/clip/v2/resource/zone/zone-1", ok_envelope(vec![zone])),
+            (
+                "/clip/v2/resource/grouped_light/gl-1",
+                ok_envelope(vec![grouped]),
+            ),
+            (
+                "/clip/v2/resource/room/room-wrong",
+                ok_envelope(vec![json!({
+                    "id": "room-wrong",
+                    "type": "zone",
+                    "children": [],
+                    "services": [],
+                    "metadata": {"name": "Wrong"}
+                })]),
+            ),
+            (
+                "/clip/v2/resource/zone/zone-missing",
+                error_envelope(404, "resource missing"),
+            ),
+        ])
+        .await;
+        let client = client_for(&server);
+
+        let fetched_room = client
+            .get_room(&ResourceId::parse("room-1").expect("id"))
+            .await
+            .expect("room");
+        assert_eq!(fetched_room.id().as_str(), "room-1");
+        assert_eq!(fetched_room.resource_type(), ResourceType::Room);
+        assert_eq!(fetched_room.id_v1(), Some("/groups/1"));
+        assert_eq!(fetched_room.metadata().name(), "Living");
+        assert_eq!(fetched_room.metadata().archetype(), Some("living_room"));
+        assert_eq!(fetched_room.children().len(), 1);
+        assert_eq!(fetched_room.children()[0].rid().as_str(), "device-1");
+        assert_eq!(fetched_room.children()[0].rtype(), "device");
+        assert_eq!(fetched_room.services()[0].rid().as_str(), "gl-1");
+
+        let fetched_zone = client
+            .get_zone(&ResourceId::parse("zone-1").expect("id"))
+            .await
+            .expect("zone");
+        assert_eq!(fetched_zone.id().as_str(), "zone-1");
+        assert_eq!(fetched_zone.resource_type(), ResourceType::Zone);
+        assert_eq!(fetched_zone.metadata().name(), "Kitchen zone");
+        assert_eq!(fetched_zone.metadata().archetype(), Some("kitchen"));
+        assert_eq!(fetched_zone.children()[0].rid().as_str(), "light-1");
+        assert_eq!(fetched_zone.children()[0].rtype(), "light");
+        assert_eq!(fetched_zone.services()[0].rid().as_str(), "gl-zone-1");
+
+        let fetched_grouped = client
+            .get_grouped_light(&ResourceId::parse("gl-1").expect("id"))
+            .await
+            .expect("grouped light");
+        assert_eq!(fetched_grouped.id().as_str(), "gl-1");
+        assert_eq!(fetched_grouped.resource_type(), ResourceType::GroupedLight);
+        assert_eq!(fetched_grouped.owner().rid().as_str(), "room-1");
+        assert_eq!(fetched_grouped.owner().rtype(), "room");
+        assert!(fetched_grouped.on().on());
+        assert_eq!(
+            fetched_grouped.dimming().expect("dimming").brightness(),
+            75.0
+        );
+
+        let error = client
+            .get_room(&ResourceId::parse("room-missing").expect("id"))
+            .await
+            .expect_err("missing room");
+        assert_eq!(error.category(), ErrorCategory::NotFound);
+        assert!(error.context().contains("room room-missing was not found"));
+        assert!(!format!("{error} {error:?}").contains(APP_KEY));
+
+        let error = client
+            .get_room(&ResourceId::parse("room-wrong").expect("id"))
+            .await
+            .expect_err("wrong type room");
+        assert_eq!(error.category(), ErrorCategory::Protocol);
+        assert!(error.context().contains("unexpected resource type zone"));
+
+        let error = client
+            .get_zone(&ResourceId::parse("zone-missing").expect("id"))
+            .await
+            .expect_err("missing zone");
+        assert_eq!(error.category(), ErrorCategory::NotFound);
+        assert!(error.context().contains("zone zone-missing was not found"));
+
+        let error = client
+            .get_grouped_light(&ResourceId::parse("gl-missing").expect("id"))
+            .await
+            .expect_err("missing grouped light");
+        assert_eq!(error.category(), ErrorCategory::NotFound);
+        assert!(error
+            .context()
+            .contains("grouped light gl-missing was not found"));
+        server.stop().await;
+    });
+}

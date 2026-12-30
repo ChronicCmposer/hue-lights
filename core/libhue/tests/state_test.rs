@@ -5,8 +5,9 @@ use libhue::state::{
 };
 use libhue::{
     BehaviorInstanceCreate, BehaviorInstanceUpdate, ConfigurationValidation, ErrorCategory,
-    HueError, MAX_CONFIGURATION_ERRORS, MAX_CONFIGURATION_SCHEMA_DEPTH, MAX_RESOURCE_NAME_LEN,
-    MAX_TRANSITION_DURATION_MS, SceneCreate, SmartSceneCreate, SmartSceneUpdate,
+    GroupCreate, GroupKind, GroupMetadataInput, GroupUpdate, HueError,
+    MAX_CONFIGURATION_ERRORS, MAX_CONFIGURATION_SCHEMA_DEPTH, MAX_RESOURCE_NAME_LEN,
+    MAX_TRANSITION_DURATION_MS, RoomArchetype, SceneCreate, SmartSceneCreate, SmartSceneUpdate,
     validate_behavior_configuration,
 };
 use serde_json::{Map, Value, json};
@@ -1332,5 +1333,269 @@ fn configuration_schema_subset_validator_bounds_and_unsupported_constructs() {
     assert_eq!(
         validate_behavior_configuration(&compatible, &Map::new()),
         ConfigurationValidation::Valid
+    );
+}
+
+#[test]
+fn group_write_models_validate_metadata_archetype_and_children() {
+    assert_eq!(RoomArchetype::ALL.len(), 40);
+    for archetype in RoomArchetype::ALL {
+        assert_eq!(
+            RoomArchetype::parse(archetype.as_str()).expect("parse archetype"),
+            archetype
+        );
+        assert_eq!(archetype.to_string(), archetype.as_str());
+        assert_eq!(
+            serde_json::to_value(archetype).expect("serialize archetype"),
+            json!(archetype.as_str())
+        );
+    }
+    assert_eq!(
+        serde_json::to_value(RoomArchetype::TopFloor).expect("serialize archetype"),
+        json!("top_floor")
+    );
+    assert_eq!(
+        serde_json::to_value(RoomArchetype::Tv).expect("serialize archetype"),
+        json!("tv")
+    );
+    let error = RoomArchetype::parse("ballroom").expect_err("unknown archetype");
+    assert_eq!(error.category(), ErrorCategory::Validation);
+    assert!(error.context().contains("archetype"));
+    assert!(serde_json::from_value::<RoomArchetype>(json!("ballroom")).is_err());
+
+    let room_value = json!({
+        "metadata": {
+            "name": "Living",
+            "archetype": "living_room",
+            "appdata": "app-data",
+            "image": {"rid": "image-1", "rtype": "public_image"}
+        },
+        "children": [{"rid": "device-1", "rtype": "device"}]
+    });
+    let room_create: GroupCreate = serde_json::from_value(room_value.clone()).expect("room create");
+    room_create.validate(GroupKind::Room).expect("valid room create");
+    assert_eq!(room_create.metadata().name(), Some("Living"));
+    assert_eq!(
+        room_create.metadata().archetype(),
+        Some(RoomArchetype::LivingRoom)
+    );
+    assert_eq!(room_create.metadata().appdata(), Some("app-data"));
+    assert!(room_create.metadata().image().is_some());
+    assert_eq!(room_create.children().len(), 1);
+    assert_eq!(
+        serde_json::to_value(&room_create).expect("serialize room create"),
+        room_value
+    );
+    assert_validation(room_create.validate(GroupKind::Zone), "light");
+
+    let empty_room: GroupCreate = serde_json::from_value(json!({
+        "metadata": {"name": "Empty", "archetype": "other"}
+    }))
+    .expect("empty room create");
+    empty_room
+        .validate(GroupKind::Room)
+        .expect("empty room children allowed");
+    assert_eq!(
+        serde_json::to_value(&empty_room).expect("serialize empty room"),
+        json!({
+            "metadata": {"name": "Empty", "archetype": "other"},
+            "children": []
+        })
+    );
+
+    let invalid_creates = vec![
+        (
+            "metadata.name",
+            json!({"metadata": {"archetype": "other"}, "children": []}),
+        ),
+        (
+            "metadata.name",
+            json!({"metadata": {"name": "   ", "archetype": "other"}, "children": []}),
+        ),
+        (
+            "metadata.name",
+            json!({
+                "metadata": {"name": "a".repeat(MAX_RESOURCE_NAME_LEN + 1), "archetype": "other"},
+                "children": []
+            }),
+        ),
+        (
+            "metadata.archetype",
+            json!({"metadata": {"name": "No archetype"}, "children": []}),
+        ),
+        (
+            "metadata.appdata",
+            json!({"metadata": {"name": "Blank appdata", "archetype": "other", "appdata": " "}, "children": []}),
+        ),
+        (
+            "metadata.appdata",
+            json!({"metadata": {"name": "Long appdata", "archetype": "other", "appdata": "a".repeat(17)}, "children": []}),
+        ),
+        (
+            "device",
+            json!({
+                "metadata": {"name": "Mixed", "archetype": "other"},
+                "children": [{"rid": "light-1", "rtype": "light"}]
+            }),
+        ),
+        (
+            "duplicate",
+            json!({
+                "metadata": {"name": "Duplicates", "archetype": "other"},
+                "children": [
+                    {"rid": "device-1", "rtype": "device"},
+                    {"rid": "device-1", "rtype": "device"}
+                ]
+            }),
+        ),
+    ];
+    for (needle, value) in invalid_creates {
+        let request: GroupCreate =
+            serde_json::from_value(value).expect("decode invalid group create");
+        assert_validation(request.validate(GroupKind::Room), needle);
+    }
+
+    let zone_value = json!({
+        "metadata": {"name": "Kitchen lights", "archetype": "kitchen"},
+        "children": [{"rid": "light-1", "rtype": "light"}]
+    });
+    let zone_create: GroupCreate = serde_json::from_value(zone_value).expect("zone create");
+    zone_create.validate(GroupKind::Zone).expect("valid zone create");
+    assert_validation(zone_create.validate(GroupKind::Room), "device");
+    for (needle, value) in [
+        (
+            "light",
+            json!({
+                "metadata": {"name": "Zone device", "archetype": "kitchen"},
+                "children": [{"rid": "device-1", "rtype": "device"}]
+            }),
+        ),
+        (
+            "duplicate",
+            json!({
+                "metadata": {"name": "Zone duplicates", "archetype": "kitchen"},
+                "children": [
+                    {"rid": "light-1", "rtype": "light"},
+                    {"rid": "light-1", "rtype": "light"}
+                ]
+            }),
+        ),
+    ] {
+        let request: GroupCreate =
+            serde_json::from_value(value).expect("decode invalid zone create");
+        assert_validation(request.validate(GroupKind::Zone), needle);
+    }
+
+    let mut unknown_metadata = room_value.clone();
+    unknown_metadata["metadata"]["unknown"] = json!(true);
+    assert!(serde_json::from_value::<GroupCreate>(unknown_metadata).is_err());
+    let mut bad_archetype = room_value.clone();
+    bad_archetype["metadata"]["archetype"] = json!("ballroom");
+    assert!(serde_json::from_value::<GroupCreate>(bad_archetype).is_err());
+    let mut unknown_top = room_value;
+    unknown_top["unknown"] = json!(true);
+    assert!(serde_json::from_value::<GroupCreate>(unknown_top).is_err());
+
+    let metadata_update: GroupUpdate =
+        serde_json::from_value(json!({"metadata": {"name": "Renamed"}})).expect("metadata update");
+    metadata_update
+        .validate(GroupKind::Room)
+        .expect("valid metadata update");
+    assert_eq!(
+        serde_json::to_value(&metadata_update).expect("serialize metadata update"),
+        json!({"metadata": {"name": "Renamed"}})
+    );
+    assert!(metadata_update.metadata().is_some());
+    assert!(metadata_update.children().is_none());
+
+    let children_update: GroupUpdate = serde_json::from_value(json!({
+        "children": [{"rid": "device-2", "rtype": "device"}]
+    }))
+    .expect("children update");
+    children_update
+        .validate(GroupKind::Room)
+        .expect("valid children update");
+    assert_eq!(
+        serde_json::to_value(&children_update).expect("serialize children update"),
+        json!({"children": [{"rid": "device-2", "rtype": "device"}]})
+    );
+    assert!(children_update.metadata().is_none());
+    assert_eq!(children_update.children().expect("children").len(), 1);
+
+    let empty_children_update: GroupUpdate =
+        serde_json::from_value(json!({"children": []})).expect("empty children update");
+    empty_children_update
+        .validate(GroupKind::Room)
+        .expect("empty room children update allowed");
+    empty_children_update
+        .validate(GroupKind::Zone)
+        .expect("empty zone children update allowed");
+    assert_eq!(
+        serde_json::to_value(&empty_children_update).expect("serialize empty children update"),
+        json!({"children": []})
+    );
+
+    for (needle, value) in [
+        ("at least one field", json!({})),
+        ("at least one field", json!({"metadata": {}})),
+        ("metadata.name", json!({"metadata": {"name": ""}})),
+        ("metadata.appdata", json!({"metadata": {"appdata": ""}})),
+    ] {
+        let request: GroupUpdate =
+            serde_json::from_value(value).expect("decode invalid group update");
+        assert_validation(request.validate(GroupKind::Room), needle);
+    }
+    let wrong_room_children: GroupUpdate =
+        serde_json::from_value(json!({"children": [{"rid": "light-1", "rtype": "light"}]}))
+            .expect("wrong room children update");
+    assert_validation(wrong_room_children.validate(GroupKind::Room), "device");
+    let wrong_zone_children: GroupUpdate =
+        serde_json::from_value(json!({"children": [{"rid": "device-1", "rtype": "device"}]}))
+            .expect("wrong zone children update");
+    assert_validation(wrong_zone_children.validate(GroupKind::Zone), "light");
+    let duplicate_room_children: GroupUpdate = serde_json::from_value(json!({
+        "children": [
+            {"rid": "device-1", "rtype": "device"},
+            {"rid": "device-1", "rtype": "device"}
+        ]
+    }))
+    .expect("duplicate room children update");
+    assert_validation(duplicate_room_children.validate(GroupKind::Room), "duplicate");
+    let duplicate_zone_children: GroupUpdate = serde_json::from_value(json!({
+        "children": [
+            {"rid": "light-1", "rtype": "light"},
+            {"rid": "light-1", "rtype": "light"}
+        ]
+    }))
+    .expect("duplicate zone children update");
+    assert_validation(duplicate_zone_children.validate(GroupKind::Zone), "duplicate");
+    assert!(serde_json::from_value::<GroupUpdate>(json!({"unknown": true})).is_err());
+    assert!(
+        serde_json::from_value::<GroupUpdate>(json!({"metadata": {"archetype": "ballroom"}}))
+            .is_err()
+    );
+    assert!(
+        serde_json::from_value::<GroupUpdate>(json!({"metadata": {"unknown": true}})).is_err()
+    );
+
+    let metadata = GroupMetadataInput::new("Kitchen")
+        .with_archetype(RoomArchetype::Kitchen)
+        .with_appdata("data");
+    let create = GroupCreate::new(metadata, Vec::new());
+    create.validate(GroupKind::Room).expect("programmatic room create");
+    assert!(!create.metadata().is_empty());
+    let update = GroupUpdate::new().with_metadata(
+        GroupMetadataInput::default().with_archetype(RoomArchetype::Hallway),
+    );
+    update
+        .validate(GroupKind::Zone)
+        .expect("programmatic metadata-only update");
+    assert_eq!(
+        serde_json::to_value(&update).expect("serialize programmatic update"),
+        json!({"metadata": {"archetype": "hallway"}})
+    );
+    assert_validation(
+        GroupUpdate::new().validate(GroupKind::Room),
+        "at least one field",
     );
 }

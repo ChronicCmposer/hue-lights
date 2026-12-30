@@ -9,8 +9,8 @@ use libhue::state::{
 };
 use libhue::{
     BehaviorInstanceCreate, BehaviorInstanceUpdate, BridgeEndpoint, BridgeTrustConfig, ErrorCategory,
-    HueClient, HueClientOptions, HttpTimeouts, MAX_TRANSITION_DURATION_MS, ResourceId, ResourceType,
-    RetryPolicy, SceneCreate, SmartSceneCreate, SmartSceneUpdate,
+    GroupCreate, GroupUpdate, HueClient, HueClientOptions, HttpTimeouts, MAX_TRANSITION_DURATION_MS,
+    ResourceId, ResourceType, RetryPolicy, SceneCreate, SmartSceneCreate, SmartSceneUpdate,
 };
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -1647,6 +1647,347 @@ fn scheduling_command_http_errors_preserve_redaction_and_diagnostics() {
             .expect_err("missing scene delete");
         assert_eq!(error.category(), ErrorCategory::NotFound);
         assert_eq!(server.requests().len(), 3);
+        server.stop().await;
+    });
+}
+
+fn room_create_request() -> GroupCreate {
+    serde_json::from_value(json!({
+        "metadata": {
+            "name": "Living",
+            "archetype": "living_room",
+            "appdata": "app-data",
+            "image": {"rid": "image-1", "rtype": "public_image"}
+        },
+        "children": [{"rid": "device-1", "rtype": "device"}]
+    }))
+    .expect("room create request")
+}
+
+fn zone_create_request() -> GroupCreate {
+    serde_json::from_value(json!({
+        "metadata": {"name": "Kitchen lights", "archetype": "kitchen"},
+        "children": [{"rid": "light-1", "rtype": "light"}]
+    }))
+    .expect("zone create request")
+}
+
+#[test]
+fn room_and_zone_lifecycle_methods_send_bodies_and_confirm_identifiers() {
+    runtime().block_on(async {
+        let server = MockBridge::start(vec![
+            (
+                "POST",
+                "/clip/v2/resource/room",
+                ok_command(vec![target_identifier("room-new", "room")]),
+            ),
+            (
+                "PUT",
+                "/clip/v2/resource/room/room-1",
+                ok_command(vec![target_identifier("room-1", "room")]),
+            ),
+            (
+                "DELETE",
+                "/clip/v2/resource/room/room-1",
+                ok_command(vec![target_identifier("room-1", "room")]),
+            ),
+            (
+                "POST",
+                "/clip/v2/resource/zone",
+                ok_command(vec![target_identifier("zone-new", "zone")]),
+            ),
+            (
+                "PUT",
+                "/clip/v2/resource/zone/zone-1",
+                ok_command(vec![target_identifier("zone-1", "zone")]),
+            ),
+            (
+                "DELETE",
+                "/clip/v2/resource/zone/zone-1",
+                ok_command(vec![target_identifier("zone-1", "zone")]),
+            ),
+        ])
+        .await;
+        let client = client_for(&server);
+        let created_room = client
+            .create_room(&room_create_request())
+            .await
+            .expect("create room");
+        assert_eq!(created_room.as_str(), "room-new");
+        let room_id = ResourceId::parse("room-1").expect("room id");
+        let metadata_update: GroupUpdate =
+            serde_json::from_value(json!({"metadata": {"name": "Renamed"}}))
+                .expect("room metadata update");
+        client
+            .update_room(&room_id, &metadata_update)
+            .await
+            .expect("update room metadata");
+        let children_update: GroupUpdate = serde_json::from_value(json!({
+            "children": [{"rid": "device-1", "rtype": "device"}]
+        }))
+        .expect("room children update");
+        client
+            .update_room(&room_id, &children_update)
+            .await
+            .expect("update room children");
+        client.delete_room(&room_id).await.expect("delete room");
+
+        let created_zone = client
+            .create_zone(&zone_create_request())
+            .await
+            .expect("create zone");
+        assert_eq!(created_zone.as_str(), "zone-new");
+        let zone_id = ResourceId::parse("zone-1").expect("zone id");
+        let zone_update: GroupUpdate =
+            serde_json::from_value(json!({"children": []})).expect("zone children update");
+        client
+            .update_zone(&zone_id, &zone_update)
+            .await
+            .expect("update zone children");
+        client.delete_zone(&zone_id).await.expect("delete zone");
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 7);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].target, "/clip/v2/resource/room");
+        let room_body: Value =
+            serde_json::from_str(&requests[0].body).expect("room create body");
+        assert_eq!(room_body["metadata"]["name"], "Living");
+        assert_eq!(room_body["metadata"]["archetype"], "living_room");
+        assert_eq!(room_body["metadata"]["appdata"], "app-data");
+        assert_eq!(room_body["metadata"]["image"]["rid"], "image-1");
+        assert_eq!(room_body["children"][0]["rid"], "device-1");
+        assert_eq!(room_body["children"][0]["rtype"], "device");
+        assert_eq!(requests[1].method, "PUT");
+        assert_eq!(requests[1].target, "/clip/v2/resource/room/room-1");
+        let metadata_body: Value =
+            serde_json::from_str(&requests[1].body).expect("room metadata body");
+        assert_eq!(metadata_body, json!({"metadata": {"name": "Renamed"}}));
+        assert_eq!(requests[2].method, "PUT");
+        assert_eq!(requests[2].target, "/clip/v2/resource/room/room-1");
+        let children_body: Value =
+            serde_json::from_str(&requests[2].body).expect("room children body");
+        assert_eq!(
+            children_body,
+            json!({"children": [{"rid": "device-1", "rtype": "device"}]})
+        );
+        assert_eq!(requests[3].method, "DELETE");
+        assert_eq!(requests[3].target, "/clip/v2/resource/room/room-1");
+        assert!(requests[3].body.is_empty());
+        assert_eq!(requests[4].method, "POST");
+        assert_eq!(requests[4].target, "/clip/v2/resource/zone");
+        let zone_body: Value = serde_json::from_str(&requests[4].body).expect("zone create body");
+        assert_eq!(zone_body["metadata"]["name"], "Kitchen lights");
+        assert_eq!(zone_body["metadata"]["archetype"], "kitchen");
+        assert!(zone_body["metadata"].get("appdata").is_none());
+        assert!(zone_body["metadata"].get("image").is_none());
+        assert_eq!(zone_body["children"][0]["rid"], "light-1");
+        assert_eq!(zone_body["children"][0]["rtype"], "light");
+        assert_eq!(requests[5].method, "PUT");
+        assert_eq!(requests[5].target, "/clip/v2/resource/zone/zone-1");
+        let zone_update_body: Value =
+            serde_json::from_str(&requests[5].body).expect("zone update body");
+        assert_eq!(zone_update_body, json!({"children": []}));
+        assert_eq!(requests[6].method, "DELETE");
+        assert_eq!(requests[6].target, "/clip/v2/resource/zone/zone-1");
+        assert!(requests[6].body.is_empty());
+        server.stop().await;
+    });
+}
+
+#[test]
+fn room_and_zone_lifecycle_validation_errors_send_no_request() {
+    runtime().block_on(async {
+        let server = MockBridge::start(Vec::<(String, String, MockResponse)>::new()).await;
+        let client = client_for(&server);
+
+        let invalid_room_create: GroupCreate = serde_json::from_value(json!({
+            "metadata": {"name": "Bad child", "archetype": "living_room"},
+            "children": [{"rid": "light-1", "rtype": "light"}]
+        }))
+        .expect("decode invalid room create");
+        let error = client
+            .create_room(&invalid_room_create)
+            .await
+            .expect_err("room light child");
+        assert_eq!(error.category(), ErrorCategory::Validation);
+        assert!(error.context().contains("device"));
+
+        let missing_archetype: GroupCreate = serde_json::from_value(json!({
+            "metadata": {"name": "No archetype"},
+            "children": []
+        }))
+        .expect("decode missing archetype");
+        let error = client
+            .create_room(&missing_archetype)
+            .await
+            .expect_err("missing archetype");
+        assert_eq!(error.category(), ErrorCategory::Validation);
+        assert!(error.context().contains("archetype"));
+
+        let invalid_zone_create: GroupCreate = serde_json::from_value(json!({
+            "metadata": {"name": "Bad child", "archetype": "kitchen"},
+            "children": [{"rid": "device-1", "rtype": "device"}]
+        }))
+        .expect("decode invalid zone create");
+        let error = client
+            .create_zone(&invalid_zone_create)
+            .await
+            .expect_err("zone device child");
+        assert_eq!(error.category(), ErrorCategory::Validation);
+        assert!(error.context().contains("light"));
+
+        let empty_update = GroupUpdate::new();
+        let room_id = ResourceId::parse("room-1").expect("room id");
+        let error = client
+            .update_room(&room_id, &empty_update)
+            .await
+            .expect_err("empty room update");
+        assert_eq!(error.category(), ErrorCategory::Validation);
+        assert!(error.context().contains("at least one field"));
+
+        let empty_metadata: GroupUpdate =
+            serde_json::from_value(json!({"metadata": {}})).expect("empty metadata update");
+        let error = client
+            .update_room(&room_id, &empty_metadata)
+            .await
+            .expect_err("empty metadata update");
+        assert_eq!(error.category(), ErrorCategory::Validation);
+        assert!(error.context().contains("at least one field"));
+
+        let duplicate_zone_children: GroupUpdate = serde_json::from_value(json!({
+            "children": [
+                {"rid": "light-1", "rtype": "light"},
+                {"rid": "light-1", "rtype": "light"}
+            ]
+        }))
+        .expect("duplicate zone children");
+        let zone_id = ResourceId::parse("zone-1").expect("zone id");
+        let error = client
+            .update_zone(&zone_id, &duplicate_zone_children)
+            .await
+            .expect_err("duplicate zone children");
+        assert_eq!(error.category(), ErrorCategory::Validation);
+        assert!(error.context().contains("duplicate"));
+
+        assert!(serde_json::from_value::<GroupCreate>(json!({
+            "metadata": {"name": "Bad archetype", "archetype": "ballroom"},
+            "children": []
+        }))
+        .is_err());
+        assert_eq!(server.requests().len(), 0);
+        server.stop().await;
+    });
+}
+
+#[test]
+fn room_and_zone_lifecycle_bridge_errors_are_mapped() {
+    runtime().block_on(async {
+        let server = MockBridge::start(vec![
+            (
+                "POST",
+                "/clip/v2/resource/room",
+                error_envelope(400, &format!("Invalid children {APP_KEY}")),
+            ),
+            (
+                "PUT",
+                "/clip/v2/resource/room/room-err",
+                error_envelope(400, "Invalid children"),
+            ),
+            (
+                "DELETE",
+                "/clip/v2/resource/room/room-missing",
+                MockResponse::status(404, error_body(404, "not found")),
+            ),
+            (
+                "POST",
+                "/clip/v2/resource/zone",
+                ok_command(vec![target_identifier("zone-new", "room")]),
+            ),
+            (
+                "PUT",
+                "/clip/v2/resource/zone/zone-err",
+                error_envelope(400, "device is not allowed"),
+            ),
+            (
+                "DELETE",
+                "/clip/v2/resource/zone/zone-unconfirmed",
+                ok_command(vec![target_identifier("other", "zone")]),
+            ),
+        ])
+        .await;
+        let client = client_for(&server);
+
+        let error = client
+            .create_room(&room_create_request())
+            .await
+            .expect_err("room create rejection");
+        assert_eq!(error.category(), ErrorCategory::Rejected);
+        assert_eq!(
+            error.diagnostics(),
+            &[format!("Invalid children [REDACTED]")]
+        );
+        assert!(error.context().contains("room create"));
+        assert!(!format!("{error} {error:?}").contains(APP_KEY));
+
+        let metadata_update: GroupUpdate =
+            serde_json::from_value(json!({"metadata": {"name": "Renamed"}}))
+                .expect("metadata update");
+        let error = client
+            .update_room(
+                &ResourceId::parse("room-err").expect("room id"),
+                &metadata_update,
+            )
+            .await
+            .expect_err("room update rejection");
+        assert_eq!(error.category(), ErrorCategory::Rejected);
+        assert_eq!(error.diagnostics(), &["Invalid children".to_owned()]);
+        assert!(error.context().contains("room room-err"));
+        assert!(!format!("{error} {error:?}").contains(APP_KEY));
+
+        let error = client
+            .delete_room(&ResourceId::parse("room-missing").expect("room id"))
+            .await
+            .expect_err("missing room delete");
+        assert_eq!(error.category(), ErrorCategory::NotFound);
+        assert!(error.context().contains("room room-missing was not found"));
+        assert!(!format!("{error} {error:?}").contains(APP_KEY));
+
+        let error = client
+            .create_zone(&zone_create_request())
+            .await
+            .expect_err("zone create unconfirmed");
+        assert_eq!(error.category(), ErrorCategory::Protocol);
+        assert!(
+            error
+                .context()
+                .contains("command response did not confirm the target resource")
+        );
+
+        let zone_update: GroupUpdate =
+            serde_json::from_value(json!({"children": []})).expect("zone update");
+        let error = client
+            .update_zone(
+                &ResourceId::parse("zone-err").expect("zone id"),
+                &zone_update,
+            )
+            .await
+            .expect_err("zone update rejection");
+        assert_eq!(error.category(), ErrorCategory::Rejected);
+        assert_eq!(error.diagnostics(), &["device is not allowed".to_owned()]);
+        assert!(error.context().contains("zone zone-err"));
+
+        let error = client
+            .delete_zone(&ResourceId::parse("zone-unconfirmed").expect("zone id"))
+            .await
+            .expect_err("zone delete unconfirmed");
+        assert_eq!(error.category(), ErrorCategory::Protocol);
+        assert!(
+            error
+                .context()
+                .contains("command response did not confirm the target resource")
+        );
+        assert_eq!(server.requests().len(), 6);
         server.stop().await;
     });
 }

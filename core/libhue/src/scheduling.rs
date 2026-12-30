@@ -19,7 +19,7 @@ pub const MAX_CONFIGURATION_SCHEMA_NODES: usize = 1024;
 pub const MAX_CONFIGURATION_VALIDATION_STEPS: usize = 4096;
 pub const MAX_CONFIGURATION_ERRORS: usize = 16;
 
-fn validate_resource_name(name: Option<&str>) -> Result<(), HueError> {
+pub(crate) fn validate_resource_name(name: Option<&str>) -> Result<(), HueError> {
     match name {
         Some(value)
             if !value.trim().is_empty() && value.chars().count() <= MAX_RESOURCE_NAME_LEN =>

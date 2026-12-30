@@ -387,8 +387,18 @@ impl HueClient {
         fetch_list(self, "/clip/v2/resource/room", "room list").await
     }
 
+    pub async fn get_room(&self, id: &ResourceId) -> Result<RoomResource, HueError> {
+        let path = format!("/clip/v2/resource/room/{}", id.as_str());
+        fetch_single(self, &path, &format!("room {id}")).await
+    }
+
     pub async fn list_zones(&self) -> Result<Vec<ZoneResource>, HueError> {
         fetch_list(self, "/clip/v2/resource/zone", "zone list").await
+    }
+
+    pub async fn get_zone(&self, id: &ResourceId) -> Result<ZoneResource, HueError> {
+        let path = format!("/clip/v2/resource/zone/{}", id.as_str());
+        fetch_single(self, &path, &format!("zone {id}")).await
     }
 
     pub async fn list_grouped_lights(&self) -> Result<Vec<GroupedLightResource>, HueError> {
@@ -398,6 +408,14 @@ impl HueClient {
             "grouped light list",
         )
         .await
+    }
+
+    pub async fn get_grouped_light(
+        &self,
+        id: &ResourceId,
+    ) -> Result<GroupedLightResource, HueError> {
+        let path = format!("/clip/v2/resource/grouped_light/{}", id.as_str());
+        fetch_single(self, &path, &format!("grouped light {id}")).await
     }
 
     pub async fn list_scenes(&self) -> Result<Vec<SceneResource>, HueError> {

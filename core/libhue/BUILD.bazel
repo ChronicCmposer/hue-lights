@@ -10,6 +10,7 @@ rust_library(
         "src/endpoint.rs",
         "src/error.rs",
         "src/events.rs",
+        "src/groups.rs",
         "src/lib.rs",
         "src/models.rs",
         "src/mutations.rs",

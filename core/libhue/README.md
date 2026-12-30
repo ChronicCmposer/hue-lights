@@ -59,6 +59,7 @@ multiple distinct bridges return a `discovery` error that lists the candidates.
 | `DiagnosticResourceType` | Closed allowlist of read-only diagnostic resource types |
 | `LightState`, `GroupedLightState`, `SceneRecall` and nested state types | Writable state models |
 | `SmartSceneCreate`, `SmartSceneUpdate`, `BehaviorInstanceCreate`, `BehaviorInstanceUpdate`, `SceneCreate`, `MAX_TRANSITION_DURATION_MS` | Scheduling and scene write inputs with validation |
+| `GroupCreate`, `GroupUpdate`, `GroupMetadataInput`, `RoomArchetype` | Room and zone write inputs, metadata, and CLIP room-archetype enum |
 | `MutationResult` | Result of a light, grouped-light, or scene mutation |
 | `GroupView`, `GroupKind`, `build_group_views` | Unified room and zone views |
 | `EventStream`, `EventBatch`, `EventMessage`, `EventResource`, `EventOperation` | SSE event stream |
@@ -89,7 +90,9 @@ lets callers set timeouts and retries:
 | `bridge_info()` | `BridgeResource` |
 | `list_lights()`, `get_light(id)` | `Vec<LightResource>`, `LightResource` |
 | `list_zigbee_device_discoveries()`, `get_zigbee_device_discovery(id)` | `Vec<ZigbeeDeviceDiscoveryResource>`, `ZigbeeDeviceDiscoveryResource` |
-| `list_rooms()`, `list_zones()`, `list_grouped_lights()` | Typed resource lists |
+| `list_rooms()`, `get_room(id)` | `Vec<RoomResource>`, `RoomResource` |
+| `list_zones()`, `get_zone(id)` | `Vec<ZoneResource>`, `ZoneResource` |
+| `list_grouped_lights()`, `get_grouped_light(id)` | `Vec<GroupedLightResource>`, `GroupedLightResource` |
 | `list_scenes()` | `Vec<SceneResource>` |
 | `list_groups()`, `get_group(id)` | Unified `GroupView` values built from rooms, zones, grouped lights, and lights |
 | `list_smart_scenes()`, `get_smart_scene(id)` | `Vec<SmartSceneResource>`, `SmartSceneResource` |
@@ -133,12 +136,33 @@ derived by the harness from observed writes and its injected clock.
 | `delete_behavior_instance(id)` | `DELETE /clip/v2/resource/behavior_instance/<id>` | Resource ID validated at parse |
 | `create_scene(request)` | `POST /clip/v2/resource/scene` | `SceneCreate::validate` |
 | `delete_scene(id)` | `DELETE /clip/v2/resource/scene/<id>` | Resource ID validated at parse |
+| `create_room(request)` | `POST /clip/v2/resource/room` | `GroupCreate::validate(GroupKind::Room)` |
+| `update_room(id, request)` | `PUT /clip/v2/resource/room/<id>` | `GroupUpdate::validate(GroupKind::Room)` |
+| `delete_room(id)` | `DELETE /clip/v2/resource/room/<id>` | Resource ID validated at parse |
+| `create_zone(request)` | `POST /clip/v2/resource/zone` | `GroupCreate::validate(GroupKind::Zone)` |
+| `update_zone(id, request)` | `PUT /clip/v2/resource/zone/<id>` | `GroupUpdate::validate(GroupKind::Zone)` |
+| `delete_zone(id)` | `DELETE /clip/v2/resource/zone/<id>` | Resource ID validated at parse |
 
 State mutations return `MutationResult` with `resource_id()`,
 `resource_type()`, the applied state (or recall), and empty `diagnostics()`.
-Scheduling and scene create calls return the new `ResourceId`; update and delete
-calls return `Ok(())`. A state payload must set at least one field, and it
-serializes only the fields that were set. Omitted fields stay unchanged.
+Scheduling, scene, room, and zone create calls return the new `ResourceId`;
+update and delete calls return `Ok(())`. A state payload must set at least one
+field, and it serializes only the fields that were set. Omitted fields stay
+unchanged.
+
+Room and zone writes use the shared `GroupCreate`, `GroupUpdate`, and
+`GroupMetadataInput` models. Metadata accepts optional `name`, `archetype`,
+`appdata`, and `image`; `name` is 1 to 32 characters, `appdata` is 1 to 16
+characters, and `archetype` is the CLIP room-archetype enum (`RoomArchetype`,
+40 values such as `living_room`, `kitchen`, `top_floor`, and `other`) validated
+locally. Create requires metadata `name` and `archetype` and always serializes a
+`children` array, which may be empty. Update requires at least one non-empty
+field and accepts metadata, a full replacement `children` list, or both; only
+set fields are serialized. Room children accept only `device` references and
+zone children accept only `light` references, with duplicate references
+rejected before any request. Children writes replace the whole list and the
+bridge supports no conditional write, so callers must do a live
+read-modify-write; emptying a group deletes its grouped-light service.
 
 Any non-empty bridge `errors` list in a mutation response is a rejection: the
 call returns `HueError::rejected` with the redacted `errors[].description`
@@ -230,4 +254,6 @@ Run them with `--test_arg=--ignored` after setting `HUE_LIVE_BRIDGE=1` and the
 trust variables, plus either `HUE_BRIDGE_HOST` or a reachable SSDP bridge.
 Mutation roundtrip tests additionally require `HUE_LIVE_MUTATE=1`; each captures
 the original state, applies a scoped change, and restores the original state.
+Room and zone lifecycle mutation coverage also restores the first room's original
+metadata and children and deletes any temporary room or zone it creates.
 The full repository gate is `bazel run //tools:verify`.
