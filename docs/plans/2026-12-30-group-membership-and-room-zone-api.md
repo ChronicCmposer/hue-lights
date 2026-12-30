@@ -1,6 +1,6 @@
 ---
 status: in-progress
-phase: 3
+phase: 4
 updated: 2026-12-30
 ---
 
@@ -209,27 +209,27 @@ temporarily suppresses its action in scenes tied to that group and re-adding res
 
 ### Phase P4: core/tools membership tool and no-op result contract
 
-- [ ] P4.1 Add `WriteStatus::Unchanged` and `WriteReason::NoChange` (or equivalent serialized
+- [x] P4.1 Add `WriteStatus::Unchanged` and `WriteReason::NoChange` (or equivalent serialized
   `unchanged` / `no_change` values) to the shared `core/tools/src/backend.rs` result contract
   and update existing status/reason serialization tests/docs without changing existing write
   meanings.
-- [ ] P4.2 Add the `hue_set_group_members` schema and definition in
+- [x] P4.2 Add the `hue_set_group_members` schema and definition in
   `core/tools/src/schema.rs`: `targets` array 1–32; per-target `group` selector, optional `add`
   and `remove` arrays (member selector id/name plus kind `light`|`device`), per-target
   `allow_empty` and `allow_room_reassign` defaulting false, plus top-level `request_id`/`verify`.
   Reject empty target changes; keep strict unknown-field and enum validation.
-- [ ] P4.3 Extend `HueBackend` and handler in `core/tools/src/mutation_tools.rs` with a
+- [x] P4.3 Extend `HueBackend` and handler in `core/tools/src/mutation_tools.rs` with a
   membership request/result model covering per-target deltas, safety flags, changed/added/
   removed/affected IDs, device IDs, affected scene/smart-scene/behavior-instance IDs, and
   no-op `unchanged`/`no_change` results. Validate selectors and target overlaps at the tool
   boundary; leave resolution-dependent validation to the backend.
-- [ ] P4.4 Add fake-backend tests in `core/tools/tests/mutation_tools_test.rs` for schema
+- [x] P4.4 Add fake-backend tests in `core/tools/tests/mutation_tools_test.rs` for schema
   validation, multiple targets, member selector kinds, per-target flags, no-op serialization,
   request-id echo, and error envelopes. Update `core/tools/README.md`.
-- [ ] P4.5 Verify:
+- [x] P4.5 Verify:
   `bazel build //core/tools/... --jobs=1` and
   `bazel test //core/tools:read_tools_test //core/tools:mutation_tools_test --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P4.6 Review the diff, classify and log defects (`P4-NN` or `No defects found.`), update
+- [x] P4.6 Review the diff, classify and log defects (`P4-NN` or `No defects found.`), update
   the plan copies, and commit locally.
 
 ### Phase P5: harness backend group lifecycle execution
@@ -319,3 +319,5 @@ temporarily suppresses its action in scenes tied to that group and re-adding res
 - 2026-12-30: Phase P2 complete (P2.1-P2.5). Added `core/libhue/src/groups.rs` with the 40-value `RoomArchetype` enum, `GroupMetadataInput` (`name`, `archetype`, `appdata`, `image`), `GroupCreate`, and `GroupUpdate`; metadata, archetype, non-empty update, set-field-only serialization, and room `device`/zone `light` child-reference validation with duplicate rejection are enforced locally. Added `get_room`, `get_zone`, and `get_grouped_light` client reads and `create_room`, `update_room`, `delete_room`, `create_zone`, `update_zone`, and `delete_zone` writes over shared internal room/zone request helpers with POST/PUT/DELETE envelope confirmation, error mapping, and redaction. Added hermetic coverage in `state_test.rs`, `mutation_test.rs`, and `resource_test.rs` plus opt-in live mutation coverage in `live_test.rs` that restores original room metadata/children and deletes temporary room/zone groups; updated `core/libhue/README.md`. Verification: `bazel build //core/libhue/... --jobs=1` passed (11 targets); `bazel test //core/libhue:models_test //core/libhue:resource_test //core/libhue:mutation_test //core/libhue:state_test --jobs=1 --nocache_test_results --test_output=errors` passed 4/4. Review found no defects; no open Critical or High defect; committed locally in `/root/dev/hue-lights`; Phase P3 may proceed.
 
 - 2026-12-30: Phase P3 complete (P3.1-P3.5). Added `hue_create_group`, `hue_update_group`, and `hue_delete_group` tool constants, strict additional-properties-false schemas, group metadata input with the 40-value local room-archetype enum, group/member selector schemas with exactly one of id or name, and tool definitions in resource order. Extended `HueBackend` with create/update/delete group lifecycle methods and verification variants plus `GroupSelector`, `GroupMemberSelector`, `GroupMemberKind`, `GroupCreateRequest`, `GroupWriteState`/`GroupWriteResult`, and `group_delete_dependents_error` carrying dependent counts and IDs. Implemented strict argument parsing and handlers in `mutation_tools.rs` reusing libhue validation and `HueWriteResult` serialization; lifecycle tools use the existing write statuses. Added fake-backend and schema tests covering tool order/count, metadata and archetype validation, optional create members and `allow_room_reassign`, update selector resolution and metadata-only updates, delete `force`, verification forwarding, request-id echo, result state reporting, validation errors without backend calls, and error envelopes; updated `core/tools/README.md`. Verification: `bazel build //core/tools/... --jobs=1` passed (3 targets); `bazel test //core/tools:read_tools_test //core/tools:mutation_tools_test --jobs=1 --nocache_test_results --test_output=errors` passed 2/2. Review found no defects; no open Critical or High defect; committed locally in `/root/dev/hue-lights`; Phase P4 may proceed.
+
+- 2026-12-30: Phase P4 complete (P4.1-P4.6). Added `WriteStatus::Unchanged` (`unchanged`, non-failure) and `WriteReason::NoChange` (`no_change`) with serialization/no-op contract tests and updated the harness scheduler status mapping for the new variant without changing existing write meanings. Added the `hue_set_group_members` tool constant, strict schema (1-32 targets, per-target `group` selector, optional `add`/`remove` member arrays up to 64, `allow_empty`/`allow_room_reassign` booleans, top-level `request_id`/`verify`), tool definition in resource order, and handler dispatch. Added `GroupMembershipTarget`, `GroupMembershipWriteState`/`GroupMembershipResult`, and `HueBackend::set_group_members`/`set_group_members_with_verification` with a default validation error until P6 implements the backend; result state covers per-target deltas, safety flags, added/removed/affected light IDs, device IDs, prior room IDs, affected scene/smart-scene/behavior-instance IDs, and grouped-light ID/presence. Tool-boundary validation rejects empty target changes, duplicate/overlapping member selectors, duplicate targets, explicit-zone device selectors, unknown fields, malformed selectors, and target/member limits without calling the backend; resolution-dependent validation stays with P6. Handler preserves existing write result fields and error envelopes with `results`, diagnostics, and request-id echo, and aggregates `unchanged`/`applied_*`/failure statuses. Added fake-backend and schema tests for tool order/count (34 tools), schema strictness, multiple targets, member selector kinds, per-target flags, no-op `unchanged`/`no_change` serialization, result state builders, request-id echo, error/validation envelopes, and backend validation-error mapping; updated `core/tools/README.md`. Verification: `bazel build //core/tools/... --jobs=1` passed (3 targets); `bazel test //core/tools:read_tools_test //core/tools:mutation_tools_test --jobs=1 --nocache_test_results --test_output=errors` passed 2/2. Review found no defects; no open Critical or High defect; committed locally in `/root/dev/hue-lights`; Phase P5 may proceed.

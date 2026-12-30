@@ -642,6 +642,189 @@ impl GroupWriteState {
 
 pub type GroupWriteResult = HueWriteResult<GroupWriteState>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupMembershipTarget {
+    group: GroupSelector,
+    add: Vec<GroupMemberSelector>,
+    remove: Vec<GroupMemberSelector>,
+    allow_empty: bool,
+    allow_room_reassign: bool,
+}
+
+impl GroupMembershipTarget {
+    pub fn new(
+        group: GroupSelector,
+        add: Vec<GroupMemberSelector>,
+        remove: Vec<GroupMemberSelector>,
+        allow_empty: bool,
+        allow_room_reassign: bool,
+    ) -> Self {
+        Self {
+            group,
+            add,
+            remove,
+            allow_empty,
+            allow_room_reassign,
+        }
+    }
+
+    pub fn group(&self) -> &GroupSelector {
+        &self.group
+    }
+
+    pub fn add(&self) -> &[GroupMemberSelector] {
+        &self.add
+    }
+
+    pub fn remove(&self) -> &[GroupMemberSelector] {
+        &self.remove
+    }
+
+    pub fn allow_empty(&self) -> bool {
+        self.allow_empty
+    }
+
+    pub fn allow_room_reassign(&self) -> bool {
+        self.allow_room_reassign
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct GroupMembershipWriteState {
+    kind: GroupKind,
+    changed: bool,
+    added_light_ids: Vec<ResourceId>,
+    removed_light_ids: Vec<ResourceId>,
+    affected_light_ids: Vec<ResourceId>,
+    device_ids: Vec<ResourceId>,
+    affected_scene_ids: Vec<ResourceId>,
+    affected_smart_scene_ids: Vec<ResourceId>,
+    affected_behavior_instance_ids: Vec<ResourceId>,
+    prior_room_ids: Vec<ResourceId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grouped_light_id: Option<ResourceId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grouped_light_present: Option<bool>,
+}
+
+impl GroupMembershipWriteState {
+    pub fn new(kind: GroupKind) -> Self {
+        Self {
+            kind,
+            changed: false,
+            added_light_ids: Vec::new(),
+            removed_light_ids: Vec::new(),
+            affected_light_ids: Vec::new(),
+            device_ids: Vec::new(),
+            affected_scene_ids: Vec::new(),
+            affected_smart_scene_ids: Vec::new(),
+            affected_behavior_instance_ids: Vec::new(),
+            prior_room_ids: Vec::new(),
+            grouped_light_id: None,
+            grouped_light_present: None,
+        }
+    }
+
+    pub fn with_changed(mut self, changed: bool) -> Self {
+        self.changed = changed;
+        self
+    }
+
+    pub fn with_light_ids(
+        mut self,
+        added_light_ids: Vec<ResourceId>,
+        removed_light_ids: Vec<ResourceId>,
+        affected_light_ids: Vec<ResourceId>,
+    ) -> Self {
+        self.added_light_ids = added_light_ids;
+        self.removed_light_ids = removed_light_ids;
+        self.affected_light_ids = affected_light_ids;
+        self
+    }
+
+    pub fn with_device_ids(mut self, device_ids: Vec<ResourceId>) -> Self {
+        self.device_ids = device_ids;
+        self
+    }
+
+    pub fn with_affected_resources(
+        mut self,
+        affected_scene_ids: Vec<ResourceId>,
+        affected_smart_scene_ids: Vec<ResourceId>,
+        affected_behavior_instance_ids: Vec<ResourceId>,
+    ) -> Self {
+        self.affected_scene_ids = affected_scene_ids;
+        self.affected_smart_scene_ids = affected_smart_scene_ids;
+        self.affected_behavior_instance_ids = affected_behavior_instance_ids;
+        self
+    }
+
+    pub fn with_prior_room_ids(mut self, prior_room_ids: Vec<ResourceId>) -> Self {
+        self.prior_room_ids = prior_room_ids;
+        self
+    }
+
+    pub fn with_grouped_light(
+        mut self,
+        grouped_light_id: Option<ResourceId>,
+        present: bool,
+    ) -> Self {
+        self.grouped_light_id = grouped_light_id;
+        self.grouped_light_present = Some(present);
+        self
+    }
+
+    pub fn kind(&self) -> GroupKind {
+        self.kind
+    }
+
+    pub fn changed(&self) -> bool {
+        self.changed
+    }
+
+    pub fn added_light_ids(&self) -> &[ResourceId] {
+        &self.added_light_ids
+    }
+
+    pub fn removed_light_ids(&self) -> &[ResourceId] {
+        &self.removed_light_ids
+    }
+
+    pub fn affected_light_ids(&self) -> &[ResourceId] {
+        &self.affected_light_ids
+    }
+
+    pub fn device_ids(&self) -> &[ResourceId] {
+        &self.device_ids
+    }
+
+    pub fn affected_scene_ids(&self) -> &[ResourceId] {
+        &self.affected_scene_ids
+    }
+
+    pub fn affected_smart_scene_ids(&self) -> &[ResourceId] {
+        &self.affected_smart_scene_ids
+    }
+
+    pub fn affected_behavior_instance_ids(&self) -> &[ResourceId] {
+        &self.affected_behavior_instance_ids
+    }
+
+    pub fn prior_room_ids(&self) -> &[ResourceId] {
+        &self.prior_room_ids
+    }
+
+    pub fn grouped_light_id(&self) -> Option<&ResourceId> {
+        self.grouped_light_id.as_ref()
+    }
+
+    pub fn grouped_light_present(&self) -> Option<bool> {
+        self.grouped_light_present
+    }
+}
+
+pub type GroupMembershipResult = HueWriteResult<GroupMembershipWriteState>;
+
 pub fn group_delete_dependents_error(
     kind: GroupKind,
     id: &ResourceId,
@@ -753,6 +936,7 @@ impl VerificationAttempt {
 pub enum WriteStatus {
     AppliedVerified,
     AppliedUnverified,
+    Unchanged,
     Partial,
     Rejected,
     TransportError,
@@ -763,6 +947,7 @@ impl WriteStatus {
         match self {
             Self::AppliedVerified => "applied_verified",
             Self::AppliedUnverified => "applied_unverified",
+            Self::Unchanged => "unchanged",
             Self::Partial => "partial",
             Self::Rejected => "rejected",
             Self::TransportError => "transport_error",
@@ -777,7 +962,7 @@ impl WriteStatus {
         match self {
             Self::Partial | Self::Rejected => Some("rejected"),
             Self::TransportError => Some("transport_error"),
-            Self::AppliedVerified | Self::AppliedUnverified => None,
+            Self::AppliedVerified | Self::AppliedUnverified | Self::Unchanged => None,
         }
     }
 }
@@ -787,6 +972,7 @@ impl WriteStatus {
 pub enum WriteReason {
     Confirmed,
     NoStateEcho,
+    NoChange,
     VerificationDisabled,
     HttpError,
     Rejected,
@@ -798,6 +984,7 @@ impl WriteReason {
         match self {
             Self::Confirmed => "confirmed",
             Self::NoStateEcho => "no_state_echo",
+            Self::NoChange => "no_change",
             Self::VerificationDisabled => "verification_disabled",
             Self::HttpError => "http_error",
             Self::Rejected => "rejected",
@@ -1552,6 +1739,25 @@ pub trait HueBackend: Send + Sync {
     ) -> HueResult<GroupWriteResult> {
         let _ = verification;
         self.delete_group(selector, force)
+    }
+
+    fn set_group_members(
+        &self,
+        targets: &[GroupMembershipTarget],
+    ) -> HueResult<Vec<GroupMembershipResult>> {
+        let _ = targets;
+        Err(HueError::validation(
+            "group membership writes are not supported by this backend",
+        ))
+    }
+
+    fn set_group_members_with_verification(
+        &self,
+        targets: &[GroupMembershipTarget],
+        verification: Verification,
+    ) -> HueResult<Vec<GroupMembershipResult>> {
+        let _ = verification;
+        self.set_group_members(targets)
     }
 
     fn create_scheduled(

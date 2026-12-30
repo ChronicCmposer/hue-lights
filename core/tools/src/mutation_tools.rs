@@ -19,9 +19,9 @@ use crate::arguments::{
 };
 use crate::backend::{
     BrightnessAdjustment, DEFAULT_VERIFY_POLL_MS, GroupCreateRequest, GroupMemberKind,
-    GroupMemberSelector, GroupSelector, HueBackend, HueWriteResult, MAX_VERIFY_MAX_MS,
-    MAX_VERIFY_POLL_MS, SceneRecallResult, TargetKind, TargetSelector, TargetWrite,
-    TargetWriteResult, Verification, WriteStatus,
+    GroupMemberSelector, GroupMembershipResult, GroupMembershipTarget, GroupSelector, HueBackend,
+    HueWriteResult, MAX_VERIFY_MAX_MS, MAX_VERIFY_POLL_MS, SceneRecallResult, TargetKind,
+    TargetSelector, TargetWrite, TargetWriteResult, Verification, WriteStatus,
 };
 use crate::outcome::ToolFailure;
 use crate::schema::{
@@ -30,8 +30,9 @@ use crate::schema::{
     DELETE_GROUP_TOOL, DELETE_SCENE_TOOL, DELETE_SMART_SCENE_TOOL, EFFECT_VARIANTS,
     GRADIENT_MODE_VARIANTS, GROUP_KIND_VARIANTS, GROUP_MEMBER_KIND_VARIANTS, HUE_ADJUST_TOOL,
     HUE_SET_TOOL, MAX_GROUP_MEMBERS, MAX_SET_TARGETS, RECALL_ACTION_VARIANTS, RECALL_SCENE_TOOL,
-    SET_GROUP_TOOL, SET_LIGHT_TOOL, SIGNAL_VARIANTS, TARGET_KIND_VARIANTS,
-    UPDATE_BEHAVIOR_INSTANCE_TOOL, UPDATE_GROUP_TOOL, UPDATE_SMART_SCENE_TOOL,
+    SET_GROUP_MEMBERS_TOOL, SET_GROUP_TOOL, SET_LIGHT_TOOL, SIGNAL_VARIANTS,
+    TARGET_KIND_VARIANTS, UPDATE_BEHAVIOR_INSTANCE_TOOL, UPDATE_GROUP_TOOL,
+    UPDATE_SMART_SCENE_TOOL,
 };
 
 const STATE_ARGUMENT: &str = "state";
@@ -45,7 +46,9 @@ const INCLUDE_OFF_ARGUMENT: &str = "include_off";
 const GROUP_ARGUMENT: &str = "group";
 const METADATA_ARGUMENT: &str = "metadata";
 const ADD_ARGUMENT: &str = "add";
+const REMOVE_ARGUMENT: &str = "remove";
 const KIND_ARGUMENT: &str = "kind";
+const ALLOW_EMPTY_ARGUMENT: &str = "allow_empty";
 const ALLOW_ROOM_REASSIGN_ARGUMENT: &str = "allow_room_reassign";
 const FORCE_ARGUMENT: &str = "force";
 
@@ -295,6 +298,7 @@ pub(crate) fn dispatch(
         CREATE_GROUP_TOOL => Some(create_group(backend, arguments)),
         UPDATE_GROUP_TOOL => Some(update_group(backend, arguments)),
         DELETE_GROUP_TOOL => Some(delete_group(backend, arguments)),
+        SET_GROUP_MEMBERS_TOOL => Some(set_group_members(backend, arguments)),
         HUE_SET_TOOL => Some(set_targets(backend, arguments)),
         HUE_ADJUST_TOOL => Some(adjust_brightness(backend, arguments)),
         _ => None,
@@ -702,6 +706,15 @@ fn group_member_selector_key(selector: &GroupMemberSelector) -> String {
     }
 }
 
+fn group_selector_key(selector: &GroupSelector) -> String {
+    let kind = selector.kind().map(GroupKind::as_str).unwrap_or("*");
+    match (selector.id(), selector.name()) {
+        (Some(id), _) => format!("id:{kind}:{}", id.as_str()),
+        (_, Some(name)) => format!("name:{kind}:{}", name.to_lowercase()),
+        (None, None) => String::new(),
+    }
+}
+
 fn set_targets_payload(
     results: &[TargetWriteResult],
     request_id: Option<String>,
@@ -775,10 +788,9 @@ fn set_targets_payload(
     .with_request_id(request_id))
 }
 
-fn write_payload<S: Serialize>(
+fn write_result_fields<S: Serialize>(
     result: &HueWriteResult<S>,
-    request_id: Option<String>,
-) -> Result<Value, ToolFailure> {
+) -> Result<Map<String, Value>, ToolFailure> {
     let state = serde_json::to_value(result.state())
         .map_err(|_| ToolFailure::internal("failed to encode tool result"))?;
     let mut map = Map::new();
@@ -813,6 +825,14 @@ fn write_payload<S: Serialize>(
     if let Some(confirmed_at) = result.confirmed_at() {
         map.insert("confirmed_at".to_owned(), json!(confirmed_at));
     }
+    Ok(map)
+}
+
+fn write_payload<S: Serialize>(
+    result: &HueWriteResult<S>,
+    request_id: Option<String>,
+) -> Result<Value, ToolFailure> {
+    let mut map = write_result_fields(result)?;
     if (result.status().is_failure() || !result.verified())
         && !result.diagnostics().is_empty()
     {
@@ -1334,6 +1354,228 @@ fn delete_group(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, To
         .delete_group_with_verification(&selector, force, verification)
         .map_err(|error| ToolFailure::hue(error).with_request_id(request_id.clone()))?;
     write_payload(&result, request_id)
+}
+
+fn parse_membership_member_delta(
+    map: &Map<String, Value>,
+    argument: &str,
+    path: &str,
+    allow_device: bool,
+) -> Result<Vec<GroupMemberSelector>, ToolFailure> {
+    let Some(value) = map.get(argument) else {
+        return Ok(Vec::new());
+    };
+    let argument_path = join_path(path, argument);
+    let items = as_array(value, &argument_path)?;
+    if items.len() > MAX_GROUP_MEMBERS {
+        return Err(ToolFailure::validation(format!(
+            "argument {argument_path} allows at most {MAX_GROUP_MEMBERS} members"
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    let mut members = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let item_path = format!("{argument_path}.{index}");
+        let selector = parse_group_member_selector(item, &item_path, allow_device)?;
+        if !seen.insert(group_member_selector_key(&selector)) {
+            return Err(ToolFailure::validation(format!(
+                "duplicate member: {item_path}"
+            )));
+        }
+        members.push(selector);
+    }
+    Ok(members)
+}
+
+fn parse_membership_target(
+    value: &Value,
+    path: &str,
+) -> Result<GroupMembershipTarget, ToolFailure> {
+    let map = nested_object(value, path)?;
+    reject_unknown_fields(
+        map,
+        &[
+            GROUP_ARGUMENT,
+            ADD_ARGUMENT,
+            REMOVE_ARGUMENT,
+            ALLOW_EMPTY_ARGUMENT,
+            ALLOW_ROOM_REASSIGN_ARGUMENT,
+        ],
+        path,
+    )?;
+    let group = parse_group_selector(
+        required_field(map, GROUP_ARGUMENT, path)?,
+        &join_path(path, GROUP_ARGUMENT),
+    )?;
+    let allow_device = group.kind() != Some(GroupKind::Zone);
+    let add = parse_membership_member_delta(map, ADD_ARGUMENT, path, allow_device)?;
+    let remove = parse_membership_member_delta(map, REMOVE_ARGUMENT, path, allow_device)?;
+    if add.is_empty() && remove.is_empty() {
+        return Err(ToolFailure::validation(format!(
+            "argument {path} must add or remove at least one member"
+        )));
+    }
+    let add_keys: BTreeSet<String> = add.iter().map(group_member_selector_key).collect();
+    for (index, selector) in remove.iter().enumerate() {
+        if add_keys.contains(&group_member_selector_key(selector)) {
+            return Err(ToolFailure::validation(format!(
+                "member selector {path}.{REMOVE_ARGUMENT}.{index} cannot also be added"
+            )));
+        }
+    }
+    let allow_empty = match map.get(ALLOW_EMPTY_ARGUMENT) {
+        Some(item) => as_bool(item, &join_path(path, ALLOW_EMPTY_ARGUMENT))?,
+        None => false,
+    };
+    let allow_room_reassign = match map.get(ALLOW_ROOM_REASSIGN_ARGUMENT) {
+        Some(item) => as_bool(item, &join_path(path, ALLOW_ROOM_REASSIGN_ARGUMENT))?,
+        None => false,
+    };
+    Ok(GroupMembershipTarget::new(
+        group,
+        add,
+        remove,
+        allow_empty,
+        allow_room_reassign,
+    ))
+}
+
+fn parse_membership_targets(
+    map: &Map<String, Value>,
+) -> Result<Vec<GroupMembershipTarget>, ToolFailure> {
+    let target_values = as_array(
+        required_field(map, TARGETS_ARGUMENT, "")?,
+        TARGETS_ARGUMENT,
+    )?;
+    if target_values.is_empty() {
+        return Err(ToolFailure::validation(
+            "targets must contain at least one target",
+        ));
+    }
+    if target_values.len() > MAX_SET_TARGETS {
+        return Err(ToolFailure::validation(format!(
+            "targets must contain at most {MAX_SET_TARGETS} targets"
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    let mut targets = Vec::with_capacity(target_values.len());
+    for (index, value) in target_values.iter().enumerate() {
+        let path = format!("{TARGETS_ARGUMENT}.{index}");
+        let target = parse_membership_target(value, &path)?;
+        if !seen.insert(group_selector_key(target.group())) {
+            return Err(ToolFailure::validation(format!(
+                "duplicate target: {path}"
+            )));
+        }
+        targets.push(target);
+    }
+    Ok(targets)
+}
+
+fn aggregate_membership_status(results: &[GroupMembershipResult]) -> WriteStatus {
+    if results
+        .iter()
+        .all(|result| result.status() == WriteStatus::Unchanged)
+    {
+        return WriteStatus::Unchanged;
+    }
+    let verified = results.iter().filter(|result| result.verified()).count();
+    if verified == results.len() {
+        WriteStatus::AppliedVerified
+    } else if verified == 0 {
+        WriteStatus::AppliedUnverified
+    } else {
+        WriteStatus::Partial
+    }
+}
+
+fn group_membership_payload(
+    results: &[GroupMembershipResult],
+    request_id: Option<String>,
+) -> Result<Value, ToolFailure> {
+    let has_failure = results
+        .iter()
+        .any(|result| result.status().is_failure());
+    if !has_failure {
+        let entries: Vec<Value> = results
+            .iter()
+            .map(write_result_fields)
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .map(Value::Object)
+            .collect();
+        let verified = results.iter().all(GroupMembershipResult::verified);
+        let mut map = Map::new();
+        map.insert("results".to_owned(), Value::Array(entries));
+        map.insert("verified".to_owned(), json!(verified));
+        map.insert(
+            "status".to_owned(),
+            json!(aggregate_membership_status(results).as_str()),
+        );
+        if !verified {
+            let diagnostics: Vec<String> = results
+                .iter()
+                .filter(|result| !result.verified())
+                .flat_map(|result| result.diagnostics().iter().cloned())
+                .collect();
+            if !diagnostics.is_empty() {
+                map.insert("diagnostics".to_owned(), json!(diagnostics));
+            }
+        }
+        if let Some(request_id) = request_id {
+            map.insert("request_id".to_owned(), json!(request_id));
+        }
+        return Ok(Value::Object(map));
+    }
+    let mut failure_results = Vec::with_capacity(results.len());
+    let mut diagnostics = Vec::new();
+    for result in results {
+        failure_results.push(Value::Object(write_result_fields(result)?));
+        if !result.verified() {
+            extend_diagnostics(&mut diagnostics, result.diagnostics());
+        }
+    }
+    let category = failure_category(
+        std::iter::empty::<&'static str>(),
+        results.iter().map(|result| result.status()),
+    );
+    let failed = results
+        .iter()
+        .filter(|result| result.status().is_failure())
+        .count();
+    let message = if category == ErrorCategory::Rejected.as_str() {
+        format!(
+            "hue_set_group_members write failed for {failed} of {} targets: write rejected",
+            results.len()
+        )
+    } else {
+        format!(
+            "hue_set_group_members write failed for {failed} of {} targets",
+            results.len()
+        )
+    };
+    Err(ToolFailure::with_results(
+        category,
+        message,
+        failure_results,
+        diagnostics,
+    )
+    .with_request_id(request_id))
+}
+
+fn set_group_members(
+    backend: &dyn HueBackend,
+    arguments: &Value,
+) -> Result<Value, ToolFailure> {
+    let map = object(arguments)?;
+    reject_unknown_fields(map, &[TARGETS_ARGUMENT, "request_id", "verify"], "")?;
+    let request_id = optional_request_id(map)?;
+    let targets = parse_membership_targets(map)?;
+    let verification = parse_verification(map)?;
+    let results = backend
+        .set_group_members_with_verification(&targets, verification)
+        .map_err(|error| ToolFailure::hue(error).with_request_id(request_id.clone()))?;
+    group_membership_payload(&results, request_id)
 }
 
 fn parse_light_state(value: &Value, path: &str) -> Result<LightState, ToolFailure> {

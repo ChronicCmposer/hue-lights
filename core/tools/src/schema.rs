@@ -25,6 +25,7 @@ pub const SET_GROUP_TOOL: &str = "hue_set_group";
 pub const CREATE_GROUP_TOOL: &str = "hue_create_group";
 pub const UPDATE_GROUP_TOOL: &str = "hue_update_group";
 pub const DELETE_GROUP_TOOL: &str = "hue_delete_group";
+pub const SET_GROUP_MEMBERS_TOOL: &str = "hue_set_group_members";
 pub const HUE_SET_TOOL: &str = "hue_set";
 pub const HUE_ADJUST_TOOL: &str = "hue_adjust";
 pub const LIST_SCENES_TOOL: &str = "hue_list_scenes";
@@ -832,6 +833,58 @@ fn group_delete_arguments_schema() -> Value {
     })
 }
 
+fn group_membership_member_array_schema(description: &str) -> Value {
+    json!({
+        "type": "array",
+        "description": description,
+        "maxItems": MAX_GROUP_MEMBERS,
+        "items": group_member_selector_schema("A light or device member selector."),
+    })
+}
+
+fn group_membership_target_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "One room or zone membership change; set at least one member in add or remove.",
+        "properties": {
+            "group": group_selector_schema("The room or zone whose members to change. Set exactly one of id or name; optional kind restricts the match."),
+            "add": group_membership_member_array_schema("Members to add; rooms accept lights and devices and zones accept lights only."),
+            "remove": group_membership_member_array_schema("Members to remove; rooms accept lights and devices and zones accept lights only."),
+            "allow_empty": {
+                "type": "boolean",
+                "description": "Allow the resulting group to have no members; defaults to false.",
+            },
+            "allow_room_reassign": {
+                "type": "boolean",
+                "description": "Allow room members currently owned by another room to move into this room; defaults to false.",
+            },
+        },
+        "required": ["group"],
+        "additionalProperties": false,
+    })
+}
+
+fn set_group_members_arguments_schema() -> Value {
+    let mut properties = Map::new();
+    properties.insert(
+        "targets".to_owned(),
+        json!({
+            "type": "array",
+            "description": "One to 32 room or zone membership changes; each target must add or remove at least one member.",
+            "minItems": 1,
+            "maxItems": MAX_SET_TARGETS,
+            "items": group_membership_target_schema(),
+        }),
+    );
+    write_control_properties(&mut properties);
+    json!({
+        "type": "object",
+        "properties": Value::Object(properties),
+        "required": ["targets"],
+        "additionalProperties": false,
+    })
+}
+
 fn target_selector_schema() -> Value {
     json!({
         "type": "object",
@@ -1565,6 +1618,11 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             DELETE_GROUP_TOOL,
             "Delete a Hue room or zone selected by id or name and confirm the removal through events or a live read; scenes, smart scenes, or behavior instances referencing the group require force true; deleting a non-empty group detaches its members and reports them.",
             group_delete_arguments_schema(),
+        ),
+        ToolDefinition::new(
+            SET_GROUP_MEMBERS_TOOL,
+            "Add or remove members on one or more Hue rooms or zones selected by id or name; rooms accept lights and devices and zones accept lights only, room lights map to their owning device, allow_empty and allow_room_reassign default to false, and targets whose membership already matches return unchanged/no_change without a write; confirms each write through events or a live read.",
+            set_group_members_arguments_schema(),
         ),
         ToolDefinition::new(
             LIST_SCENES_TOOL,

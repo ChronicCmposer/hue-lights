@@ -10,7 +10,8 @@ pub mod schema;
 pub use backend::{
     error_write_status_reason, group_delete_dependents_error, BrightnessAdjustment, Freshness,
     GroupCreateRequest, GroupMemberKind, GroupMemberSelector, GroupSelector,
-    GroupWriteResult, GroupWriteState, HueBackend, HueReadResult, HueReadSource, HueResult,
+    GroupMembershipResult, GroupMembershipTarget, GroupMembershipWriteState, GroupWriteResult,
+    GroupWriteState, HueBackend, HueReadResult, HueReadSource, HueResult,
     HueWriteResult, ResourceWriteResult, SceneLightResult, SceneRecallResult, TargetKind,
     TargetSelector, TargetState, TargetWrite, TargetWriteResult, TransitionTiming, Verification,
     VerificationAttempt, WritePath, WriteReason, WriteStatus, DEFAULT_VERIFY_MAX_MS,
@@ -26,6 +27,7 @@ pub use schema::{
     HUE_CANCEL_SCHEDULED_TOOL, HUE_LIST_SCHEDULED_TOOL, HUE_SET_AT_TOOL, HUE_SET_TOOL,
     LIST_BEHAVIOR_INSTANCES_TOOL, LIST_BEHAVIOR_SCRIPTS_TOOL, LIST_GROUPS_TOOL, LIST_LIGHTS_TOOL,
     LIST_RESOURCES_TOOL, LIST_SCENES_TOOL, LIST_SMART_SCENES_TOOL, MAX_SET_TARGETS,
-    RECALL_SCENE_TOOL, SET_GROUP_TOOL, SET_LIGHT_TOOL, UPDATE_BEHAVIOR_INSTANCE_TOOL,
+    RECALL_SCENE_TOOL, SET_GROUP_MEMBERS_TOOL, SET_GROUP_TOOL, SET_LIGHT_TOOL,
+    UPDATE_BEHAVIOR_INSTANCE_TOOL,
     UPDATE_GROUP_TOOL, UPDATE_SMART_SCENE_TOOL, ToolDefinition, tool_definitions,
 };

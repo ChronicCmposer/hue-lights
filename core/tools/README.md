@@ -1,6 +1,6 @@
 # core/tools
 
-`hue_tools` defines the 33 Hue model tools, their strict JSON Schemas and
+`hue_tools` defines the 34 Hue model tools, their strict JSON Schemas and
 handlers, and the `HueBackend` trait they call. It depends on `libhue` for
 resource and state types and does not depend on the host's state store. A host
 implements `HueBackend` over its own cache, live client, and error mapping.
@@ -12,19 +12,20 @@ implements `HueBackend` over its own cache, live client, and error mapping.
 | `Freshness` | Per-resource read freshness carrying `source`, `as_of`, and `stale` |
 | `HueBackend`, `HueResult`, `HueWriteResult` | Object-safe synchronous backend trait implemented by the host, plus the write result type with status, reason, pre/expected/post state, changed fields, affected/skipped light IDs, and `written_at`; the trait also exposes `create_scheduled`, `list_scheduled`, and `cancel_scheduled` |
 | `Verification`, `VerificationAttempt` | Per-write confirmation polling control (`poll_ms`, `max_ms`, with a flat 5000 ms default independent of transition duration) and one observed cache snapshot at each poll |
-| `WriteStatus`, `WriteReason` | Stable per-target write outcomes (`applied_verified`, `applied_unverified`, `partial`, `rejected`, `transport_error`) and reason codes (`confirmed`, `no_state_echo`, `verification_disabled`, `http_error`, `transport_error`) |
+| `WriteStatus`, `WriteReason` | Stable per-target write outcomes (`applied_verified`, `applied_unverified`, `unchanged`, `partial`, `rejected`, `transport_error`) and reason codes (`confirmed`, `no_state_echo`, `no_change`, `verification_disabled`, `http_error`, `transport_error`) |
 | `SceneRecallResult`, `SceneLightResult` | Event-confirmed scene recall result with per-light verification, status, reason, observations, errors, and diagnostics |
 | `HueReadResult`, `HueReadSource` | Read value plus freshness metadata: `source` (`cache` or `live`) and `as_of` snapshot timestamp |
 | `TargetKind`, `TargetSelector`, `TargetWrite`, `TargetState`, `TargetWriteResult`, `WritePath` | Composite write inputs and per-target results for `set_targets` and `adjust_brightness`; results expose `skipped()` |
 | `GroupSelector`, `GroupMemberSelector`, `GroupMemberKind`, `GroupCreateRequest`, `GroupWriteState`, `GroupWriteResult` | Group lifecycle inputs, member selectors (`light` or `device`), and the typed write state carrying group `kind`, optional `metadata`, `children`, `detached_children`, and `grouped_light_id` |
+| `GroupMembershipTarget`, `GroupMembershipWriteState`, `GroupMembershipResult` | Per-target membership change inputs (add/remove deltas plus `allow_empty` and `allow_room_reassign`) and the typed write state carrying `kind`, `changed`, added/removed/affected light IDs, device IDs, prior room IDs, affected scene/smart-scene/behavior-instance IDs, and optional grouped-light ID/presence |
 | `group_delete_dependents_error` | Builds the validation error listing dependent scene, smart-scene, and behavior-instance counts and IDs when a delete lacks `force` |
 | `BrightnessAdjustment` | Relative brightness input for `adjust_brightness`: `Factor(f64)` or `Delta(f64)` |
-| `tool_definitions()` | Returns the 33 `ToolDefinition` values in tool-table order |
+| `tool_definitions()` | Returns the 34 `ToolDefinition` values in tool-table order |
 | `ToolDefinition` | `name()`, `description()`, `parameters()`, `to_json()` for OpenAI-style function definitions |
 | `execute_tool(backend, name, arguments)` | Runs one tool with a parsed JSON value |
 | `execute_tool_json(backend, name, arguments_json)` | Runs one tool from a JSON string; empty input means `{}` |
 | `ToolOutcome` | `content()` JSON envelope and `is_error()` flag |
-| Schema constants | `BRIDGE_INFO_TOOL`, `LIST_LIGHTS_TOOL`, `GET_LIGHT_TOOL`, `SET_LIGHT_TOOL`, `LIST_GROUPS_TOOL`, `GET_GROUP_TOOL`, `SET_GROUP_TOOL`, `LIST_SCENES_TOOL`, `RECALL_SCENE_TOOL`, `LIST_SMART_SCENES_TOOL`, `GET_SMART_SCENE_TOOL`, `CREATE_SMART_SCENE_TOOL`, `UPDATE_SMART_SCENE_TOOL`, `DELETE_SMART_SCENE_TOOL`, `LIST_BEHAVIOR_SCRIPTS_TOOL`, `GET_BEHAVIOR_SCRIPT_TOOL`, `LIST_BEHAVIOR_INSTANCES_TOOL`, `GET_BEHAVIOR_INSTANCE_TOOL`, `CREATE_BEHAVIOR_INSTANCE_TOOL`, `UPDATE_BEHAVIOR_INSTANCE_TOOL`, `DELETE_BEHAVIOR_INSTANCE_TOOL`, `CREATE_SCENE_TOOL`, `DELETE_SCENE_TOOL`, `LIST_RESOURCES_TOOL`, `GET_RESOURCE_TOOL`, `HUE_SET_TOOL`, `HUE_ADJUST_TOOL`, `HUE_SET_AT_TOOL`, `HUE_LIST_SCHEDULED_TOOL`, `HUE_CANCEL_SCHEDULED_TOOL`, `CREATE_GROUP_TOOL`, `UPDATE_GROUP_TOOL`, `DELETE_GROUP_TOOL`, `MAX_SET_TARGETS` |
+| Schema constants | `BRIDGE_INFO_TOOL`, `LIST_LIGHTS_TOOL`, `GET_LIGHT_TOOL`, `SET_LIGHT_TOOL`, `LIST_GROUPS_TOOL`, `GET_GROUP_TOOL`, `SET_GROUP_TOOL`, `LIST_SCENES_TOOL`, `RECALL_SCENE_TOOL`, `LIST_SMART_SCENES_TOOL`, `GET_SMART_SCENE_TOOL`, `CREATE_SMART_SCENE_TOOL`, `UPDATE_SMART_SCENE_TOOL`, `DELETE_SMART_SCENE_TOOL`, `LIST_BEHAVIOR_SCRIPTS_TOOL`, `GET_BEHAVIOR_SCRIPT_TOOL`, `LIST_BEHAVIOR_INSTANCES_TOOL`, `GET_BEHAVIOR_INSTANCE_TOOL`, `CREATE_BEHAVIOR_INSTANCE_TOOL`, `UPDATE_BEHAVIOR_INSTANCE_TOOL`, `DELETE_BEHAVIOR_INSTANCE_TOOL`, `CREATE_SCENE_TOOL`, `DELETE_SCENE_TOOL`, `LIST_RESOURCES_TOOL`, `GET_RESOURCE_TOOL`, `HUE_SET_TOOL`, `HUE_ADJUST_TOOL`, `HUE_SET_AT_TOOL`, `HUE_LIST_SCHEDULED_TOOL`, `HUE_CANCEL_SCHEDULED_TOOL`, `CREATE_GROUP_TOOL`, `UPDATE_GROUP_TOOL`, `DELETE_GROUP_TOOL`, `SET_GROUP_MEMBERS_TOOL`, `MAX_SET_TARGETS` |
 
 `read_tools` re-exports `execute_tool`, `execute_tool_json`, and `ToolOutcome`
 for callers that used the earlier module path. `mutation_tools`, `read_tools`,
@@ -76,8 +77,11 @@ Write results carry `verified`, `status`, `reason`, `pre_state`, `expected`,
 confirmed, `applied_unverified` when the bridge accepted the PUT but no
 confirming echo arrived, `rejected` when the bridge rejected the PUT and none
 of the requested fields changed, `partial` when a rejected write left some
-requested fields changed or a multi-target result mixes statuses, and
-`transport_error` when the request failed in transport. A rejected write
+requested fields changed or a multi-target result mixes statuses,
+`transport_error` when the request failed in transport, and `unchanged` when
+a membership target already matches the requested members and no write is
+sent. The `no_change` reason accompanies `unchanged`; the other existing write
+meanings are unchanged. A rejected write
 returns `ok: false` with top-level category `rejected`, bridge diagnostics, no
 automatic rollback, and no transition timing; every write attempt, including
 rejected writes and `verify: false`, refreshes `observed`, `post_state`, and
@@ -146,6 +150,7 @@ arguments JSON returns the `validation` message `arguments must be valid JSON`.
 | `hue_create_group` | `{"kind": "room" \| "zone", "metadata": GroupMetadataInput, "add"?: [GroupMemberSelector], "allow_room_reassign"?: boolean, "request_id"?: string, "verify"?: ...}` | `{"resource_id", "resource_type", "state", "verified", "observed", ...}` | Creates a room or zone with validated metadata and optional initial members |
 | `hue_update_group` | `{"group": GroupSelector, "metadata": GroupMetadataInput, "request_id"?: string, "verify"?: ...}` | `{"resource_id", "resource_type", "state", "verified", "observed", ...}` | Updates group metadata only; children are never changed |
 | `hue_delete_group` | `{"group": GroupSelector, "force"?: boolean, "request_id"?: string, "verify"?: ...}` | `{"resource_id", "resource_type", "state", "verified", "observed", ...}` | Deletes a room or zone, gating dependent references behind `force` and reporting detached children |
+| `hue_set_group_members` | `{"targets": [{"group": GroupSelector, "add"?: [GroupMemberSelector], "remove"?: [GroupMemberSelector], "allow_empty"?: boolean, "allow_room_reassign"?: boolean}], "request_id"?: string, "verify"?: ...}` | `{"results": [{"resource_id", "resource_type", "state", "verified", "status", "reason", ...}], "verified", "status"}` | Adds or removes members on one to 32 rooms or zones with per-target safety flags and `unchanged`/`no_change` no-ops |
 | `hue_list_scenes` | `{"detail"?: boolean, "ids"?: [string], "fresh"?: boolean, "max_age_ms"?: integer}` | `{"scenes": [CompactScene \| SceneResource], "source", "as_of"}` | Lists scenes as compact rows by default |
 | `hue_recall_scene` | `{"id": string, "recall": SceneRecall, "request_id"?: string}` | `{"resource_id", "resource_type", "recall", "verified", "results"}` | Recalls a scene with optional duration and brightness and waits for member-light confirmation |
 | `hue_list_smart_scenes` | `{"detail"?: boolean, "ids"?: [string], "fresh"?: boolean, "max_age_ms"?: integer}` | `{"smart_scenes": [CompactSmartScene \| SmartSceneResource], "source", "as_of"}` | Lists smart scenes as compact rows by default, including state, transition duration, and active timeslot |
@@ -245,7 +250,25 @@ rejects the delete with dependent counts and IDs unless `force` is true, while
 deleting a non-empty group is allowed. Group lifecycle results use the shared
 write result shape; `state` carries the group `kind` plus optional `metadata`,
 `children`, `detached_children`, and `grouped_light_id` when known, and
-lifecycle tools use the existing write status and reason values. `hue_recall_scene` returns `recall` and per-light confirmation
+lifecycle tools use the existing write status and reason values.
+
+`hue_set_group_members` takes one to `MAX_SET_TARGETS` (32) `targets` entries.
+Each target has a nested `group` selector, optional `add` and `remove` arrays
+of up to 64 member selectors (`id` or `name` plus required `kind` of `light` or
+`device`), and per-target booleans `allow_empty` and `allow_room_reassign`
+that both default to `false`. Each target must add or remove at least one
+member; duplicate member selectors, a selector present in both `add` and
+`remove`, duplicate targets, and device selectors on an explicit zone group
+are rejected at the tool boundary before any backend call. Resolution-dependent
+validation, room light-to-owning-device mapping, name resolution, and
+children ordering stay with the backend. A target whose desired membership
+already matches the current group returns `status: "unchanged"` and
+`reason: "no_change"` with empty `verification_attempts` and no write. The
+result returns one `results` entry per target, with top-level `verified`,
+`status`, optional `diagnostics`, and `request_id` echo; each entry's `state`
+carries the group `kind`, `changed`, added/removed/affected light IDs, device
+IDs, prior room IDs, affected scene/smart-scene/behavior-instance IDs, and
+optional grouped-light ID/presence. `hue_recall_scene` returns `recall` and per-light confirmation
 results instead of `state`. Confirmed light and group state writes report
 `verified: true`, `status: "applied_verified"`, and the fresh `observed` state
 alongside `state`; accepted-but-unverified writes report `verified: false`,

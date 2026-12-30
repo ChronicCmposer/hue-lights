@@ -700,7 +700,7 @@ fn scheduler_target_status(status: WriteStatus, skipped: bool) -> TargetResultSt
         return TargetResultStatus::SkippedOff;
     }
     match status {
-        WriteStatus::AppliedVerified => TargetResultStatus::AppliedVerified,
+        WriteStatus::AppliedVerified | WriteStatus::Unchanged => TargetResultStatus::AppliedVerified,
         WriteStatus::AppliedUnverified => TargetResultStatus::AppliedUnverified,
         WriteStatus::Partial => TargetResultStatus::Partial,
         WriteStatus::Rejected | WriteStatus::TransportError => TargetResultStatus::Rejected,
