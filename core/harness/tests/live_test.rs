@@ -205,3 +205,74 @@ fn live_tool_mutation_roundtrip_restores_original_state() {
         harness.shutdown().expect("live harness shutdown");
     });
 }
+
+#[test]
+#[ignore]
+fn live_group_membership_roundtrip_restores_original() {
+    runtime().block_on(async {
+        if !mutation_enabled(&|name| std::env::var(name).ok()) {
+            return;
+        }
+        let Some(harness) = live_harness().await else {
+            return;
+        };
+        wait_until("live listener connected", Duration::from_secs(10), || {
+            harness
+                .store()
+                .select(|state| state.listener_status() == ListenerStatus::Connected)
+        });
+        let rooms = harness
+            .store()
+            .select(|state| state.event_resources("room").unwrap_or_default());
+        let candidate = rooms.iter().find_map(|room| {
+            let value = room.to_json();
+            let id = value.get("id")?.as_str()?.to_owned();
+            let children = value.get("children")?.as_array()?;
+            if children.len() < 2 {
+                return None;
+            }
+            let last = children.last()?;
+            if last.get("rtype")?.as_str()? != "device" {
+                return None;
+            }
+            Some((id, last.get("rid")?.as_str()?.to_owned()))
+        });
+        let Some((room_id, device_id)) = candidate else {
+            harness.shutdown().expect("live harness shutdown");
+            return;
+        };
+        let before = tool_result(&harness, "hue_get_group", &json!({"id": room_id, "fresh": true}));
+        assert_eq!(before["ok"], true, "hue_get_group failed: {before}");
+        let removed = tool_result(
+            &harness,
+            "hue_set_group_members",
+            &json!({
+                "targets": [{
+                    "group": {"id": room_id, "kind": "room"},
+                    "remove": [{"id": device_id, "kind": "device"}]
+                }]
+            }),
+        );
+        let restored = tool_result(
+            &harness,
+            "hue_set_group_members",
+            &json!({
+                "targets": [{
+                    "group": {"id": room_id, "kind": "room"},
+                    "add": [{"id": device_id, "kind": "device"}]
+                }]
+            }),
+        );
+        let after = tool_result(&harness, "hue_get_group", &json!({"id": room_id, "fresh": true}));
+        assert_eq!(removed["ok"], true, "remove failed: {removed}");
+        assert_eq!(restored["ok"], true, "restore failed: {restored}");
+        assert_eq!(after["ok"], true, "final read failed: {after}");
+        assert_eq!(removed["result"]["results"][0]["state"]["changed"], json!(true));
+        assert_eq!(restored["result"]["results"][0]["state"]["changed"], json!(true));
+        assert_eq!(
+            after["result"]["group"]["child_light_ids"],
+            before["result"]["group"]["child_light_ids"]
+        );
+        harness.shutdown().expect("live harness shutdown");
+    });
+}

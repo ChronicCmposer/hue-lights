@@ -19,7 +19,8 @@ use hue_scheduler::{
 };
 use hue_tools::{
     BrightnessAdjustment, GET_LIGHT_TOOL, GroupCreateRequest, GroupMemberKind,
-    GroupMemberSelector, GroupSelector, HUE_ADJUST_TOOL, HUE_SET_TOOL, HueReadSource,
+    GroupMemberSelector, GroupMembershipTarget, GroupSelector, HUE_ADJUST_TOOL, HUE_SET_TOOL,
+    HueReadSource,
     LIST_LIGHTS_TOOL, RECALL_SCENE_TOOL, SET_LIGHT_TOOL, TargetKind, TargetSelector, TargetState,
     TargetWrite, Verification, WritePath, WriteReason, WriteStatus, execute_tool,
 };
@@ -590,6 +591,113 @@ async fn serve_connection(
                             && resource.get("type").and_then(Value::as_str) == Some(kind)
                     }) {
                         merge_json_value(existing, &patch);
+                    }
+                    if let Some(children) = patch.get("children") {
+                        let empty = children
+                            .as_array()
+                            .map(|items| items.is_empty())
+                            .unwrap_or(false);
+                        if empty {
+                            resources.retain(|resource| {
+                                let grouped = resource
+                                    .get("type")
+                                    .and_then(Value::as_str)
+                                    == Some("grouped_light");
+                                let owned = resource
+                                    .get("owner")
+                                    .and_then(|owner| owner.get("rid"))
+                                    .and_then(Value::as_str)
+                                    == Some(id)
+                                    && resource
+                                        .get("owner")
+                                        .and_then(|owner| owner.get("rtype"))
+                                        .and_then(Value::as_str)
+                                        == Some(kind);
+                                !(grouped && owned)
+                            });
+                            if let Some(existing) = resources.iter_mut().find(|resource| {
+                                resource.get("id").and_then(Value::as_str) == Some(id)
+                                    && resource.get("type").and_then(Value::as_str)
+                                        == Some(kind)
+                            }) {
+                                if let Some(services) = existing
+                                    .get_mut("services")
+                                    .and_then(Value::as_array_mut)
+                                {
+                                    services.retain(|service| {
+                                        service.get("rtype").and_then(Value::as_str)
+                                            != Some("grouped_light")
+                                    });
+                                }
+                            }
+                        } else {
+                            let existing_grouped = resources
+                                .iter()
+                                .find(|resource| {
+                                    resource.get("type").and_then(Value::as_str)
+                                        == Some("grouped_light")
+                                        && resource
+                                            .get("owner")
+                                            .and_then(|owner| owner.get("rid"))
+                                            .and_then(Value::as_str)
+                                            == Some(id)
+                                        && resource
+                                            .get("owner")
+                                            .and_then(|owner| owner.get("rtype"))
+                                            .and_then(Value::as_str)
+                                            == Some(kind)
+                                })
+                                .and_then(|resource| {
+                                    resource
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned)
+                                });
+                            let grouped_id = match existing_grouped {
+                                Some(grouped_id) => grouped_id,
+                                None => {
+                                    let created = format!("grouped-{kind}-{id}");
+                                    resources.push(json!({
+                                        "id": created,
+                                        "type": "grouped_light",
+                                        "id_v1": "/groups/1/grouped_light",
+                                        "owner": {"rid": id, "rtype": kind},
+                                        "on": {"on": true},
+                                        "dimming": {"brightness": 0.0}
+                                    }));
+                                    created
+                                }
+                            };
+                            if let Some(existing) = resources.iter_mut().find(|resource| {
+                                resource.get("id").and_then(Value::as_str) == Some(id)
+                                    && resource.get("type").and_then(Value::as_str)
+                                        == Some(kind)
+                            }) {
+                                let has_service = existing
+                                    .get("services")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|services| {
+                                        services.iter().any(|service| {
+                                            service.get("rtype").and_then(Value::as_str)
+                                                == Some("grouped_light")
+                                        })
+                                    });
+                                if !has_service {
+                                    if existing.get("services").and_then(Value::as_array).is_none() {
+                                        existing["services"] = json!([]);
+                                    }
+                                    if let Some(services) = existing
+                                        .get_mut("services")
+                                        .and_then(Value::as_array_mut)
+                                    {
+                                        services.push(json!({
+                                            "rid": grouped_id,
+                                            "rtype": "grouped_light"
+                                        }));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 let identifier = json!({"rid": id, "rtype": kind});
@@ -6240,6 +6348,1069 @@ fn group_lifecycle_confirms_with_live_get_when_listener_disconnected() {
             .state
             .count_requests("GET", "/clip/v2/resource/room/room-1"),
         2
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+
+fn membership_target(
+    group: GroupSelector,
+    add: Vec<GroupMemberSelector>,
+    remove: Vec<GroupMemberSelector>,
+    allow_empty: bool,
+    allow_room_reassign: bool,
+) -> GroupMembershipTarget {
+    GroupMembershipTarget::new(group, add, remove, allow_empty, allow_room_reassign)
+}
+
+fn fast_verification() -> Verification {
+    Verification::enabled_with(10, Some(2000))
+}
+
+#[test]
+fn group_membership_maps_room_lights_to_devices_and_reports_deltas_through_sse() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_owned_json("light-1", "device-1", "Desk", true, 50.0),
+        light_owned_json("light-2", "device-1", "Desk Twin", true, 50.0),
+        light_owned_json("light-3", "device-2", "Floor", true, 50.0),
+        light_owned_json("light-4", "device-4", "Lamp A", true, 50.0),
+        light_owned_json("light-5", "device-4", "Lamp B", true, 50.0),
+        device_json("device-1", "Desk Lamp"),
+        device_json("device-2", "Floor Lamp"),
+        device_json("device-4", "Multi Lamp"),
+        room_with_devices_json("room-1", "Living Room", &["device-1", "device-2"]),
+        grouped_light_owned_json("grouped-1", "room", "room-1", true, 60.0),
+        scene_json(),
+        smart_scene_json("smart-1", "Wake", "active"),
+        behavior_instance_group_dependee_json("instance-1", "room", "room-1"),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let seed_gets = server.state.count_requests("GET", "/clip/v2/resource");
+    let backend = harness.backend();
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("membership room put request", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/room/room-1") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-membership-room",
+            vec![json!({
+                "id": "room-1",
+                "type": "room",
+                "children": [
+                    {"rid": "device-4", "rtype": "device"},
+                    {"rid": "device-1", "rtype": "device"}
+                ]
+            })],
+        );
+    });
+    let target = membership_target(
+        GroupSelector::from_id(resource_id("room-1"), Some(GroupKind::Room)),
+        vec![
+            GroupMemberSelector::from_name("desk twin", GroupMemberKind::Light),
+            GroupMemberSelector::from_id(resource_id("light-4"), GroupMemberKind::Light),
+            GroupMemberSelector::from_name("lamp b", GroupMemberKind::Light),
+        ],
+        vec![GroupMemberSelector::from_id(
+            resource_id("device-2"),
+            GroupMemberKind::Device,
+        )],
+        false,
+        false,
+    );
+    let results = backend.set_group_members(&[target]).expect("membership");
+    emitter.join().expect("join emitter");
+    assert_eq!(results.len(), 1);
+    let result = &results[0];
+    assert_eq!(result.resource_id(), &resource_id("room-1"));
+    assert_eq!(result.resource_type(), ResourceType::Room);
+    assert!(result.verified());
+    assert_eq!(result.status(), WriteStatus::AppliedVerified);
+    assert_eq!(result.reason(), WriteReason::Confirmed);
+    assert_eq!(
+        result.pre_state()["children"],
+        json!([
+            {"rid": "device-1", "rtype": "device"},
+            {"rid": "device-2", "rtype": "device"}
+        ])
+    );
+    assert_eq!(
+        result.expected(),
+        &json!({"children": [
+            {"rid": "device-1", "rtype": "device"},
+            {"rid": "device-4", "rtype": "device"}
+        ]})
+    );
+    assert_eq!(
+        result.post_state()["children"],
+        json!([
+            {"rid": "device-4", "rtype": "device"},
+            {"rid": "device-1", "rtype": "device"}
+        ])
+    );
+    assert!(result.changed_fields().contains(&"children".to_owned()));
+    assert!(!result.verification_attempts().is_empty());
+    assert!(result.confirmed_at().is_some());
+    let state = result.state();
+    assert_eq!(state.kind(), GroupKind::Room);
+    assert!(state.changed());
+    assert_eq!(state.added_light_ids(), &[resource_id("light-4"), resource_id("light-5")]);
+    assert_eq!(state.removed_light_ids(), &[resource_id("light-3")]);
+    assert_eq!(
+        state.affected_light_ids(),
+        &[
+            resource_id("light-3"),
+            resource_id("light-4"),
+            resource_id("light-5")
+        ]
+    );
+    assert_eq!(state.device_ids(), &[resource_id("device-2"), resource_id("device-4")]);
+    assert!(state.prior_room_ids().is_empty());
+    assert_eq!(state.affected_scene_ids(), &[resource_id("scene-1")]);
+    assert_eq!(state.affected_smart_scene_ids(), &[resource_id("smart-1")]);
+    assert_eq!(
+        state.affected_behavior_instance_ids(),
+        &[resource_id("instance-1")]
+    );
+    assert_eq!(state.grouped_light_id(), Some(&resource_id("grouped-1")));
+    assert_eq!(state.grouped_light_present(), Some(true));
+    let put = server
+        .state
+        .requests()
+        .into_iter()
+        .find(|request| {
+            request.method == "PUT" && request.target == "/clip/v2/resource/room/room-1"
+        })
+        .expect("room put request");
+    let body: Value = serde_json::from_str(&put.body).expect("room put body");
+    let body_map = body.as_object().expect("body object");
+    assert_eq!(body_map.len(), 1);
+    assert_eq!(
+        body["children"],
+        json!([
+            {"rid": "device-1", "rtype": "device"},
+            {"rid": "device-4", "rtype": "device"}
+        ])
+    );
+    assert_eq!(
+        server.state.count_requests("GET", "/clip/v2/resource"),
+        seed_gets + 1
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn group_membership_zone_resolves_lights_and_rejects_device_selectors() {
+    let mut zone = zone_with_lights_json("zone-1", "Hall", &["light-1"]);
+    zone["services"] = json!([{"rid": "grouped-zone", "rtype": "grouped_light"}]);
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_owned_json("light-1", "device-1", "Desk", true, 50.0),
+        light_owned_json("light-2", "device-2", "Floor", true, 50.0),
+        device_json("device-1", "Desk Lamp"),
+        device_json("device-2", "Floor Lamp"),
+        zone,
+        grouped_light_owned_json("grouped-zone", "zone", "zone-1", true, 40.0),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let seed_gets = server.state.count_requests("GET", "/clip/v2/resource");
+    let backend = harness.backend();
+    let rejected = backend
+        .set_group_members(&[membership_target(
+            GroupSelector::from_id(resource_id("zone-1"), Some(GroupKind::Zone)),
+            vec![GroupMemberSelector::from_id(
+                resource_id("device-1"),
+                GroupMemberKind::Device,
+            )],
+            Vec::new(),
+            false,
+            false,
+        )])
+        .expect_err("zone device selector rejected");
+    assert_eq!(rejected.category(), ErrorCategory::Validation);
+    assert_eq!(
+        rejected.context(),
+        "target 1: add member 1: zone members must be lights"
+    );
+    assert_eq!(
+        server.state.count_requests("PUT", "/clip/v2/resource/zone/zone-1"),
+        0
+    );
+    assert_eq!(
+        server.state.count_requests("GET", "/clip/v2/resource"),
+        seed_gets + 1
+    );
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("zone membership put request", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/zone/zone-1") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-membership-zone",
+            vec![json!({
+                "id": "zone-1",
+                "type": "zone",
+                "children": [{"rid": "light-2", "rtype": "light"}]
+            })],
+        );
+    });
+    let results = backend
+        .set_group_members_with_verification(
+            &[membership_target(
+                GroupSelector::from_id(resource_id("zone-1"), Some(GroupKind::Zone)),
+                vec![GroupMemberSelector::from_name(
+                    "floor",
+                    GroupMemberKind::Light,
+                )],
+                vec![GroupMemberSelector::from_id(
+                    resource_id("light-1"),
+                    GroupMemberKind::Light,
+                )],
+                false,
+                false,
+            )],
+            fast_verification(),
+        )
+        .expect("zone membership");
+    emitter.join().expect("join emitter");
+    let result = &results[0];
+    assert!(result.verified());
+    assert_eq!(result.status(), WriteStatus::AppliedVerified);
+    assert_eq!(result.resource_id(), &resource_id("zone-1"));
+    assert_eq!(result.resource_type(), ResourceType::Zone);
+    let state = result.state();
+    assert_eq!(state.kind(), GroupKind::Zone);
+    assert!(state.changed());
+    assert_eq!(state.added_light_ids(), &[resource_id("light-2")]);
+    assert_eq!(state.removed_light_ids(), &[resource_id("light-1")]);
+    assert_eq!(
+        state.affected_light_ids(),
+        &[resource_id("light-1"), resource_id("light-2")]
+    );
+    assert!(state.device_ids().is_empty());
+    assert_eq!(state.grouped_light_id(), Some(&resource_id("grouped-zone")));
+    assert_eq!(state.grouped_light_present(), Some(true));
+    let put = server
+        .state
+        .requests()
+        .into_iter()
+        .find(|request| {
+            request.method == "PUT" && request.target == "/clip/v2/resource/zone/zone-1"
+        })
+        .expect("zone put request");
+    let body: Value = serde_json::from_str(&put.body).expect("zone put body");
+    assert_eq!(
+        body["children"],
+        json!([{"rid": "light-2", "rtype": "light"}])
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn group_membership_rejects_non_member_remove_overlap_and_ambiguous_names() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_owned_json("light-1", "device-1", "Lamp", true, 50.0),
+        light_owned_json("light-2", "device-2", "Lamp", true, 50.0),
+        light_owned_json("light-3", "device-3", "Desk", true, 50.0),
+        device_json("device-1", "First"),
+        device_json("device-2", "Second"),
+        device_json("device-3", "Third"),
+        zone_with_lights_json("zone-1", "Hall", &["light-3"]),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let seed_gets = server.state.count_requests("GET", "/clip/v2/resource");
+    let backend = harness.backend();
+    let selector = || GroupSelector::from_id(resource_id("zone-1"), Some(GroupKind::Zone));
+
+    let non_member = backend
+        .set_group_members(&[membership_target(
+            selector(),
+            Vec::new(),
+            vec![GroupMemberSelector::from_id(
+                resource_id("light-1"),
+                GroupMemberKind::Light,
+            )],
+            false,
+            false,
+        )])
+        .expect_err("remove non-member");
+    assert_eq!(non_member.category(), ErrorCategory::Validation);
+    assert_eq!(
+        non_member.context(),
+        "target 1: remove member 1: light light-1 is not a member of the target group"
+    );
+
+    let overlap = backend
+        .set_group_members(&[membership_target(
+            selector(),
+            vec![GroupMemberSelector::from_id(
+                resource_id("light-3"),
+                GroupMemberKind::Light,
+            )],
+            vec![GroupMemberSelector::from_name(
+                "desk",
+                GroupMemberKind::Light,
+            )],
+            false,
+            false,
+        )])
+        .expect_err("overlapping add and remove");
+    assert_eq!(overlap.category(), ErrorCategory::Validation);
+    assert_eq!(
+        overlap.context(),
+        "target 1: light light-3 cannot be both added and removed"
+    );
+
+    let ambiguous = backend
+        .set_group_members(&[membership_target(
+            selector(),
+            vec![GroupMemberSelector::from_name(
+                "lamp",
+                GroupMemberKind::Light,
+            )],
+            Vec::new(),
+            false,
+            false,
+        )])
+        .expect_err("ambiguous member name");
+    assert_eq!(ambiguous.category(), ErrorCategory::Validation);
+    assert_eq!(
+        ambiguous.context(),
+        "target 1: add member 1: member name matched multiple resources: light/light-1 \"Lamp\", light/light-2 \"Lamp\""
+    );
+
+    let unknown = backend
+        .set_group_members(&[membership_target(
+            selector(),
+            vec![GroupMemberSelector::from_name(
+                "SECRET-NAME",
+                GroupMemberKind::Light,
+            )],
+            Vec::new(),
+            false,
+            false,
+        )])
+        .expect_err("unknown member name");
+    assert_eq!(unknown.category(), ErrorCategory::Validation);
+    assert_eq!(
+        unknown.context(),
+        "target 1: add member 1: member name was not found; candidates: light/light-1 \"Lamp\", light/light-2 \"Lamp\", light/light-3 \"Desk\""
+    );
+    assert!(!unknown.context().contains("SECRET-NAME"));
+    assert_eq!(
+        server.state.count_requests("PUT", "/clip/v2/resource/zone/zone-1"),
+        0
+    );
+    assert_eq!(
+        server.state.count_requests("GET", "/clip/v2/resource"),
+        seed_gets + 4
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn group_membership_uses_live_pre_read_instead_of_cache() {
+    let resources = vec![
+        bridge_json(),
+        light_owned_json("light-1", "device-1", "Desk", true, 50.0),
+        light_owned_json("light-2", "device-2", "Floor", true, 50.0),
+        device_json("device-1", "Desk Lamp"),
+        device_json("device-2", "Floor Lamp"),
+        room_with_devices_json("room-1", "Living Room", &["device-1"]),
+        grouped_light_owned_json("grouped-1", "room", "room-1", true, 60.0),
+    ];
+    let server = TestBridge::start(resources.clone());
+    let harness = server.harness();
+    wait_connected(&harness);
+    let seed_gets = server.state.count_requests("GET", "/clip/v2/resource");
+    let backend = harness.backend();
+    let mut updated = resources;
+    updated.retain(|resource| {
+        !(resource.get("type").and_then(Value::as_str) == Some("room")
+            && resource.get("id").and_then(Value::as_str) == Some("room-1"))
+    });
+    updated.push(room_with_devices_json(
+        "room-1",
+        "Living Room",
+        &["device-2"],
+    ));
+    server.state.set_resources(updated);
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("live pre-read room put", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/room/room-1") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-live-membership",
+            vec![json!({
+                "id": "room-1",
+                "type": "room",
+                "children": [
+                    {"rid": "device-2", "rtype": "device"},
+                    {"rid": "device-1", "rtype": "device"}
+                ]
+            })],
+        );
+    });
+    let results = backend
+        .set_group_members_with_verification(
+            &[membership_target(
+                GroupSelector::from_id(resource_id("room-1"), Some(GroupKind::Room)),
+                vec![GroupMemberSelector::from_id(
+                    resource_id("device-1"),
+                    GroupMemberKind::Device,
+                )],
+                Vec::new(),
+                false,
+                false,
+            )],
+            fast_verification(),
+        )
+        .expect("live membership");
+    emitter.join().expect("join emitter");
+    let result = &results[0];
+    assert!(result.verified());
+    assert_eq!(result.status(), WriteStatus::AppliedVerified);
+    assert_eq!(
+        result.pre_state()["children"],
+        json!([{"rid": "device-2", "rtype": "device"}])
+    );
+    assert_eq!(
+        result.expected(),
+        &json!({"children": [
+            {"rid": "device-2", "rtype": "device"},
+            {"rid": "device-1", "rtype": "device"}
+        ]})
+    );
+    let state = result.state();
+    assert!(state.changed());
+    assert_eq!(state.added_light_ids(), &[resource_id("light-1")]);
+    assert!(state.removed_light_ids().is_empty());
+    assert_eq!(state.affected_light_ids(), &[resource_id("light-1")]);
+    assert_eq!(state.device_ids(), &[resource_id("device-1")]);
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/room/room-1"),
+        1
+    );
+    assert_eq!(
+        server.state.count_requests("GET", "/clip/v2/resource"),
+        seed_gets + 1
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn group_membership_batch_targets_write_sequentially_and_share_verification() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_owned_json("light-1", "device-1", "One", true, 50.0),
+        light_owned_json("light-2", "device-2", "Two", true, 50.0),
+        light_owned_json("light-3", "device-3", "Three", true, 50.0),
+        light_owned_json("light-4", "device-4", "Four", true, 50.0),
+        device_json("device-1", "Device One"),
+        device_json("device-2", "Device Two"),
+        device_json("device-3", "Device Three"),
+        device_json("device-4", "Device Four"),
+        room_with_devices_json("room-1", "Room One", &["device-1"]),
+        room_with_devices_json("room-2", "Room Two", &["device-2"]),
+        grouped_light_owned_json("grouped-1", "room", "room-1", true, 50.0),
+        grouped_light_owned_json("grouped-2", "room", "room-2", true, 50.0),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let seed_gets = server.state.count_requests("GET", "/clip/v2/resource");
+    let backend = harness.backend();
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("batch room one put", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/room/room-1") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-batch-one",
+            vec![json!({
+                "id": "room-1",
+                "type": "room",
+                "children": [
+                    {"rid": "device-1", "rtype": "device"},
+                    {"rid": "device-3", "rtype": "device"}
+                ]
+            })],
+        );
+        wait_until("batch room two put", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/room/room-2") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-batch-two",
+            vec![json!({
+                "id": "room-2",
+                "type": "room",
+                "children": [
+                    {"rid": "device-2", "rtype": "device"},
+                    {"rid": "device-4", "rtype": "device"}
+                ]
+            })],
+        );
+    });
+    let results = backend
+        .set_group_members_with_verification(
+            &[
+                membership_target(
+                    GroupSelector::from_name("room one", Some(GroupKind::Room)),
+                    vec![GroupMemberSelector::from_id(
+                        resource_id("device-3"),
+                        GroupMemberKind::Device,
+                    )],
+                    Vec::new(),
+                    false,
+                    false,
+                ),
+                membership_target(
+                    GroupSelector::from_id(resource_id("room-2"), Some(GroupKind::Room)),
+                    vec![GroupMemberSelector::from_id(
+                        resource_id("light-4"),
+                        GroupMemberKind::Light,
+                    )],
+                    Vec::new(),
+                    false,
+                    false,
+                ),
+            ],
+            fast_verification(),
+        )
+        .expect("batch membership");
+    emitter.join().expect("join emitter");
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|result| result.verified()));
+    assert_eq!(results[0].resource_id(), &resource_id("room-1"));
+    assert_eq!(results[1].resource_id(), &resource_id("room-2"));
+    assert_eq!(results[0].state().added_light_ids(), &[resource_id("light-3")]);
+    assert_eq!(results[0].state().device_ids(), &[resource_id("device-3")]);
+    assert_eq!(results[1].state().added_light_ids(), &[resource_id("light-4")]);
+    assert_eq!(results[1].state().device_ids(), &[resource_id("device-4")]);
+    let requests = server.state.requests();
+    let first_put = requests
+        .iter()
+        .position(|request| {
+            request.method == "PUT" && request.target == "/clip/v2/resource/room/room-1"
+        })
+        .expect("room one put");
+    let second_put = requests
+        .iter()
+        .position(|request| {
+            request.method == "PUT" && request.target == "/clip/v2/resource/room/room-2"
+        })
+        .expect("room two put");
+    assert!(first_put < second_put);
+    assert_eq!(
+        server.state.count_requests("GET", "/clip/v2/resource"),
+        seed_gets + 2
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn group_membership_noop_returns_unchanged_without_put() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_owned_json("light-1", "device-1", "Desk", true, 50.0),
+        device_json("device-1", "Desk Lamp"),
+        room_with_devices_json("room-1", "Living Room", &["device-1"]),
+        grouped_light_owned_json("grouped-1", "room", "room-1", true, 60.0),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let seed_gets = server.state.count_requests("GET", "/clip/v2/resource");
+    let backend = harness.backend();
+    let results = backend
+        .set_group_members(&[membership_target(
+            GroupSelector::from_id(resource_id("room-1"), Some(GroupKind::Room)),
+            vec![
+                GroupMemberSelector::from_id(
+                    resource_id("device-1"),
+                    GroupMemberKind::Device,
+                ),
+                GroupMemberSelector::from_id(
+                    resource_id("light-1"),
+                    GroupMemberKind::Light,
+                ),
+            ],
+            Vec::new(),
+            false,
+            false,
+        )])
+        .expect("no-op membership");
+    let result = &results[0];
+    assert!(result.verified());
+    assert_eq!(result.status(), WriteStatus::Unchanged);
+    assert_eq!(result.reason(), WriteReason::NoChange);
+    assert_eq!(result.resource_id(), &resource_id("room-1"));
+    assert_eq!(result.resource_type(), ResourceType::Room);
+    assert!(result.verification_attempts().is_empty());
+    assert!(result.written_at().is_none());
+    assert!(result.confirmed_at().is_none());
+    assert_eq!(result.pre_state(), result.post_state());
+    assert!(result.changed_fields().is_empty());
+    let state = result.state();
+    assert_eq!(state.kind(), GroupKind::Room);
+    assert!(!state.changed());
+    assert!(state.added_light_ids().is_empty());
+    assert!(state.removed_light_ids().is_empty());
+    assert!(state.affected_light_ids().is_empty());
+    assert!(state.device_ids().is_empty());
+    assert!(state.prior_room_ids().is_empty());
+    assert!(state.affected_scene_ids().is_empty());
+    assert!(state.affected_smart_scene_ids().is_empty());
+    assert!(state.affected_behavior_instance_ids().is_empty());
+    assert_eq!(state.grouped_light_id(), Some(&resource_id("grouped-1")));
+    assert_eq!(state.grouped_light_present(), Some(true));
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/room/room-1"),
+        0
+    );
+    assert_eq!(
+        server.state.count_requests("GET", "/clip/v2/resource"),
+        seed_gets + 1
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn group_membership_empty_gate_rejects_then_allows_removal_of_last_member() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_owned_json("light-1", "device-1", "Desk", true, 50.0),
+        device_json("device-1", "Desk Lamp"),
+        room_with_devices_json("room-1", "Living Room", &["device-1"]),
+        grouped_light_owned_json("grouped-1", "room", "room-1", true, 60.0),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let seed_gets = server.state.count_requests("GET", "/clip/v2/resource");
+    let backend = harness.backend();
+    let selector = || GroupSelector::from_id(resource_id("room-1"), Some(GroupKind::Room));
+    let remove = || {
+        vec![GroupMemberSelector::from_id(
+            resource_id("device-1"),
+            GroupMemberKind::Device,
+        )]
+    };
+    let rejected = backend
+        .set_group_members(&[membership_target(
+            selector(),
+            Vec::new(),
+            remove(),
+            false,
+            false,
+        )])
+        .expect_err("empty result rejected");
+    assert_eq!(rejected.category(), ErrorCategory::Validation);
+    assert_eq!(
+        rejected.context(),
+        "target 1: removing all members would leave room room-1 with no children; set allow_empty true to allow"
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/room/room-1"),
+        0
+    );
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("empty membership put request", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/room/room-1") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-empty-room-update",
+            vec![json!({
+                "id": "room-1",
+                "type": "room",
+                "children": [],
+                "services": []
+            })],
+        );
+        state_for_emitter.emit_delete(
+            "evt-empty-grouped-delete",
+            vec![json!({"id": "grouped-1", "type": "grouped_light"})],
+        );
+    });
+    let results = backend
+        .set_group_members_with_verification(
+            &[membership_target(
+                selector(),
+                Vec::new(),
+                remove(),
+                true,
+                false,
+            )],
+            fast_verification(),
+        )
+        .expect("allowed empty membership");
+    emitter.join().expect("join emitter");
+    let result = &results[0];
+    assert!(result.verified());
+    assert_eq!(result.status(), WriteStatus::AppliedVerified);
+    assert_eq!(result.reason(), WriteReason::Confirmed);
+    let state = result.state();
+    assert!(state.changed());
+    assert_eq!(state.removed_light_ids(), &[resource_id("light-1")]);
+    assert_eq!(state.affected_light_ids(), &[resource_id("light-1")]);
+    assert_eq!(state.device_ids(), &[resource_id("device-1")]);
+    assert_eq!(state.grouped_light_id(), None);
+    assert_eq!(state.grouped_light_present(), Some(false));
+    let put = server
+        .state
+        .requests()
+        .into_iter()
+        .find(|request| {
+            request.method == "PUT" && request.target == "/clip/v2/resource/room/room-1"
+        })
+        .expect("empty put");
+    let body: Value = serde_json::from_str(&put.body).expect("empty put body");
+    assert_eq!(body["children"], json!([]));
+    assert_eq!(
+        server.state.count_requests("GET", "/clip/v2/resource"),
+        seed_gets + 2
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn group_membership_room_reassign_gate_reports_prior_room_and_allows_with_flag() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_owned_json("light-1", "device-1", "Desk", true, 50.0),
+        light_owned_json("light-2", "device-2", "Floor", true, 50.0),
+        device_json("device-1", "Desk Lamp"),
+        device_json("device-2", "Floor Lamp"),
+        room_with_devices_json("room-1", "Living Room", &["device-1"]),
+        room_with_devices_json("room-2", "Other Room", &["device-2"]),
+        grouped_light_owned_json("grouped-1", "room", "room-1", true, 60.0),
+        grouped_light_owned_json("grouped-2", "room", "room-2", true, 60.0),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let seed_gets = server.state.count_requests("GET", "/clip/v2/resource");
+    let backend = harness.backend();
+    let selector = || GroupSelector::from_id(resource_id("room-1"), Some(GroupKind::Room));
+    let add = || {
+        vec![GroupMemberSelector::from_id(
+            resource_id("device-2"),
+            GroupMemberKind::Device,
+        )]
+    };
+    let rejected = backend
+        .set_group_members(&[membership_target(
+            selector(),
+            add(),
+            Vec::new(),
+            false,
+            false,
+        )])
+        .expect_err("reassign rejected");
+    assert_eq!(rejected.category(), ErrorCategory::Validation);
+    assert_eq!(
+        rejected.context(),
+        "target 1: moving device device-2 into room room-1 requires reassigning it from room room-2 \"Other Room\"; set allow_room_reassign true"
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/room/room-1"),
+        0
+    );
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("reassign membership put", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/room/room-1") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-reassign",
+            vec![
+                json!({
+                    "id": "room-1",
+                    "type": "room",
+                    "children": [
+                        {"rid": "device-1", "rtype": "device"},
+                        {"rid": "device-2", "rtype": "device"}
+                    ]
+                }),
+                json!({
+                    "id": "room-2",
+                    "type": "room",
+                    "children": []
+                }),
+            ],
+        );
+    });
+    let results = backend
+        .set_group_members_with_verification(
+            &[membership_target(
+                selector(),
+                add(),
+                Vec::new(),
+                false,
+                true,
+            )],
+            fast_verification(),
+        )
+        .expect("reassign membership allowed");
+    emitter.join().expect("join emitter");
+    let result = &results[0];
+    assert!(result.verified());
+    assert_eq!(result.status(), WriteStatus::AppliedVerified);
+    let state = result.state();
+    assert!(state.changed());
+    assert_eq!(state.added_light_ids(), &[resource_id("light-2")]);
+    assert_eq!(state.affected_light_ids(), &[resource_id("light-2")]);
+    assert_eq!(state.device_ids(), &[resource_id("device-2")]);
+    assert_eq!(state.prior_room_ids(), &[resource_id("room-2")]);
+    assert_eq!(state.grouped_light_id(), Some(&resource_id("grouped-1")));
+    let put = server
+        .state
+        .requests()
+        .into_iter()
+        .find(|request| {
+            request.method == "PUT" && request.target == "/clip/v2/resource/room/room-1"
+        })
+        .expect("reassign put");
+    let body: Value = serde_json::from_str(&put.body).expect("reassign put body");
+    assert_eq!(
+        body["children"],
+        json!([
+            {"rid": "device-1", "rtype": "device"},
+            {"rid": "device-2", "rtype": "device"}
+        ])
+    );
+    assert_eq!(
+        server.state.count_requests("GET", "/clip/v2/resource"),
+        seed_gets + 2
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn group_membership_clobber_reports_unverified_without_rollback() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_owned_json("light-1", "device-1", "Desk", true, 50.0),
+        light_owned_json("light-2", "device-2", "Floor", true, 50.0),
+        light_owned_json("light-3", "device-3", "Lamp", true, 50.0),
+        device_json("device-1", "Desk Lamp"),
+        device_json("device-2", "Floor Lamp"),
+        device_json("device-3", "Lamp Device"),
+        room_with_devices_json("room-1", "Living Room", &["device-1"]),
+        grouped_light_owned_json("grouped-1", "room", "room-1", true, 60.0),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let seed_gets = server.state.count_requests("GET", "/clip/v2/resource");
+    let backend = harness.backend();
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("clobber membership put", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/room/room-1") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-clobber",
+            vec![json!({
+                "id": "room-1",
+                "type": "room",
+                "children": [{"rid": "device-3", "rtype": "device"}]
+            })],
+        );
+    });
+    let results = backend
+        .set_group_members_with_verification(
+            &[membership_target(
+                GroupSelector::from_id(resource_id("room-1"), Some(GroupKind::Room)),
+                vec![GroupMemberSelector::from_id(
+                    resource_id("device-2"),
+                    GroupMemberKind::Device,
+                )],
+                Vec::new(),
+                false,
+                false,
+            )],
+            Verification::enabled_with(10, Some(120)),
+        )
+        .expect("clobbered membership");
+    emitter.join().expect("join emitter");
+    let result = &results[0];
+    assert!(!result.verified());
+    assert_eq!(result.status(), WriteStatus::AppliedUnverified);
+    assert_eq!(result.reason(), WriteReason::NoStateEcho);
+    assert_eq!(
+        result.diagnostics(),
+        &["group membership did not confirm the expected children and grouped_light state".to_owned()]
+    );
+    assert_eq!(
+        result.post_state()["children"],
+        json!([{"rid": "device-3", "rtype": "device"}])
+    );
+    assert!(result.state().changed());
+    assert!(!result.verification_attempts().is_empty());
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/room/room-1"),
+        1
+    );
+    assert_eq!(
+        server.state.count_requests("GET", "/clip/v2/resource"),
+        seed_gets + 1
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn group_membership_grouped_light_presence_is_required_for_confirmation() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_owned_json("light-1", "device-1", "Desk", true, 50.0),
+        light_owned_json("light-2", "device-2", "Floor", true, 50.0),
+        device_json("device-1", "Desk Lamp"),
+        device_json("device-2", "Floor Lamp"),
+        room_with_devices_json("room-1", "Living Room", &["device-1"]),
+        grouped_light_owned_json("grouped-1", "room", "room-1", true, 60.0),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("presence membership put", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/room/room-1") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-presence-room",
+            vec![json!({
+                "id": "room-1",
+                "type": "room",
+                "children": [
+                    {"rid": "device-1", "rtype": "device"},
+                    {"rid": "device-2", "rtype": "device"}
+                ]
+            })],
+        );
+        state_for_emitter.emit_delete(
+            "evt-presence-grouped-delete",
+            vec![json!({"id": "grouped-1", "type": "grouped_light"})],
+        );
+    });
+    let results = backend
+        .set_group_members_with_verification(
+            &[membership_target(
+                GroupSelector::from_id(resource_id("room-1"), Some(GroupKind::Room)),
+                vec![GroupMemberSelector::from_id(
+                    resource_id("device-2"),
+                    GroupMemberKind::Device,
+                )],
+                Vec::new(),
+                false,
+                false,
+            )],
+            Verification::enabled_with(10, Some(120)),
+        )
+        .expect("presence mismatch membership");
+    emitter.join().expect("join emitter");
+    let result = &results[0];
+    assert!(!result.verified());
+    assert_eq!(result.status(), WriteStatus::AppliedUnverified);
+    assert_eq!(
+        result.post_state()["children"],
+        json!([
+            {"rid": "device-1", "rtype": "device"},
+            {"rid": "device-2", "rtype": "device"}
+        ])
+    );
+    let state = result.state();
+    assert!(state.changed());
+    assert_eq!(state.grouped_light_id(), None);
+    assert_eq!(state.grouped_light_present(), Some(false));
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/room/room-1"),
+        1
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn group_membership_disconnected_listener_confirms_with_live_get() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_owned_json("light-1", "device-1", "Desk", true, 50.0),
+        light_owned_json("light-2", "device-2", "Floor", true, 50.0),
+        device_json("device-1", "Desk Lamp"),
+        device_json("device-2", "Floor Lamp"),
+        room_with_devices_json("room-1", "Living Room", &["device-1"]),
+        grouped_light_owned_json("grouped-1", "room", "room-1", true, 60.0),
+    ]);
+    let harness = server.harness_with(
+        Duration::from_secs(1),
+        RetryPolicy::new(1, Duration::from_secs(30), Duration::from_secs(30))
+            .expect("reconnect"),
+    );
+    wait_connected(&harness);
+    let backend = harness.backend();
+    server.state.close_streams();
+    wait_disconnected(&harness);
+    let gets_before = server.state.count_requests("GET", "/clip/v2/resource");
+    let results = backend
+        .set_group_members_with_verification(
+            &[membership_target(
+                GroupSelector::from_id(resource_id("room-1"), Some(GroupKind::Room)),
+                vec![GroupMemberSelector::from_id(
+                    resource_id("device-2"),
+                    GroupMemberKind::Device,
+                )],
+                Vec::new(),
+                false,
+                false,
+            )],
+            fast_verification(),
+        )
+        .expect("disconnected membership");
+    let result = &results[0];
+    assert!(result.verified());
+    assert_eq!(result.status(), WriteStatus::AppliedVerified);
+    assert_eq!(result.reason(), WriteReason::Confirmed);
+    let state = result.state();
+    assert!(state.changed());
+    assert_eq!(state.added_light_ids(), &[resource_id("light-2")]);
+    assert_eq!(state.device_ids(), &[resource_id("device-2")]);
+    assert_eq!(state.grouped_light_id(), Some(&resource_id("grouped-1")));
+    assert_eq!(state.grouped_light_present(), Some(true));
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/room/room-1"),
+        1
+    );
+    assert_eq!(
+        server.state.count_requests("GET", "/clip/v2/resource"),
+        gets_before + 2
     );
     harness.shutdown().expect("shutdown");
     server.stop();

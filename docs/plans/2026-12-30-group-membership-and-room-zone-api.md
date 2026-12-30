@@ -1,6 +1,6 @@
 ---
 status: in-progress
-phase: 5
+phase: 6
 updated: 2026-12-30
 ---
 
@@ -258,35 +258,35 @@ temporarily suppresses its action in scenes tied to that group and re-adding res
 
 ### Phase P6: harness backend membership execution
 
-- [ ] P6.1 Implement `hue_set_group_members` in `core/harness/src/backend.rs`: for each target,
+- [x] P6.1 Implement `hue_set_group_members` in `core/harness/src/backend.rs`: for each target,
   always perform a live read of the target room/zone (and live room/device ownership data needed
   for resolution and reassignment checks); resolve member selectors by id/name/kind; map room
   lights to owner devices and collapse duplicate devices while reporting all affected light IDs;
   reject device selectors for zones; reject selectors that resolve to non-members; reject
   overlaps; compute the desired complete `children` list preserving existing order and appending
   adds.
-- [ ] P6.2 Apply per-target safety gates: reject an empty resulting children list unless
+- [x] P6.2 Apply per-target safety gates: reject an empty resulting children list unless
   `allow_empty: true`; reject adding a room device currently in another room unless
   `allow_room_reassign: true` and report the prior room; detect no-ops per target (desired set
   equals current set) and return `unchanged`/`no_change` with empty verification attempts and no
   PUT. Send accepted targets' full replacement children list through libhue room/zone update
   methods, sequentially with the shared confirmation deadline.
-- [ ] P6.3 Add membership-specific confirmation and reporting: compare `children` as a set and
+- [x] P6.3 Add membership-specific confirmation and reporting: compare `children` as a set and
   verify `grouped_light` presence through SSE events with disconnected live-GET fallback; report
   pre/expected/post states, added/removed/affected light IDs, device IDs, prior room, grouped
   light ID/presence, and best-effort affected scene/smart-scene/behavior-instance IDs from
   current reads. A post-write mismatch/concurrent clobber returns a partial/unverified result
   with diagnostics and no automatic rollback.
-- [ ] P6.4 Add hermetic tests in `core/harness/tests/backend_test.rs` (and `store_test.rs` /
+- [x] P6.4 Add hermetic tests in `core/harness/tests/backend_test.rs` (and `store_test.rs` /
   `service_test.rs` where refresh paths change) covering room light-to-device mapping, zone
   device rejection, name resolution and ambiguity, live pre-read/no cache path, batch targets,
   no-op no-PUT, both safety gates and flags, closed-clobber detection, affected IDs, SSE
   confirmation, and disconnected fallback. Add opt-in live mutation coverage where safe with
   restoration.
-- [ ] P6.5 Verify:
+- [x] P6.5 Verify:
   `bazel build //core/harness/... --jobs=1` and
   `bazel test //core/harness:backend_test //core/harness:store_test //core/harness:host_test --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P6.6 Review the diff, classify and log defects (`P6-NN` or `No defects found.`), update
+- [x] P6.6 Review the diff, classify and log defects (`P6-NN` or `No defects found.`), update
   the plan copies, and commit locally.
 
 ### Phase P7: end-to-end coverage, documentation, full verification, and plan close
