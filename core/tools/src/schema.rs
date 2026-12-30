@@ -1424,12 +1424,12 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::new(
             LIST_RESOURCES_TOOL,
-            "List read-only diagnostic Hue resources of an allowed type (device, zigbee_connectivity, device_power, device_software_update) as compact rows (id, type, name, owner_id); set detail true for full resources; optional ids filter; fresh/max_age_ms force or bound a live read.",
+            "List read-only diagnostic Hue resources of an allowed type (device, zigbee_connectivity, zigbee_device_discovery, device_power, device_software_update) as compact rows (id, type, name, owner_id); set detail true for full resources; optional ids filter; fresh/max_age_ms force or bound a live read.",
             list_resources_arguments_schema(),
         ),
         ToolDefinition::new(
             GET_RESOURCE_TOOL,
-            "Get one read-only diagnostic Hue resource by allowed type (device, zigbee_connectivity, device_power, device_software_update) and resource ID. Set fresh true or max_age_ms to force or bound a live read.",
+            "Get one read-only diagnostic Hue resource by allowed type (device, zigbee_connectivity, zigbee_device_discovery, device_power, device_software_update) and resource ID. Set fresh true or max_age_ms to force or bound a live read.",
             get_resource_arguments_schema(),
         ),
         ToolDefinition::new(

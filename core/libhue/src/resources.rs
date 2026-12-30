@@ -10,7 +10,7 @@ use crate::events::EventResource;
 use crate::models::{
     BridgeResource, GroupedLightResource, LightResource, ResourceEnvelope, ResourceError,
     ResourceId, ResourceIdentifier, ResourceModel, ResourceType, RoomResource, SceneResource,
-    ZoneResource,
+    ZigbeeDeviceDiscoveryResource, ZoneResource,
 };
 use crate::scheduling::{
     BehaviorInstanceResource, BehaviorScriptResource, SmartSceneResource,
@@ -43,14 +43,16 @@ impl fmt::Display for GroupKind {
 pub enum DiagnosticResourceType {
     Device,
     ZigbeeConnectivity,
+    ZigbeeDeviceDiscovery,
     DevicePower,
     DeviceSoftwareUpdate,
 }
 
 impl DiagnosticResourceType {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Device,
         Self::ZigbeeConnectivity,
+        Self::ZigbeeDeviceDiscovery,
         Self::DevicePower,
         Self::DeviceSoftwareUpdate,
     ];
@@ -59,6 +61,7 @@ impl DiagnosticResourceType {
         match self {
             Self::Device => "device",
             Self::ZigbeeConnectivity => "zigbee_connectivity",
+            Self::ZigbeeDeviceDiscovery => "zigbee_device_discovery",
             Self::DevicePower => "device_power",
             Self::DeviceSoftwareUpdate => "device_software_update",
         }
@@ -68,10 +71,11 @@ impl DiagnosticResourceType {
         match value {
             "device" => Ok(Self::Device),
             "zigbee_connectivity" => Ok(Self::ZigbeeConnectivity),
+            "zigbee_device_discovery" => Ok(Self::ZigbeeDeviceDiscovery),
             "device_power" => Ok(Self::DevicePower),
             "device_software_update" => Ok(Self::DeviceSoftwareUpdate),
             _ => Err(HueError::validation(
-                "diagnostic resource type must be one of device, zigbee_connectivity, device_power, device_software_update",
+                "diagnostic resource type must be one of device, zigbee_connectivity, zigbee_device_discovery, device_power, device_software_update",
             )),
         }
     }
@@ -355,6 +359,28 @@ impl HueClient {
     pub async fn get_light(&self, id: &ResourceId) -> Result<LightResource, HueError> {
         let path = format!("/clip/v2/resource/light/{}", id.as_str());
         fetch_single(self, &path, &format!("light {id}")).await
+    }
+
+    pub async fn list_zigbee_device_discoveries(
+        &self,
+    ) -> Result<Vec<ZigbeeDeviceDiscoveryResource>, HueError> {
+        fetch_list(
+            self,
+            "/clip/v2/resource/zigbee_device_discovery",
+            "zigbee device discovery list",
+        )
+        .await
+    }
+
+    pub async fn get_zigbee_device_discovery(
+        &self,
+        id: &ResourceId,
+    ) -> Result<ZigbeeDeviceDiscoveryResource, HueError> {
+        let path = format!(
+            "/clip/v2/resource/zigbee_device_discovery/{}",
+            id.as_str()
+        );
+        fetch_single(self, &path, &format!("zigbee device discovery {id}")).await
     }
 
     pub async fn list_rooms(&self) -> Result<Vec<RoomResource>, HueError> {

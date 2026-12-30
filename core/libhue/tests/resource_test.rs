@@ -1228,6 +1228,7 @@ fn diagnostic_resource_allowlist_and_raw_reads_are_bounded() {
         for (value, expected) in [
             ("device", DiagnosticResourceType::Device),
             ("zigbee_connectivity", DiagnosticResourceType::ZigbeeConnectivity),
+            ("zigbee_device_discovery", DiagnosticResourceType::ZigbeeDeviceDiscovery),
             ("device_power", DiagnosticResourceType::DevicePower),
             ("device_software_update", DiagnosticResourceType::DeviceSoftwareUpdate),
         ] {
@@ -1243,6 +1244,7 @@ fn diagnostic_resource_allowlist_and_raw_reads_are_bounded() {
         for allowed in [
             "device",
             "zigbee_connectivity",
+            "zigbee_device_discovery",
             "device_power",
             "device_software_update",
         ] {
@@ -1371,6 +1373,122 @@ fn diagnostic_resource_allowlist_and_raw_reads_are_bounded() {
                 "/clip/v2/resource/device_software_update/bad-id",
                 "/clip/v2/resource/device_power",
                 "/clip/v2/resource/device/missing",
+            ]
+        );
+        server.stop().await;
+    });
+}
+
+#[test]
+fn zigbee_device_discovery_typed_and_diagnostic_reads_decode_resources() {
+    runtime().block_on(async {
+        let discovery = json!({
+            "id": "disc-1",
+            "type": "zigbee_device_discovery",
+            "id_v1": "/discovery/1",
+            "owner": {"rid": "bridge-1", "rtype": "bridge"},
+            "status": "ready",
+            "action": {
+                "action_type_values": ["search", "search_allow_default_link_key"]
+            }
+        });
+        let older_firmware = json!({
+            "id": "disc-2",
+            "type": "zigbee_device_discovery",
+            "owner": {"rid": "bridge-1", "rtype": "bridge"},
+            "status": "active"
+        });
+        let server = MockBridge::start(vec![
+            (
+                "/clip/v2/resource/zigbee_device_discovery",
+                ok_envelope(vec![discovery.clone(), older_firmware.clone()]),
+            ),
+            (
+                "/clip/v2/resource/zigbee_device_discovery/disc-1",
+                ok_envelope(vec![discovery.clone()]),
+            ),
+            (
+                "/clip/v2/resource/zigbee_device_discovery/disc-2",
+                ok_envelope(vec![older_firmware.clone()]),
+            ),
+        ])
+        .await;
+        let client = client_for(&server);
+
+        let discoveries = client
+            .list_zigbee_device_discoveries()
+            .await
+            .expect("zigbee discovery list");
+        assert_eq!(discoveries.len(), 2);
+        assert_eq!(discoveries[0].id().as_str(), "disc-1");
+        assert_eq!(
+            discoveries[0].resource_type(),
+            ResourceType::ZigbeeDeviceDiscovery
+        );
+        assert_eq!(discoveries[0].id_v1(), Some("/discovery/1"));
+        assert_eq!(discoveries[0].owner().rid().as_str(), "bridge-1");
+        assert_eq!(discoveries[0].status(), "ready");
+        assert_eq!(
+            discoveries[0]
+                .action()
+                .expect("discovery action")
+                .action_type_values(),
+            Some(
+                ["search".to_owned(), "search_allow_default_link_key".to_owned()].as_slice()
+            )
+        );
+        assert_eq!(discoveries[1].id().as_str(), "disc-2");
+        assert_eq!(discoveries[1].status(), "active");
+        assert!(discoveries[1].action().is_none());
+
+        let single = client
+            .get_zigbee_device_discovery(&ResourceId::parse("disc-1").expect("id"))
+            .await
+            .expect("zigbee discovery get");
+        assert_eq!(single, discoveries[0]);
+        let older = client
+            .get_zigbee_device_discovery(&ResourceId::parse("disc-2").expect("id"))
+            .await
+            .expect("older zigbee discovery get");
+        assert_eq!(older, discoveries[1]);
+
+        let diagnostic = client
+            .list_diagnostic_resources(DiagnosticResourceType::ZigbeeDeviceDiscovery)
+            .await
+            .expect("diagnostic discovery list");
+        assert_eq!(diagnostic.len(), 2);
+        assert_eq!(diagnostic[0].resource_type(), "zigbee_device_discovery");
+        let decoded = diagnostic[0]
+            .decode::<libhue::ZigbeeDeviceDiscoveryResource>()
+            .expect("decode discovery resource");
+        assert_eq!(decoded.status(), "ready");
+
+        let raw_single = client
+            .get_diagnostic_resource(
+                DiagnosticResourceType::ZigbeeDeviceDiscovery,
+                &ResourceId::parse("disc-2").expect("id"),
+            )
+            .await
+            .expect("diagnostic discovery get");
+        assert_eq!(raw_single.resource_type(), "zigbee_device_discovery");
+        assert_eq!(
+            raw_single.to_json()["status"],
+            serde_json::Value::String("active".to_owned())
+        );
+
+        let targets: Vec<String> = server
+            .requests()
+            .into_iter()
+            .map(|request| request.target)
+            .collect();
+        assert_eq!(
+            targets,
+            vec![
+                "/clip/v2/resource/zigbee_device_discovery",
+                "/clip/v2/resource/zigbee_device_discovery/disc-1",
+                "/clip/v2/resource/zigbee_device_discovery/disc-2",
+                "/clip/v2/resource/zigbee_device_discovery",
+                "/clip/v2/resource/zigbee_device_discovery/disc-2",
             ]
         );
         server.stop().await;

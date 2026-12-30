@@ -19,11 +19,17 @@ pub use events::{
     MAX_SSE_DATA_BYTES, MAX_SSE_LINE_BYTES,
 };
 pub use models::{
-    BridgeResource, BridgeTimeZone, ColorGamut, ColorState, ColorTemperatureState, DimmingState,
-    GroupedLightResource, LightDynamics, LightResource, MAX_RESOURCE_ID_LEN, MirekSchema, OnState,
-    ResourceEnvelope, ResourceError, ResourceId, ResourceIdentifier, ResourceMetadata,
-    ResourceType, RoomResource, SceneAction, SceneActionState, SceneResource, SceneStatus,
-    XyColor, ZoneResource,
+    AlertFeature, BridgeResource, BridgeTimeZone, ColorGamut, ColorState,
+    ColorTemperatureDeltaFeature, ColorTemperatureState, ContentAssociationConfiguration,
+    ContentConfiguration, ContentOrderConfiguration, ContentOrientationConfiguration,
+    DimmingDeltaFeature, DimmingState, EffectsFeature, EffectsV2Action, EffectsV2Feature,
+    EffectsV2Parameters, EffectsV2Status, GradientFeature, GradientFeaturePoint,
+    GroupedLightResource, IdentifyFeature, LightDynamics, LightResource, MAX_RESOURCE_ID_LEN,
+    MirekSchema, OnState, PowerUpColorState, PowerUpDimmingState, PowerUpFeature, PowerUpOnState,
+    ProductData, ResourceEnvelope, ResourceError, ResourceId, ResourceIdentifier,
+    ResourceMetadata, ResourceType, RoomResource, SceneAction, SceneActionState, SceneResource,
+    SceneStatus, SignalingFeature, SignalingFeatureStatus, TimedEffectsFeature, XyColor,
+    ZigbeeDeviceDiscoveryAction, ZigbeeDeviceDiscoveryResource, ZoneResource,
 };
 pub use mutations::MutationResult;
 pub use resources::{DiagnosticResourceType, GroupKind, GroupView, build_group_views};

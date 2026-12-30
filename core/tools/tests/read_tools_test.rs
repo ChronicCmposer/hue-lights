@@ -65,6 +65,7 @@ impl FakeBackend {
             resources: Ok(vec![
                 sample_device("device-1"),
                 sample_device_power("power-1"),
+                sample_zigbee_discovery("disc-1"),
             ]),
             resource: Ok(sample_device("device-1")),
             source: HueReadSource::Cache,
@@ -668,6 +669,18 @@ fn sample_device_power(id: &str) -> EventResource {
     .expect("device power fixture")
 }
 
+fn sample_zigbee_discovery(id: &str) -> EventResource {
+    serde_json::from_value(json!({
+        "id": id,
+        "type": "zigbee_device_discovery",
+        "id_v1": "/discovery/1",
+        "owner": {"rid": "bridge-1", "rtype": "bridge"},
+        "status": "ready",
+        "action": {"action_type_values": ["search"]}
+    }))
+    .expect("zigbee device discovery fixture")
+}
+
 const READ_TOOL_NAMES: [&str; 14] = [
     BRIDGE_INFO_TOOL,
     LIST_LIGHTS_TOOL,
@@ -864,6 +877,7 @@ fn tool_definitions_match_argument_requirements() {
                     json!([
                         "device",
                         "zigbee_connectivity",
+                        "zigbee_device_discovery",
                         "device_power",
                         "device_software_update",
                     ])
@@ -881,6 +895,7 @@ fn tool_definitions_match_argument_requirements() {
                     json!([
                         "device",
                         "zigbee_connectivity",
+                        "zigbee_device_discovery",
                         "device_power",
                         "device_software_update",
                     ])
@@ -2170,6 +2185,58 @@ fn list_and_get_resources_filter_allowlisted_type_and_support_detail() {
 }
 
 #[test]
+fn diagnostic_tools_accept_zigbee_device_discovery_type() {
+    let mut backend = FakeBackend::new();
+    backend.resource = Ok(sample_zigbee_discovery("disc-1"));
+    let list = assert_success(&execute_tool(
+        &backend,
+        LIST_RESOURCES_TOOL,
+        &json!({"type": "zigbee_device_discovery"}),
+    ));
+    assert_eq!(
+        list,
+        cache_result(json!({
+            "resources": [{
+                "id": "disc-1",
+                "type": "zigbee_device_discovery",
+                "owner_id": "bridge-1"
+            }]
+        }))
+    );
+    assert_no_nulls(&list);
+    let detail = assert_success(&execute_tool(
+        &backend,
+        LIST_RESOURCES_TOOL,
+        &json!({"type": "zigbee_device_discovery", "detail": true, "ids": ["disc-1"]}),
+    ));
+    assert_eq!(
+        detail,
+        cache_result(json!({
+            "resources": [serde_json::to_value(sample_zigbee_discovery("disc-1")).expect("discovery json")],
+        }))
+    );
+    let single = assert_success(&execute_tool(
+        &backend,
+        GET_RESOURCE_TOOL,
+        &json!({"type": "zigbee_device_discovery", "id": "disc-1"}),
+    ));
+    assert_eq!(
+        single,
+        cache_result(json!({
+            "resource": serde_json::to_value(sample_zigbee_discovery("disc-1")).expect("discovery json"),
+        }))
+    );
+    assert_eq!(
+        backend.calls(),
+        vec![
+            "list_resources:zigbee_device_discovery",
+            "list_resources:zigbee_device_discovery",
+            "get_resource:zigbee_device_discovery:disc-1"
+        ]
+    );
+}
+
+#[test]
 fn new_list_tools_validate_ids_and_filter_rows() {
     let backend = FakeBackend::new();
     for (tool, arguments) in [
@@ -2223,7 +2290,7 @@ fn new_list_tools_validate_ids_and_filter_rows() {
 
 #[test]
 fn resource_tools_reject_types_outside_allowlist_without_echoing_values() {
-    let allowed = "diagnostic resource type must be one of device, zigbee_connectivity, device_power, device_software_update";
+    let allowed = "diagnostic resource type must be one of device, zigbee_connectivity, zigbee_device_discovery, device_power, device_software_update";
     for tool in [LIST_RESOURCES_TOOL, GET_RESOURCE_TOOL] {
         let mut missing_type_cases = vec![json!({})];
         if tool == GET_RESOURCE_TOOL {

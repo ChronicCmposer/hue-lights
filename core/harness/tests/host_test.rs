@@ -111,7 +111,7 @@ fn assert_model_tool_definitions(tools: &[Value]) {
     );
     assert_eq!(
         find("hue_list_resources")["function"]["description"],
-        json!("List read-only diagnostic Hue resources of an allowed type (device, zigbee_connectivity, device_power, device_software_update) as compact rows (id, type, name, owner_id); set detail true for full resources; optional ids filter; fresh/max_age_ms force or bound a live read.")
+        json!("List read-only diagnostic Hue resources of an allowed type (device, zigbee_connectivity, zigbee_device_discovery, device_power, device_software_update) as compact rows (id, type, name, owner_id); set detail true for full resources; optional ids filter; fresh/max_age_ms force or bound a live read.")
     );
     assert_eq!(
         find("hue_create_smart_scene")["function"]["description"],

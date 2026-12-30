@@ -157,7 +157,7 @@ arguments JSON returns the `validation` message `arguments must be valid JSON`.
 | `hue_delete_behavior_instance` | `{"id": string, "request_id"?: string, "verify"?: ...}` | `{"resource_id", "resource_type", "verified", "observed", ...}` | Deletes a behavior instance and confirms removal |
 | `hue_create_scene` | `{"metadata": ResourceMetadataInput, "group": RoomOrZoneRef, "actions": [SceneAction], "speed"?: number, "auto_dynamic"?: boolean, "request_id"?: string, "verify"?: ...}` | `{"resource_id", "resource_type", "verified", "observed", ...}` | Creates a scene with light actions after schema validation |
 | `hue_delete_scene` | `{"id": string, "request_id"?: string, "verify"?: ...}` | `{"resource_id", "resource_type", "verified", "observed", ...}` | Deletes a scene and confirms removal |
-| `hue_list_resources` | `{"type": "device" \| "zigbee_connectivity" \| "device_power" \| "device_software_update", "detail"?: boolean, "ids"?: [string], "fresh"?: boolean, "max_age_ms"?: integer}` | `{"resources": [CompactResource \| EventResource], "source", "as_of"}` | Lists read-only diagnostic resources of an allowed type |
+| `hue_list_resources` | `{"type": "device" \| "zigbee_connectivity" \| "zigbee_device_discovery" \| "device_power" \| "device_software_update", "detail"?: boolean, "ids"?: [string], "fresh"?: boolean, "max_age_ms"?: integer}` | `{"resources": [CompactResource \| EventResource], "source", "as_of"}` | Lists read-only diagnostic resources of an allowed type |
 | `hue_get_resource` | `{"type": ...allowlist..., "id": string, "fresh"?: boolean, "max_age_ms"?: integer}` | `{"resource": EventResource, "source", "as_of"}` | Gets one read-only diagnostic resource by type and ID |
 | `hue_set` | `{"targets": [{"target": TargetSelector, "state": LightState}], "duration"?: integer, "request_id"?: string, "verify"?: boolean | VerifyWindow}` | `{"results": [{"resource_id", "resource_type", "path", "state", "verified", "observed"}]}` | Resolves targets, applies the group policy, and writes one or more targets |
 | `hue_adjust` | `{"targets": [TargetSelector], "factor"?: number, "brightness_delta"?: number, "duration"?: integer, "include_off"?: boolean, "request_id"?: string, "verify"?: boolean | VerifyWindow}` | `{"results": [AdjustResult]}` | Adjusts each resolved light's brightness relative to its confirmed cached brightness |
@@ -321,9 +321,9 @@ writes never record transition timing. Multi-hour fades are composed by the
 model from these scheduling tools; the harness adds no chunking or timers.
 
 `hue_list_resources` and `hue_get_resource` accept only the closed diagnostic
-allowlist `device`, `zigbee_connectivity`, `device_power`, and
-`device_software_update`; other types fail validation with an error listing the
-allowed types.
+allowlist `device`, `zigbee_connectivity`, `zigbee_device_discovery`,
+`device_power`, and `device_software_update`; other types fail validation with
+an error listing the allowed types.
 
 ### Declarative writes with `hue_set`
 
@@ -443,7 +443,7 @@ dynamics use the same 6,000,000 ms cap; `signaling.duration` keeps its own
 `detail`, `ids`, `fresh`, and `max_age_ms`; `hue_list_lights` also accepts an
 optional `on` boolean, and `hue_list_scenes` keeps its optional `detail`, `ids`,
 `fresh`, and `max_age_ms`. `hue_list_resources` requires `type` from the
-four-value diagnostic allowlist and accepts optional `detail`, `ids`, `fresh`,
+five-value diagnostic allowlist and accepts optional `detail`, `ids`, `fresh`,
 and `max_age_ms`; `hue_get_resource` requires `type` and `id`. Get tools accept
 an `id` plus optional `fresh` and `max_age_ms`. Read tools have no
 `fresh_within_ms` argument; read freshness is returned through `source` and

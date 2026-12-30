@@ -88,13 +88,14 @@ lets callers set timeouts and retries:
 | `get_resource(resource_type, id)` | One `EventResource` from `GET /clip/v2/resource/<type>/<id>` |
 | `bridge_info()` | `BridgeResource` |
 | `list_lights()`, `get_light(id)` | `Vec<LightResource>`, `LightResource` |
+| `list_zigbee_device_discoveries()`, `get_zigbee_device_discovery(id)` | `Vec<ZigbeeDeviceDiscoveryResource>`, `ZigbeeDeviceDiscoveryResource` |
 | `list_rooms()`, `list_zones()`, `list_grouped_lights()` | Typed resource lists |
 | `list_scenes()` | `Vec<SceneResource>` |
 | `list_groups()`, `get_group(id)` | Unified `GroupView` values built from rooms, zones, grouped lights, and lights |
 | `list_smart_scenes()`, `get_smart_scene(id)` | `Vec<SmartSceneResource>`, `SmartSceneResource` |
 | `list_behavior_scripts()`, `get_behavior_script(id)` | `Vec<BehaviorScriptResource>`, `BehaviorScriptResource` |
 | `list_behavior_instances()`, `get_behavior_instance(id)` | `Vec<BehaviorInstanceResource>`, `BehaviorInstanceResource` |
-| `list_diagnostic_resources(type)`, `get_diagnostic_resource(type, id)` | `Vec<EventResource>`, `EventResource` for the closed allowlist `device`, `zigbee_connectivity`, `device_power`, `device_software_update` |
+| `list_diagnostic_resources(type)`, `get_diagnostic_resource(type, id)` | `Vec<EventResource>`, `EventResource` for the closed allowlist `device`, `zigbee_connectivity`, `zigbee_device_discovery`, `device_power`, `device_software_update` |
 
 List and single queries validate every returned resource type, map per-resource
 bridge errors into `HueError`, and map missing resources to `not_found`.
@@ -103,8 +104,17 @@ read-model state fields decode an empty object (`{}`) as absent (`None`), so
 grouped lights that expose no color or color-temperature state still decode;
 non-empty malformed state objects remain errors. `LightResource` and
 `GroupedLightResource` expose optional read `dynamics` (`status`, `speed`,
-`duration`) and derive `color_mode` (`xy` or `color_temperature` from color
-presence and `color_temperature.mirek_valid`). The bridge resource carries only
+`duration`; lights also expose `status_values` and `speed_valid`) and derive
+`color_mode` (`xy` or `color_temperature` from color
+presence and `color_temperature.mirek_valid`). `LightResource` also exposes
+typed optional read models for the remaining observed bridge fields:
+`alert`, `color_temperature_delta`, `content_configuration`, `dimming_delta`,
+`effects`, `effects_v2`, `gradient`, `identify`, `powerup`, `product_data`,
+`service_id`, `signaling`, and `timed_effects`. Empty or missing optional
+objects decode as absent, and none of these read fields are writable through
+`LightState`. `ZigbeeDeviceDiscoveryResource` exposes `id`, `id_v1`, `owner`,
+`status`, `type`, and an optional `action` with `action_type_values`; older
+bridge firmware that omits `action` still decodes. The bridge resource carries only
 `time_zone`, not an absolute clock timestamp; transition timing fields are
 derived by the harness from observed writes and its injected clock.
 
@@ -191,8 +201,9 @@ bridge-side validation. Schema traversal is bounded by depth 16, node count
 `actions` list of target/action pairs (light-style action state with the same
 transition cap); `speed` is 0 to 1 and `auto_dynamic` is optional. Diagnostic
 reads use `DiagnosticResourceType`, which accepts only `device`,
-`zigbee_connectivity`, `device_power`, and `device_software_update`; other
-types return a `validation` error listing the allowed values.
+`zigbee_connectivity`, `zigbee_device_discovery`, `device_power`, and
+`device_software_update`; other types return a `validation` error listing the
+allowed values.
 
 ## SSE event stream
 

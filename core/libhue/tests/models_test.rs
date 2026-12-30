@@ -637,3 +637,347 @@ fn scheduling_models_reject_unknown_state_and_resource_type() {
         ErrorCategory::Validation
     );
 }
+
+#[test]
+fn light_read_model_decodes_and_exposes_observed_bridge_fields() {
+    let light_json = r#"{
+        "id": "light-full",
+        "type": "light",
+        "id_v1": "/lights/1",
+        "owner": {"rid": "device-1", "rtype": "device"},
+        "metadata": {"name": "Full lamp", "archetype": "classic_bulb"},
+        "on": {"on": true},
+        "dimming": {"brightness": 75.0, "min_dim_level": 0.2},
+        "color_temperature": {
+            "mirek": 300,
+            "mirek_valid": true,
+            "mirek_schema": {"mirek_minimum": 153, "mirek_maximum": 500}
+        },
+        "color": {"xy": {"x": 0.3, "y": 0.4}, "gamut_type": "C"},
+        "mode": "normal",
+        "dynamics": {
+            "status": "dynamic_palette",
+            "status_values": ["none", "dynamic_palette"],
+            "speed": 0.5,
+            "speed_valid": true,
+            "duration": 0
+        },
+        "alert": {"action_values": ["breathe"]},
+        "color_temperature_delta": {"action": "up", "mirek_delta": 25},
+        "content_configuration": {
+            "orientation": {"orientation": "horizontal", "status": "set", "configurable": true},
+            "order": {"order": "forward", "status": "changing", "configurable": false},
+            "association": {"association": "screen"}
+        },
+        "dimming_delta": {"action": "down", "brightness_delta": 12.5},
+        "effects": {
+            "status": "prism",
+            "effect_values": ["no_effect", "prism"],
+            "status_values": ["no_effect", "prism"]
+        },
+        "effects_v2": {
+            "action": {"effect_values": ["no_effect", "prism"]},
+            "status": {
+                "effect": "prism",
+                "effect_values": ["no_effect", "prism"],
+                "parameters": {
+                    "color": {"xy": {"x": 0.2, "y": 0.3}},
+                    "color_temperature": {
+                        "mirek": 250,
+                        "mirek_valid": true,
+                        "mirek_schema": {"mirek_minimum": 153, "mirek_maximum": 500}
+                    },
+                    "speed": 0.75
+                }
+            }
+        },
+        "gradient": {
+            "points": [
+                {"color": {"xy": {"x": 0.1, "y": 0.2}}},
+                {"color": {"xy": {"x": 0.8, "y": 0.9}}}
+            ],
+            "mode": "interpolated_palette",
+            "mode_values": ["interpolated_palette", "segmented_palette"],
+            "points_capable": 5,
+            "pixel_count": 7
+        },
+        "identify": {"action": "identify"},
+        "powerup": {
+            "preset": "custom",
+            "configured": true,
+            "on": {"mode": "on", "on": {"on": true}},
+            "dimming": {"mode": "dimming", "dimming": {"brightness": 50.0}},
+            "color": {
+                "mode": "color_temperature",
+                "color_temperature": {"mirek": 300, "mirek_valid": true},
+                "color": {"xy": {"x": 0.4, "y": 0.5}}
+            }
+        },
+        "product_data": {
+            "model_id": "LCT001",
+            "manufacturer_name": "Signify",
+            "product_name": "Hue color lamp",
+            "product_archetype": "classic_bulb",
+            "certified": true,
+            "software_version": "1.2.3",
+            "name": "Lamp",
+            "archetype": "classic_bulb",
+            "function": "functional"
+        },
+        "service_id": 1,
+        "signaling": {
+            "status": {
+                "signal": "on_off_color",
+                "estimated_end": "2026-12-30T07:00:00Z",
+                "colors": [{"xy": {"x": 0.1, "y": 0.2}}]
+            },
+            "signal_values": ["no_signal", "on_off", "on_off_color", "alternating"]
+        },
+        "timed_effects": {
+            "status": "sunrise",
+            "effect": "sunset",
+            "status_values": ["no_effect", "sunrise", "sunset"],
+            "effect_values": ["no_effect", "sunrise", "sunset"],
+            "duration": 300000
+        }
+    }"#;
+    let light: LightResource = serde_json::from_str(light_json).expect("full light model");
+    let dynamics = light.dynamics().expect("dynamics");
+    assert_eq!(dynamics.status(), Some("dynamic_palette"));
+    assert_eq!(
+        dynamics.status_values(),
+        Some(["none".to_owned(), "dynamic_palette".to_owned()].as_slice())
+    );
+    assert_eq!(dynamics.speed(), Some(0.5));
+    assert_eq!(dynamics.speed_valid(), Some(true));
+    assert_eq!(dynamics.duration(), Some(0));
+
+    assert_eq!(
+        light.alert().expect("alert").action_values(),
+        Some(["breathe".to_owned()].as_slice())
+    );
+    let temperature_delta = light.color_temperature_delta().expect("temperature delta");
+    assert_eq!(temperature_delta.action(), Some("up"));
+    assert_eq!(temperature_delta.mirek_delta(), Some(25));
+    let content = light.content_configuration().expect("content configuration");
+    let orientation = content.orientation().expect("orientation");
+    assert_eq!(orientation.orientation(), Some("horizontal"));
+    assert_eq!(orientation.status(), Some("set"));
+    assert_eq!(orientation.configurable(), Some(true));
+    let order = content.order().expect("order");
+    assert_eq!(order.order(), Some("forward"));
+    assert_eq!(order.status(), Some("changing"));
+    assert_eq!(order.configurable(), Some(false));
+    assert_eq!(
+        content.association().expect("association").association(),
+        Some("screen")
+    );
+    let dimming_delta = light.dimming_delta().expect("dimming delta");
+    assert_eq!(dimming_delta.action(), Some("down"));
+    assert_eq!(dimming_delta.brightness_delta(), Some(12.5));
+    let effects = light.effects().expect("effects");
+    assert_eq!(effects.status(), Some("prism"));
+    assert_eq!(
+        effects.effect_values(),
+        Some(["no_effect".to_owned(), "prism".to_owned()].as_slice())
+    );
+    assert_eq!(
+        effects.status_values(),
+        Some(["no_effect".to_owned(), "prism".to_owned()].as_slice())
+    );
+    let effects_v2 = light.effects_v2().expect("effects v2");
+    assert_eq!(
+        effects_v2.action().expect("effects v2 action").effect_values(),
+        Some(["no_effect".to_owned(), "prism".to_owned()].as_slice())
+    );
+    let effects_v2_status = effects_v2.status().expect("effects v2 status");
+    assert_eq!(effects_v2_status.effect(), Some("prism"));
+    assert_eq!(
+        effects_v2_status.effect_values(),
+        Some(["no_effect".to_owned(), "prism".to_owned()].as_slice())
+    );
+    let parameters = effects_v2_status.parameters().expect("parameters");
+    assert_eq!(parameters.color().expect("parameter color").xy().x(), 0.2);
+    assert_eq!(
+        parameters
+            .color_temperature()
+            .expect("parameter color temperature")
+            .mirek(),
+        Some(250)
+    );
+    assert_eq!(parameters.speed(), Some(0.75));
+    let gradient = light.gradient().expect("gradient");
+    assert_eq!(gradient.points().expect("gradient points").len(), 2);
+    assert_eq!(gradient.points().expect("gradient points")[1].color().xy().y(), 0.9);
+    assert_eq!(gradient.mode(), Some("interpolated_palette"));
+    assert_eq!(
+        gradient.mode_values(),
+        Some(
+            ["interpolated_palette".to_owned(), "segmented_palette".to_owned()].as_slice()
+        )
+    );
+    assert_eq!(gradient.points_capable(), Some(5));
+    assert_eq!(gradient.pixel_count(), Some(7));
+    assert_eq!(light.identify().expect("identify").action(), Some("identify"));
+    let powerup = light.powerup().expect("powerup");
+    assert_eq!(powerup.preset(), Some("custom"));
+    assert_eq!(powerup.configured(), Some(true));
+    let powerup_on = powerup.on().expect("powerup on");
+    assert_eq!(powerup_on.mode(), Some("on"));
+    assert_eq!(powerup_on.on().expect("powerup on state").on(), true);
+    let powerup_dimming = powerup.dimming().expect("powerup dimming");
+    assert_eq!(powerup_dimming.mode(), Some("dimming"));
+    assert_eq!(
+        powerup_dimming
+            .dimming()
+            .expect("powerup dimming state")
+            .brightness(),
+        50.0
+    );
+    let powerup_color = powerup.color().expect("powerup color");
+    assert_eq!(powerup_color.mode(), Some("color_temperature"));
+    assert_eq!(
+        powerup_color
+            .color_temperature()
+            .expect("powerup color temperature")
+            .mirek(),
+        Some(300)
+    );
+    assert_eq!(
+        powerup_color.color().expect("powerup color state").xy().x(),
+        0.4
+    );
+    let product = light.product_data().expect("product data");
+    assert_eq!(product.model_id(), Some("LCT001"));
+    assert_eq!(product.manufacturer_name(), Some("Signify"));
+    assert_eq!(product.product_name(), Some("Hue color lamp"));
+    assert_eq!(product.product_archetype(), Some("classic_bulb"));
+    assert_eq!(product.certified(), Some(true));
+    assert_eq!(product.software_version(), Some("1.2.3"));
+    assert_eq!(product.name(), Some("Lamp"));
+    assert_eq!(product.archetype(), Some("classic_bulb"));
+    assert_eq!(product.function(), Some("functional"));
+    assert_eq!(light.service_id(), Some(1));
+    let signaling = light.signaling().expect("signaling");
+    assert_eq!(
+        signaling.signal_values(),
+        Some(
+            [
+                "no_signal".to_owned(),
+                "on_off".to_owned(),
+                "on_off_color".to_owned(),
+                "alternating".to_owned()
+            ]
+            .as_slice()
+        )
+    );
+    let signaling_status = signaling.status().expect("signaling status");
+    assert_eq!(signaling_status.signal(), Some("on_off_color"));
+    assert_eq!(
+        signaling_status.estimated_end(),
+        Some("2026-12-30T07:00:00Z")
+    );
+    assert_eq!(
+        signaling_status.colors().expect("signaling colors")[0].xy().x(),
+        0.1
+    );
+    let timed = light.timed_effects().expect("timed effects");
+    assert_eq!(timed.status(), Some("sunrise"));
+    assert_eq!(timed.effect(), Some("sunset"));
+    assert_eq!(
+        timed.status_values(),
+        Some(
+            ["no_effect".to_owned(), "sunrise".to_owned(), "sunset".to_owned()].as_slice()
+        )
+    );
+    assert_eq!(
+        timed.effect_values(),
+        Some(
+            ["no_effect".to_owned(), "sunrise".to_owned(), "sunset".to_owned()].as_slice()
+        )
+    );
+    assert_eq!(timed.duration(), Some(300000));
+
+    let roundtrip: LightResource =
+        serde_json::from_str(&serde_json::to_string(&light).expect("serialize light"))
+            .expect("deserialize light");
+    assert_eq!(roundtrip, light);
+}
+
+#[test]
+fn light_read_model_treats_missing_and_empty_optional_fields_as_absent() {
+    let minimal = r#"{
+        "id": "light-minimal",
+        "type": "light",
+        "owner": {"rid": "device-1", "rtype": "device"},
+        "metadata": {"name": "Minimal"},
+        "on": {"on": false}
+    }"#;
+    let light: LightResource = serde_json::from_str(minimal).expect("minimal light");
+    assert!(light.alert().is_none());
+    assert!(light.color_temperature_delta().is_none());
+    assert!(light.content_configuration().is_none());
+    assert!(light.dimming_delta().is_none());
+    assert!(light.effects().is_none());
+    assert!(light.effects_v2().is_none());
+    assert!(light.gradient().is_none());
+    assert!(light.identify().is_none());
+    assert!(light.powerup().is_none());
+    assert!(light.product_data().is_none());
+    assert_eq!(light.service_id(), None);
+    assert!(light.signaling().is_none());
+    assert!(light.timed_effects().is_none());
+    assert!(light.dynamics().is_none());
+
+    let empty_objects = r#"{
+        "id": "light-empty-objects",
+        "type": "light",
+        "owner": {"rid": "device-1", "rtype": "device"},
+        "metadata": {"name": "Empty objects"},
+        "on": {"on": true},
+        "dynamics": {"status": "none"},
+        "alert": {},
+        "color_temperature_delta": {},
+        "content_configuration": {},
+        "dimming_delta": {},
+        "effects": {},
+        "effects_v2": {},
+        "gradient": {},
+        "identify": {},
+        "powerup": {},
+        "product_data": {},
+        "signaling": {},
+        "timed_effects": {}
+    }"#;
+    let light: LightResource =
+        serde_json::from_str(empty_objects).expect("empty optional objects");
+    assert!(light.alert().is_none());
+    assert!(light.color_temperature_delta().is_none());
+    assert!(light.content_configuration().is_none());
+    assert!(light.dimming_delta().is_none());
+    assert!(light.effects().is_none());
+    assert!(light.effects_v2().is_none());
+    assert!(light.gradient().is_none());
+    assert!(light.identify().is_none());
+    assert!(light.powerup().is_none());
+    assert!(light.product_data().is_none());
+    assert_eq!(light.service_id(), None);
+    assert!(light.signaling().is_none());
+    assert!(light.timed_effects().is_none());
+    let dynamics = light.dynamics().expect("dynamics");
+    assert_eq!(dynamics.status(), Some("none"));
+    assert_eq!(dynamics.status_values(), None);
+    assert_eq!(dynamics.speed_valid(), None);
+
+    let malformed = r#"{
+        "id": "light-malformed",
+        "type": "light",
+        "owner": {"rid": "device-1", "rtype": "device"},
+        "metadata": {"name": "Malformed"},
+        "on": {"on": true},
+        "gradient": {"points": [{"color": {}}]}
+    }"#;
+    let error = serde_json::from_str::<LightResource>(malformed)
+        .expect_err("malformed non-empty object must fail");
+    assert!(error.to_string().contains("missing field `xy`"));
+}

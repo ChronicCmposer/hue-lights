@@ -93,6 +93,7 @@ pub enum ResourceType {
     SmartScene,
     BehaviorInstance,
     BehaviorScript,
+    ZigbeeDeviceDiscovery,
 }
 
 impl ResourceType {
@@ -107,6 +108,7 @@ impl ResourceType {
             Self::SmartScene => "smart_scene",
             Self::BehaviorInstance => "behavior_instance",
             Self::BehaviorScript => "behavior_script",
+            Self::ZigbeeDeviceDiscovery => "zigbee_device_discovery",
         }
     }
 }
@@ -409,12 +411,608 @@ fn derive_color_mode(
     None
 }
 
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertFeature {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    action_values: Option<Vec<String>>,
+}
+
+impl AlertFeature {
+    pub fn action_values(&self) -> Option<&[String]> {
+        self.action_values.as_deref()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColorTemperatureDeltaFeature {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mirek_delta: Option<i32>,
+}
+
+impl ColorTemperatureDeltaFeature {
+    pub fn action(&self) -> Option<&str> {
+        self.action.as_deref()
+    }
+
+    pub fn mirek_delta(&self) -> Option<i32> {
+        self.mirek_delta
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DimmingDeltaFeature {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    brightness_delta: Option<f64>,
+}
+
+impl DimmingDeltaFeature {
+    pub fn action(&self) -> Option<&str> {
+        self.action.as_deref()
+    }
+
+    pub fn brightness_delta(&self) -> Option<f64> {
+        self.brightness_delta
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentOrientationConfiguration {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    orientation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    configurable: Option<bool>,
+}
+
+impl ContentOrientationConfiguration {
+    pub fn orientation(&self) -> Option<&str> {
+        self.orientation.as_deref()
+    }
+
+    pub fn status(&self) -> Option<&str> {
+        self.status.as_deref()
+    }
+
+    pub fn configurable(&self) -> Option<bool> {
+        self.configurable
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentOrderConfiguration {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    order: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    configurable: Option<bool>,
+}
+
+impl ContentOrderConfiguration {
+    pub fn order(&self) -> Option<&str> {
+        self.order.as_deref()
+    }
+
+    pub fn status(&self) -> Option<&str> {
+        self.status.as_deref()
+    }
+
+    pub fn configurable(&self) -> Option<bool> {
+        self.configurable
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentAssociationConfiguration {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    association: Option<String>,
+}
+
+impl ContentAssociationConfiguration {
+    pub fn association(&self) -> Option<&str> {
+        self.association.as_deref()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentConfiguration {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    orientation: Option<ContentOrientationConfiguration>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    order: Option<ContentOrderConfiguration>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    association: Option<ContentAssociationConfiguration>,
+}
+
+impl ContentConfiguration {
+    pub fn orientation(&self) -> Option<&ContentOrientationConfiguration> {
+        self.orientation.as_ref()
+    }
+
+    pub fn order(&self) -> Option<&ContentOrderConfiguration> {
+        self.order.as_ref()
+    }
+
+    pub fn association(&self) -> Option<&ContentAssociationConfiguration> {
+        self.association.as_ref()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectsFeature {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effect_values: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status_values: Option<Vec<String>>,
+}
+
+impl EffectsFeature {
+    pub fn status(&self) -> Option<&str> {
+        self.status.as_deref()
+    }
+
+    pub fn effect_values(&self) -> Option<&[String]> {
+        self.effect_values.as_deref()
+    }
+
+    pub fn status_values(&self) -> Option<&[String]> {
+        self.status_values.as_deref()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EffectsV2Parameters {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    color: Option<ColorState>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    color_temperature: Option<ColorTemperatureState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    speed: Option<f64>,
+}
+
+impl EffectsV2Parameters {
+    pub fn color(&self) -> Option<&ColorState> {
+        self.color.as_ref()
+    }
+
+    pub fn color_temperature(&self) -> Option<&ColorTemperatureState> {
+        self.color_temperature.as_ref()
+    }
+
+    pub fn speed(&self) -> Option<f64> {
+        self.speed
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectsV2Action {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effect_values: Option<Vec<String>>,
+}
+
+impl EffectsV2Action {
+    pub fn effect_values(&self) -> Option<&[String]> {
+        self.effect_values.as_deref()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EffectsV2Status {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effect: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effect_values: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    parameters: Option<EffectsV2Parameters>,
+}
+
+impl EffectsV2Status {
+    pub fn effect(&self) -> Option<&str> {
+        self.effect.as_deref()
+    }
+
+    pub fn effect_values(&self) -> Option<&[String]> {
+        self.effect_values.as_deref()
+    }
+
+    pub fn parameters(&self) -> Option<&EffectsV2Parameters> {
+        self.parameters.as_ref()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EffectsV2Feature {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    action: Option<EffectsV2Action>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    status: Option<EffectsV2Status>,
+}
+
+impl EffectsV2Feature {
+    pub fn action(&self) -> Option<&EffectsV2Action> {
+        self.action.as_ref()
+    }
+
+    pub fn status(&self) -> Option<&EffectsV2Status> {
+        self.status.as_ref()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GradientFeaturePoint {
+    color: ColorState,
+}
+
+impl GradientFeaturePoint {
+    pub fn color(&self) -> &ColorState {
+        &self.color
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GradientFeature {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    points: Option<Vec<GradientFeaturePoint>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode_values: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    points_capable: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pixel_count: Option<u32>,
+}
+
+impl GradientFeature {
+    pub fn points(&self) -> Option<&[GradientFeaturePoint]> {
+        self.points.as_deref()
+    }
+
+    pub fn mode(&self) -> Option<&str> {
+        self.mode.as_deref()
+    }
+
+    pub fn mode_values(&self) -> Option<&[String]> {
+        self.mode_values.as_deref()
+    }
+
+    pub fn points_capable(&self) -> Option<u32> {
+        self.points_capable
+    }
+
+    pub fn pixel_count(&self) -> Option<u32> {
+        self.pixel_count
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentifyFeature {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    action: Option<String>,
+}
+
+impl IdentifyFeature {
+    pub fn action(&self) -> Option<&str> {
+        self.action.as_deref()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PowerUpOnState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    on: Option<OnState>,
+}
+
+impl PowerUpOnState {
+    pub fn mode(&self) -> Option<&str> {
+        self.mode.as_deref()
+    }
+
+    pub fn on(&self) -> Option<&OnState> {
+        self.on.as_ref()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PowerUpDimmingState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    dimming: Option<DimmingState>,
+}
+
+impl PowerUpDimmingState {
+    pub fn mode(&self) -> Option<&str> {
+        self.mode.as_deref()
+    }
+
+    pub fn dimming(&self) -> Option<&DimmingState> {
+        self.dimming.as_ref()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PowerUpColorState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    color_temperature: Option<ColorTemperatureState>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    color: Option<ColorState>,
+}
+
+impl PowerUpColorState {
+    pub fn mode(&self) -> Option<&str> {
+        self.mode.as_deref()
+    }
+
+    pub fn color_temperature(&self) -> Option<&ColorTemperatureState> {
+        self.color_temperature.as_ref()
+    }
+
+    pub fn color(&self) -> Option<&ColorState> {
+        self.color.as_ref()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PowerUpFeature {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    configured: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    on: Option<PowerUpOnState>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    dimming: Option<PowerUpDimmingState>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    color: Option<PowerUpColorState>,
+}
+
+impl PowerUpFeature {
+    pub fn preset(&self) -> Option<&str> {
+        self.preset.as_deref()
+    }
+
+    pub fn configured(&self) -> Option<bool> {
+        self.configured
+    }
+
+    pub fn on(&self) -> Option<&PowerUpOnState> {
+        self.on.as_ref()
+    }
+
+    pub fn dimming(&self) -> Option<&PowerUpDimmingState> {
+        self.dimming.as_ref()
+    }
+
+    pub fn color(&self) -> Option<&PowerUpColorState> {
+        self.color.as_ref()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProductData {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manufacturer_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    product_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    product_archetype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    certified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    software_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    archetype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    function: Option<String>,
+}
+
+impl ProductData {
+    pub fn model_id(&self) -> Option<&str> {
+        self.model_id.as_deref()
+    }
+
+    pub fn manufacturer_name(&self) -> Option<&str> {
+        self.manufacturer_name.as_deref()
+    }
+
+    pub fn product_name(&self) -> Option<&str> {
+        self.product_name.as_deref()
+    }
+
+    pub fn product_archetype(&self) -> Option<&str> {
+        self.product_archetype.as_deref()
+    }
+
+    pub fn certified(&self) -> Option<bool> {
+        self.certified
+    }
+
+    pub fn software_version(&self) -> Option<&str> {
+        self.software_version.as_deref()
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    pub fn archetype(&self) -> Option<&str> {
+        self.archetype.as_deref()
+    }
+
+    pub fn function(&self) -> Option<&str> {
+        self.function.as_deref()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SignalingFeatureStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    estimated_end: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    colors: Option<Vec<ColorState>>,
+}
+
+impl SignalingFeatureStatus {
+    pub fn signal(&self) -> Option<&str> {
+        self.signal.as_deref()
+    }
+
+    pub fn estimated_end(&self) -> Option<&str> {
+        self.estimated_end.as_deref()
+    }
+
+    pub fn colors(&self) -> Option<&[ColorState]> {
+        self.colors.as_deref()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SignalingFeature {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    status: Option<SignalingFeatureStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signal_values: Option<Vec<String>>,
+}
+
+impl SignalingFeature {
+    pub fn status(&self) -> Option<&SignalingFeatureStatus> {
+        self.status.as_ref()
+    }
+
+    pub fn signal_values(&self) -> Option<&[String]> {
+        self.signal_values.as_deref()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimedEffectsFeature {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effect: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status_values: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effect_values: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    duration: Option<u32>,
+}
+
+impl TimedEffectsFeature {
+    pub fn status(&self) -> Option<&str> {
+        self.status.as_deref()
+    }
+
+    pub fn effect(&self) -> Option<&str> {
+        self.effect.as_deref()
+    }
+
+    pub fn status_values(&self) -> Option<&[String]> {
+        self.status_values.as_deref()
+    }
+
+    pub fn effect_values(&self) -> Option<&[String]> {
+        self.effect_values.as_deref()
+    }
+
+    pub fn duration(&self) -> Option<u32> {
+        self.duration
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LightDynamics {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    status_values: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     speed: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    speed_valid: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     duration: Option<u32>,
 }
@@ -424,8 +1022,16 @@ impl LightDynamics {
         self.status.as_deref()
     }
 
+    pub fn status_values(&self) -> Option<&[String]> {
+        self.status_values.as_deref()
+    }
+
     pub fn speed(&self) -> Option<f64> {
         self.speed
+    }
+
+    pub fn speed_valid(&self) -> Option<bool> {
+        self.speed_valid
     }
 
     pub fn duration(&self) -> Option<u32> {
@@ -455,6 +1061,80 @@ pub struct LightResource {
         skip_serializing_if = "Option::is_none"
     )]
     dynamics: Option<LightDynamics>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    alert: Option<AlertFeature>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    color_temperature_delta: Option<ColorTemperatureDeltaFeature>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    content_configuration: Option<ContentConfiguration>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    dimming_delta: Option<DimmingDeltaFeature>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    effects: Option<EffectsFeature>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    effects_v2: Option<EffectsV2Feature>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    gradient: Option<GradientFeature>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    identify: Option<IdentifyFeature>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    powerup: Option<PowerUpFeature>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    product_data: Option<ProductData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    service_id: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    signaling: Option<SignalingFeature>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    timed_effects: Option<TimedEffectsFeature>,
 }
 
 impl LightResource {
@@ -502,6 +1182,58 @@ impl LightResource {
         self.dynamics.as_ref()
     }
 
+    pub fn alert(&self) -> Option<&AlertFeature> {
+        self.alert.as_ref()
+    }
+
+    pub fn color_temperature_delta(&self) -> Option<&ColorTemperatureDeltaFeature> {
+        self.color_temperature_delta.as_ref()
+    }
+
+    pub fn content_configuration(&self) -> Option<&ContentConfiguration> {
+        self.content_configuration.as_ref()
+    }
+
+    pub fn dimming_delta(&self) -> Option<&DimmingDeltaFeature> {
+        self.dimming_delta.as_ref()
+    }
+
+    pub fn effects(&self) -> Option<&EffectsFeature> {
+        self.effects.as_ref()
+    }
+
+    pub fn effects_v2(&self) -> Option<&EffectsV2Feature> {
+        self.effects_v2.as_ref()
+    }
+
+    pub fn gradient(&self) -> Option<&GradientFeature> {
+        self.gradient.as_ref()
+    }
+
+    pub fn identify(&self) -> Option<&IdentifyFeature> {
+        self.identify.as_ref()
+    }
+
+    pub fn powerup(&self) -> Option<&PowerUpFeature> {
+        self.powerup.as_ref()
+    }
+
+    pub fn product_data(&self) -> Option<&ProductData> {
+        self.product_data.as_ref()
+    }
+
+    pub fn service_id(&self) -> Option<u32> {
+        self.service_id
+    }
+
+    pub fn signaling(&self) -> Option<&SignalingFeature> {
+        self.signaling.as_ref()
+    }
+
+    pub fn timed_effects(&self) -> Option<&TimedEffectsFeature> {
+        self.timed_effects.as_ref()
+    }
+
     pub fn color_mode(&self) -> Option<&'static str> {
         derive_color_mode(
             self.color.is_some(),
@@ -514,6 +1246,69 @@ impl LightResource {
 
 impl ResourceModel for LightResource {
     const RESOURCE_TYPE: ResourceType = ResourceType::Light;
+
+    fn resource_type(&self) -> ResourceType {
+        self.resource_type
+    }
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZigbeeDeviceDiscoveryAction {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    action_type_values: Option<Vec<String>>,
+}
+
+impl ZigbeeDeviceDiscoveryAction {
+    pub fn action_type_values(&self) -> Option<&[String]> {
+        self.action_type_values.as_deref()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZigbeeDeviceDiscoveryResource {
+    id: ResourceId,
+    #[serde(rename = "type")]
+    resource_type: ResourceType,
+    id_v1: Option<String>,
+    owner: ResourceIdentifier,
+    status: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    action: Option<ZigbeeDeviceDiscoveryAction>,
+}
+
+impl ZigbeeDeviceDiscoveryResource {
+    pub fn id(&self) -> &ResourceId {
+        &self.id
+    }
+
+    pub fn resource_type(&self) -> ResourceType {
+        self.resource_type
+    }
+
+    pub fn id_v1(&self) -> Option<&str> {
+        self.id_v1.as_deref()
+    }
+
+    pub fn owner(&self) -> &ResourceIdentifier {
+        &self.owner
+    }
+
+    pub fn status(&self) -> &str {
+        &self.status
+    }
+
+    pub fn action(&self) -> Option<&ZigbeeDeviceDiscoveryAction> {
+        self.action.as_ref()
+    }
+}
+
+impl ResourceModel for ZigbeeDeviceDiscoveryResource {
+    const RESOURCE_TYPE: ResourceType = ResourceType::ZigbeeDeviceDiscovery;
 
     fn resource_type(&self) -> ResourceType {
         self.resource_type
