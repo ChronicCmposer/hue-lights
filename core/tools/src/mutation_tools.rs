@@ -5,8 +5,9 @@ use libhue::state::{
     EffectsState, GradientPoint, GradientState, SignalingState, XyColor,
 };
 use libhue::{
-    BehaviorInstanceCreate, BehaviorInstanceUpdate, ErrorCategory, GroupedLightState, LightState,
-    ResourceId, SceneCreate, SceneRecall, SmartSceneCreate, SmartSceneUpdate,
+    BehaviorInstanceCreate, BehaviorInstanceUpdate, ErrorCategory, GroupCreate, GroupKind,
+    GroupMetadataInput, GroupUpdate, GroupedLightState, LightState, ResourceId,
+    ResourceIdentifier, RoomArchetype, SceneCreate, SceneRecall, SmartSceneCreate, SmartSceneUpdate,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -17,19 +18,20 @@ use crate::arguments::{
     nested_object, object, optional_request_id, reject_unknown_fields, required_field,
 };
 use crate::backend::{
-    BrightnessAdjustment, DEFAULT_VERIFY_POLL_MS, HueBackend, HueWriteResult, MAX_VERIFY_MAX_MS,
-    MAX_VERIFY_POLL_MS,
-    SceneRecallResult, TargetKind, TargetSelector, TargetWrite, TargetWriteResult, Verification,
-    WriteStatus,
+    BrightnessAdjustment, DEFAULT_VERIFY_POLL_MS, GroupCreateRequest, GroupMemberKind,
+    GroupMemberSelector, GroupSelector, HueBackend, HueWriteResult, MAX_VERIFY_MAX_MS,
+    MAX_VERIFY_POLL_MS, SceneRecallResult, TargetKind, TargetSelector, TargetWrite,
+    TargetWriteResult, Verification, WriteStatus,
 };
 use crate::outcome::ToolFailure;
 use crate::schema::{
-    ALERT_ACTION_VARIANTS, CREATE_BEHAVIOR_INSTANCE_TOOL, CREATE_SCENE_TOOL,
+    ALERT_ACTION_VARIANTS, CREATE_BEHAVIOR_INSTANCE_TOOL, CREATE_GROUP_TOOL, CREATE_SCENE_TOOL,
     CREATE_SMART_SCENE_TOOL, DELTA_ACTION_VARIANTS, DELETE_BEHAVIOR_INSTANCE_TOOL,
-    DELETE_SCENE_TOOL, DELETE_SMART_SCENE_TOOL, EFFECT_VARIANTS, GRADIENT_MODE_VARIANTS,
-    HUE_ADJUST_TOOL, HUE_SET_TOOL, MAX_SET_TARGETS, RECALL_ACTION_VARIANTS, RECALL_SCENE_TOOL,
+    DELETE_GROUP_TOOL, DELETE_SCENE_TOOL, DELETE_SMART_SCENE_TOOL, EFFECT_VARIANTS,
+    GRADIENT_MODE_VARIANTS, GROUP_KIND_VARIANTS, GROUP_MEMBER_KIND_VARIANTS, HUE_ADJUST_TOOL,
+    HUE_SET_TOOL, MAX_GROUP_MEMBERS, MAX_SET_TARGETS, RECALL_ACTION_VARIANTS, RECALL_SCENE_TOOL,
     SET_GROUP_TOOL, SET_LIGHT_TOOL, SIGNAL_VARIANTS, TARGET_KIND_VARIANTS,
-    UPDATE_BEHAVIOR_INSTANCE_TOOL, UPDATE_SMART_SCENE_TOOL,
+    UPDATE_BEHAVIOR_INSTANCE_TOOL, UPDATE_GROUP_TOOL, UPDATE_SMART_SCENE_TOOL,
 };
 
 const STATE_ARGUMENT: &str = "state";
@@ -40,6 +42,12 @@ const DURATION_ARGUMENT: &str = "duration";
 const FACTOR_ARGUMENT: &str = "factor";
 const BRIGHTNESS_DELTA_ARGUMENT: &str = "brightness_delta";
 const INCLUDE_OFF_ARGUMENT: &str = "include_off";
+const GROUP_ARGUMENT: &str = "group";
+const METADATA_ARGUMENT: &str = "metadata";
+const ADD_ARGUMENT: &str = "add";
+const KIND_ARGUMENT: &str = "kind";
+const ALLOW_ROOM_REASSIGN_ARGUMENT: &str = "allow_room_reassign";
+const FORCE_ARGUMENT: &str = "force";
 
 const LIGHT_STATE_FIELDS: &[&str] = &[
     "on",
@@ -284,6 +292,9 @@ pub(crate) fn dispatch(
         DELETE_BEHAVIOR_INSTANCE_TOOL => Some(delete_behavior_instance(backend, arguments)),
         CREATE_SCENE_TOOL => Some(create_scene(backend, arguments)),
         DELETE_SCENE_TOOL => Some(delete_scene(backend, arguments)),
+        CREATE_GROUP_TOOL => Some(create_group(backend, arguments)),
+        UPDATE_GROUP_TOOL => Some(update_group(backend, arguments)),
+        DELETE_GROUP_TOOL => Some(delete_group(backend, arguments)),
         HUE_SET_TOOL => Some(set_targets(backend, arguments)),
         HUE_ADJUST_TOOL => Some(adjust_brightness(backend, arguments)),
         _ => None,
@@ -586,17 +597,15 @@ fn selector_key(selector: &TargetSelector) -> String {
     }
 }
 
-fn parse_target_selector(value: &Value, path: &str) -> Result<TargetSelector, ToolFailure> {
-    let map = nested_object(value, path)?;
-    reject_unknown_fields(map, &["id", "name", "kind"], path)?;
-    let kind = match map.get("kind") {
-        Some(item) => Some(as_variant(
-            item,
-            &join_path(path, "kind"),
-            TARGET_KIND_VARIANTS,
-        )?),
-        None => None,
-    };
+enum ParsedSelectorValue {
+    Id(ResourceId),
+    Name(String),
+}
+
+fn parse_selector_value(
+    map: &Map<String, Value>,
+    path: &str,
+) -> Result<ParsedSelectorValue, ToolFailure> {
     let has_id = map.contains_key("id");
     let has_name = map.contains_key("name");
     if has_id == has_name {
@@ -613,7 +622,7 @@ fn parse_target_selector(value: &Value, path: &str) -> Result<TargetSelector, To
                 error.context()
             ))
         })?;
-        Ok(TargetSelector::from_id(id, kind))
+        Ok(ParsedSelectorValue::Id(id))
     } else {
         let name_path = join_path(path, "name");
         let text = as_string(required_field(map, "name", path)?, &name_path)?;
@@ -622,7 +631,74 @@ fn parse_target_selector(value: &Value, path: &str) -> Result<TargetSelector, To
                 "argument {name_path} must not be empty"
             )));
         }
-        Ok(TargetSelector::from_name(text, kind))
+        Ok(ParsedSelectorValue::Name(text.to_owned()))
+    }
+}
+
+fn parse_target_selector(value: &Value, path: &str) -> Result<TargetSelector, ToolFailure> {
+    let map = nested_object(value, path)?;
+    reject_unknown_fields(map, &["id", "name", "kind"], path)?;
+    let kind = match map.get("kind") {
+        Some(item) => Some(as_variant(
+            item,
+            &join_path(path, "kind"),
+            TARGET_KIND_VARIANTS,
+        )?),
+        None => None,
+    };
+    Ok(match parse_selector_value(map, path)? {
+        ParsedSelectorValue::Id(id) => TargetSelector::from_id(id, kind),
+        ParsedSelectorValue::Name(name) => TargetSelector::from_name(name, kind),
+    })
+}
+
+fn parse_group_selector(value: &Value, path: &str) -> Result<GroupSelector, ToolFailure> {
+    let map = nested_object(value, path)?;
+    reject_unknown_fields(map, &["id", "name", "kind"], path)?;
+    let kind = match map.get("kind") {
+        Some(item) => Some(as_variant(
+            item,
+            &join_path(path, "kind"),
+            GROUP_KIND_VARIANTS,
+        )?),
+        None => None,
+    };
+    Ok(match parse_selector_value(map, path)? {
+        ParsedSelectorValue::Id(id) => GroupSelector::from_id(id, kind),
+        ParsedSelectorValue::Name(name) => GroupSelector::from_name(name, kind),
+    })
+}
+
+fn parse_group_member_selector(
+    value: &Value,
+    path: &str,
+    allow_device: bool,
+) -> Result<GroupMemberSelector, ToolFailure> {
+    let map = nested_object(value, path)?;
+    reject_unknown_fields(map, &["id", "name", "kind"], path)?;
+    let kind_path = join_path(path, "kind");
+    let kind = as_variant(
+        required_field(map, "kind", path)?,
+        &kind_path,
+        GROUP_MEMBER_KIND_VARIANTS,
+    )?;
+    if !allow_device && kind == GroupMemberKind::Device {
+        return Err(ToolFailure::validation(format!(
+            "argument {kind_path} must be light for zone members"
+        )));
+    }
+    Ok(match parse_selector_value(map, path)? {
+        ParsedSelectorValue::Id(id) => GroupMemberSelector::from_id(id, kind),
+        ParsedSelectorValue::Name(name) => GroupMemberSelector::from_name(name, kind),
+    })
+}
+
+fn group_member_selector_key(selector: &GroupMemberSelector) -> String {
+    let kind = selector.kind().as_str();
+    match (selector.id(), selector.name()) {
+        (Some(id), _) => format!("id:{kind}:{}", id.as_str()),
+        (_, Some(name)) => format!("name:{kind}:{}", name.to_lowercase()),
+        (None, None) => String::new(),
     }
 }
 
@@ -1077,6 +1153,185 @@ fn delete_scene(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, To
     let verification = parse_verification(map)?;
     let result = backend
         .delete_scene_with_verification(&id, verification)
+        .map_err(|error| ToolFailure::hue(error).with_request_id(request_id.clone()))?;
+    write_payload(&result, request_id)
+}
+
+fn parse_group_metadata(value: &Value, path: &str) -> Result<GroupMetadataInput, ToolFailure> {
+    let map = nested_object(value, path)?;
+    reject_unknown_fields(map, &["name", "archetype", "appdata", "image"], path)?;
+    let mut metadata = GroupMetadataInput::default();
+    if let Some(item) = map.get("name") {
+        let name_path = join_path(path, "name");
+        metadata = GroupMetadataInput::new(as_string(item, &name_path)?);
+    }
+    if let Some(item) = map.get("archetype") {
+        let archetype_path = join_path(path, "archetype");
+        let text = as_string(item, &archetype_path)?;
+        let archetype = RoomArchetype::parse(text).map_err(ToolFailure::hue)?;
+        metadata = metadata.with_archetype(archetype);
+    }
+    if let Some(item) = map.get("appdata") {
+        let appdata_path = join_path(path, "appdata");
+        metadata = metadata.with_appdata(as_string(item, &appdata_path)?);
+    }
+    if let Some(item) = map.get("image") {
+        let image_path = join_path(path, "image");
+        let image_map = nested_object(item, &image_path)?;
+        reject_unknown_fields(image_map, &["rid", "rtype"], &image_path)?;
+        let rid_path = join_path(&image_path, "rid");
+        let rid = as_string(
+            required_field(image_map, "rid", &image_path)?,
+            &rid_path,
+        )?;
+        ResourceId::parse(rid).map_err(|error| {
+            ToolFailure::validation(format!(
+                "invalid argument {rid_path}: {}",
+                error.context()
+            ))
+        })?;
+        let rtype_path = join_path(&image_path, "rtype");
+        let rtype = as_string(
+            required_field(image_map, "rtype", &image_path)?,
+            &rtype_path,
+        )?;
+        if rtype.is_empty() || rtype.chars().count() > 64 {
+            return Err(ToolFailure::validation(format!(
+                "argument {rtype_path} must be between 1 and 64 characters"
+            )));
+        }
+        let image: ResourceIdentifier =
+            serde_json::from_value(json!({"rid": rid, "rtype": rtype})).map_err(|_| {
+                ToolFailure::validation(format!("invalid argument {image_path}"))
+            })?;
+        metadata = metadata.with_image(image);
+    }
+    Ok(metadata)
+}
+
+fn parse_group_add_members(
+    map: &Map<String, Value>,
+    kind: GroupKind,
+) -> Result<Vec<GroupMemberSelector>, ToolFailure> {
+    let Some(value) = map.get(ADD_ARGUMENT) else {
+        return Ok(Vec::new());
+    };
+    let items = as_array(value, ADD_ARGUMENT)?;
+    if items.len() > MAX_GROUP_MEMBERS {
+        return Err(ToolFailure::validation(format!(
+            "argument {ADD_ARGUMENT} allows at most {MAX_GROUP_MEMBERS} members"
+        )));
+    }
+    let allow_device = kind == GroupKind::Room;
+    let mut seen = BTreeSet::new();
+    let mut members = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let path = format!("{ADD_ARGUMENT}.{index}");
+        let selector = parse_group_member_selector(item, &path, allow_device)?;
+        if !seen.insert(group_member_selector_key(&selector)) {
+            return Err(ToolFailure::validation(format!(
+                "duplicate member: {path}"
+            )));
+        }
+        members.push(selector);
+    }
+    Ok(members)
+}
+
+fn create_group(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
+    let map = object(arguments)?;
+    reject_unknown_fields(
+        map,
+        &[
+            KIND_ARGUMENT,
+            METADATA_ARGUMENT,
+            ADD_ARGUMENT,
+            ALLOW_ROOM_REASSIGN_ARGUMENT,
+            "request_id",
+            "verify",
+        ],
+        "",
+    )?;
+    let kind = as_variant(
+        required_field(map, KIND_ARGUMENT, "")?,
+        KIND_ARGUMENT,
+        GROUP_KIND_VARIANTS,
+    )?;
+    let metadata = parse_group_metadata(
+        required_field(map, METADATA_ARGUMENT, "")?,
+        METADATA_ARGUMENT,
+    )?;
+    GroupCreate::new(metadata.clone(), Vec::new())
+        .validate(kind)
+        .map_err(ToolFailure::hue)?;
+    let add = parse_group_add_members(map, kind)?;
+    let allow_room_reassign = match map.get(ALLOW_ROOM_REASSIGN_ARGUMENT) {
+        Some(item) => as_bool(item, ALLOW_ROOM_REASSIGN_ARGUMENT)?,
+        None => false,
+    };
+    let request = GroupCreateRequest::new(kind, metadata, add, allow_room_reassign);
+    let request_id = optional_request_id(map)?;
+    let verification = parse_verification(map)?;
+    let result = backend
+        .create_group_with_verification(&request, verification)
+        .map_err(|error| ToolFailure::hue(error).with_request_id(request_id.clone()))?;
+    write_payload(&result, request_id)
+}
+
+fn update_group(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
+    let map = object(arguments)?;
+    reject_unknown_fields(
+        map,
+        &[
+            GROUP_ARGUMENT,
+            METADATA_ARGUMENT,
+            "request_id",
+            "verify",
+        ],
+        "",
+    )?;
+    let selector = parse_group_selector(
+        required_field(map, GROUP_ARGUMENT, "")?,
+        GROUP_ARGUMENT,
+    )?;
+    let metadata = parse_group_metadata(
+        required_field(map, METADATA_ARGUMENT, "")?,
+        METADATA_ARGUMENT,
+    )?;
+    if metadata.is_empty() {
+        return Err(ToolFailure::validation(
+            "group update metadata must set at least one field",
+        ));
+    }
+    metadata.validate().map_err(ToolFailure::hue)?;
+    let request = GroupUpdate::new().with_metadata(metadata);
+    let request_id = optional_request_id(map)?;
+    let verification = parse_verification(map)?;
+    let result = backend
+        .update_group_with_verification(&selector, &request, verification)
+        .map_err(|error| ToolFailure::hue(error).with_request_id(request_id.clone()))?;
+    write_payload(&result, request_id)
+}
+
+fn delete_group(backend: &dyn HueBackend, arguments: &Value) -> Result<Value, ToolFailure> {
+    let map = object(arguments)?;
+    reject_unknown_fields(
+        map,
+        &[GROUP_ARGUMENT, FORCE_ARGUMENT, "request_id", "verify"],
+        "",
+    )?;
+    let selector = parse_group_selector(
+        required_field(map, GROUP_ARGUMENT, "")?,
+        GROUP_ARGUMENT,
+    )?;
+    let force = match map.get(FORCE_ARGUMENT) {
+        Some(item) => as_bool(item, FORCE_ARGUMENT)?,
+        None => false,
+    };
+    let request_id = optional_request_id(map)?;
+    let verification = parse_verification(map)?;
+    let result = backend
+        .delete_group_with_verification(&selector, force, verification)
         .map_err(|error| ToolFailure::hue(error).with_request_id(request_id.clone()))?;
     write_payload(&result, request_id)
 }

@@ -9,16 +9,18 @@ use hue_scheduler::{
     TransitionTracker, Trigger, format_utc_ms,
 };
 use hue_tools::{
-    BRIDGE_INFO_TOOL, BrightnessAdjustment, CREATE_BEHAVIOR_INSTANCE_TOOL, CREATE_SCENE_TOOL,
-    CREATE_SMART_SCENE_TOOL, DELETE_BEHAVIOR_INSTANCE_TOOL, DELETE_SCENE_TOOL,
-    DELETE_SMART_SCENE_TOOL, GET_GROUP_TOOL, GET_LIGHT_TOOL, HUE_ADJUST_TOOL,
+    BRIDGE_INFO_TOOL, BrightnessAdjustment, CREATE_BEHAVIOR_INSTANCE_TOOL, CREATE_GROUP_TOOL,
+    CREATE_SCENE_TOOL, CREATE_SMART_SCENE_TOOL, DELETE_BEHAVIOR_INSTANCE_TOOL, DELETE_GROUP_TOOL,
+    DELETE_SCENE_TOOL, DELETE_SMART_SCENE_TOOL, GET_GROUP_TOOL, GET_LIGHT_TOOL, HUE_ADJUST_TOOL,
     HUE_CANCEL_SCHEDULED_TOOL, HUE_LIST_SCHEDULED_TOOL, HUE_SET_AT_TOOL, HUE_SET_TOOL,
-    HueBackend, HueReadResult, HueResult, HueWriteResult, LIST_GROUPS_TOOL, LIST_LIGHTS_TOOL,
-    LIST_SCENES_TOOL, MAX_SET_TARGETS, MAX_VERIFY_MAX_MS, RECALL_SCENE_TOOL, ResourceWriteResult,
-    SET_GROUP_TOOL, SET_LIGHT_TOOL, SceneLightResult, SceneRecallResult, TargetSelector,
-    TargetState, TargetWrite, TargetWriteResult, ToolDefinition, ToolOutcome,
-    UPDATE_BEHAVIOR_INSTANCE_TOOL, UPDATE_SMART_SCENE_TOOL, Verification, VerificationAttempt,
-    WritePath, WriteReason, WriteStatus, execute_tool, execute_tool_json, tool_definitions,
+    GroupCreateRequest, GroupMemberKind, GroupMemberSelector, GroupSelector, GroupWriteResult,
+    GroupWriteState, HueBackend, HueReadResult, HueResult, HueWriteResult, LIST_GROUPS_TOOL,
+    LIST_LIGHTS_TOOL, LIST_SCENES_TOOL, MAX_SET_TARGETS, MAX_VERIFY_MAX_MS, RECALL_SCENE_TOOL,
+    ResourceWriteResult, SET_GROUP_TOOL, SET_LIGHT_TOOL, SceneLightResult, SceneRecallResult,
+    TargetSelector, TargetState, TargetWrite, TargetWriteResult, ToolDefinition, ToolOutcome,
+    UPDATE_BEHAVIOR_INSTANCE_TOOL, UPDATE_GROUP_TOOL, UPDATE_SMART_SCENE_TOOL, Verification,
+    VerificationAttempt, WritePath, WriteReason, WriteStatus, execute_tool, execute_tool_json,
+    group_delete_dependents_error, tool_definitions,
 };
 use libhue::state::{
     BRIGHTNESS_MAX, BRIGHTNESS_MIN, DimmingState, DynamicsState, GRADIENT_POINTS_MAX,
@@ -27,10 +29,11 @@ use libhue::state::{
 };
 use libhue::{
     BehaviorInstanceCreate, BehaviorInstanceResource, BehaviorInstanceUpdate,
-    BehaviorScriptResource, BridgeResource, DiagnosticResourceType, EventResource, GroupView,
-    GroupedLightState, HueError, LightResource, LightState, MAX_RESOURCE_ID_LEN,
-    MAX_TRANSITION_DURATION_MS, ResourceId, ResourceType, SceneCreate, SceneRecall, SceneResource,
-    SmartSceneCreate, SmartSceneResource, SmartSceneUpdate,
+    BehaviorScriptResource, BridgeResource, DiagnosticResourceType, EventResource, GroupKind,
+    GroupUpdate, GroupView, GroupedLightState, HueError, LightResource,
+    LightState, MAX_RESOURCE_ID_LEN, MAX_TRANSITION_DURATION_MS, ResourceId, ResourceIdentifier,
+    ResourceType, RoomArchetype, SceneCreate, SceneRecall, SceneResource, SmartSceneCreate,
+    SmartSceneResource, SmartSceneUpdate,
 };
 use serde_json::{Map, Value, json};
 
@@ -38,6 +41,35 @@ use serde_json::{Map, Value, json};
 struct RecordedTarget {
     selector: String,
     state: Value,
+}
+
+fn group_selector_label(selector: &GroupSelector) -> String {
+    let kind = selector.kind().map(|kind| kind.as_str()).unwrap_or("");
+    if let Some(id) = selector.id() {
+        if kind.is_empty() {
+            format!("id:{}", id.as_str())
+        } else {
+            format!("id:{}:{}", kind, id.as_str())
+        }
+    } else {
+        format!("name:{}:{}", kind, selector.name().unwrap_or(""))
+    }
+}
+
+fn member_selector_label(selector: &GroupMemberSelector) -> String {
+    let kind = selector.kind().as_str();
+    if let Some(id) = selector.id() {
+        format!("id:{kind}:{}", id.as_str())
+    } else {
+        format!("name:{kind}:{}", selector.name().unwrap_or(""))
+    }
+}
+
+fn group_resource_type(kind: GroupKind) -> ResourceType {
+    match kind {
+        GroupKind::Room => ResourceType::Room,
+        GroupKind::Zone => ResourceType::Zone,
+    }
 }
 
 fn target_selector_label(selector: &TargetSelector) -> String {
@@ -73,6 +105,20 @@ enum RecordedCall {
     DeleteBehaviorInstance { id: String },
     CreateScene { request: Value },
     DeleteScene { id: String },
+    CreateGroup {
+        kind: &'static str,
+        metadata: Value,
+        add: Vec<String>,
+        allow_room_reassign: bool,
+    },
+    UpdateGroup {
+        selector: String,
+        metadata: Value,
+    },
+    DeleteGroup {
+        selector: String,
+        force: bool,
+    },
     CreateScheduled {
         request_id: String,
         trigger: Option<Trigger>,
@@ -105,6 +151,8 @@ struct FakeBackend {
     recall_scene_diagnostics: Vec<String>,
     resource_write_error: Option<HueError>,
     resource_write_result: Option<ResourceWriteResult>,
+    group_write_error: Option<HueError>,
+    group_write_state: Option<GroupWriteState>,
     last_verification: Mutex<Option<Verification>>,
     set_light_attempts: Vec<VerificationAttempt>,
     set_light_confirmed_at: Option<String>,
@@ -134,6 +182,8 @@ impl FakeBackend {
             recall_scene_diagnostics: Vec::new(),
             resource_write_error: None,
             resource_write_result: None,
+            group_write_error: None,
+            group_write_state: None,
             last_verification: Mutex::new(None),
             set_light_attempts: Vec::new(),
             set_light_confirmed_at: None,
@@ -148,6 +198,27 @@ impl FakeBackend {
 
     fn calls(&self) -> Vec<RecordedCall> {
         self.calls.lock().expect("calls lock").clone()
+    }
+
+    fn group_response(
+        &self,
+        resource_id: ResourceId,
+        kind: GroupKind,
+        default_state: GroupWriteState,
+    ) -> HueResult<GroupWriteResult> {
+        if let Some(error) = &self.group_write_error {
+            return Err(error.clone());
+        }
+        let state = self.group_write_state.clone().unwrap_or(default_state);
+        let observed = serde_json::to_value(&state).expect("group state json");
+        Ok(HueWriteResult::new(
+            resource_id,
+            group_resource_type(kind),
+            state,
+            true,
+            observed,
+            Vec::new(),
+        ))
     }
 
     fn resource_response(
@@ -592,6 +663,90 @@ impl HueBackend for FakeBackend {
         self.delete_scene(id)
     }
 
+    fn create_group(
+        &self,
+        request: &GroupCreateRequest,
+    ) -> HueResult<GroupWriteResult> {
+        self.record(RecordedCall::CreateGroup {
+            kind: request.kind().as_str(),
+            metadata: serde_json::to_value(request.metadata()).expect("group metadata json"),
+            add: request.add().iter().map(member_selector_label).collect(),
+            allow_room_reassign: request.allow_room_reassign(),
+        });
+        let resource_id = ResourceId::parse("group-new").expect("resource id");
+        let state = GroupWriteState::new(request.kind())
+            .with_metadata(request.metadata().clone());
+        self.group_response(resource_id, request.kind(), state)
+    }
+
+    fn create_group_with_verification(
+        &self,
+        request: &GroupCreateRequest,
+        verification: Verification,
+    ) -> HueResult<GroupWriteResult> {
+        *self.last_verification.lock().expect("verification lock") = Some(verification);
+        self.create_group(request)
+    }
+
+    fn update_group(
+        &self,
+        selector: &GroupSelector,
+        request: &GroupUpdate,
+    ) -> HueResult<GroupWriteResult> {
+        self.record(RecordedCall::UpdateGroup {
+            selector: group_selector_label(selector),
+            metadata: serde_json::to_value(request).expect("group update json"),
+        });
+        let kind = selector.kind().unwrap_or(GroupKind::Room);
+        let resource_id = selector
+            .id()
+            .cloned()
+            .unwrap_or_else(|| ResourceId::parse("resolved-group").expect("resource id"));
+        let mut state = GroupWriteState::new(kind);
+        if let Some(metadata) = request.metadata() {
+            state = state.with_metadata(metadata.clone());
+        }
+        self.group_response(resource_id, kind, state)
+    }
+
+    fn update_group_with_verification(
+        &self,
+        selector: &GroupSelector,
+        request: &GroupUpdate,
+        verification: Verification,
+    ) -> HueResult<GroupWriteResult> {
+        *self.last_verification.lock().expect("verification lock") = Some(verification);
+        self.update_group(selector, request)
+    }
+
+    fn delete_group(
+        &self,
+        selector: &GroupSelector,
+        force: bool,
+    ) -> HueResult<GroupWriteResult> {
+        self.record(RecordedCall::DeleteGroup {
+            selector: group_selector_label(selector),
+            force,
+        });
+        let kind = selector.kind().unwrap_or(GroupKind::Room);
+        let resource_id = selector
+            .id()
+            .cloned()
+            .unwrap_or_else(|| ResourceId::parse("resolved-group").expect("resource id"));
+        let state = GroupWriteState::new(kind).with_detached_children(Vec::new());
+        self.group_response(resource_id, kind, state)
+    }
+
+    fn delete_group_with_verification(
+        &self,
+        selector: &GroupSelector,
+        force: bool,
+        verification: Verification,
+    ) -> HueResult<GroupWriteResult> {
+        *self.last_verification.lock().expect("verification lock") = Some(verification);
+        self.delete_group(selector, force)
+    }
+
     fn create_scheduled(
         &self,
         request: &CreateScheduledRequest,
@@ -743,7 +898,7 @@ fn assert_dimming_schema(schema: &Value, context: &str) {
 }
 
 #[test]
-fn tool_definitions_expose_thirty_tools_in_resource_order() {
+fn tool_definitions_expose_thirty_three_tools_in_resource_order() {
     let definitions = tool_definitions();
     let names: Vec<&str> = definitions.iter().map(ToolDefinition::name).collect();
     assert_eq!(
@@ -756,6 +911,9 @@ fn tool_definitions_expose_thirty_tools_in_resource_order() {
             LIST_GROUPS_TOOL,
             GET_GROUP_TOOL,
             SET_GROUP_TOOL,
+            CREATE_GROUP_TOOL,
+            UPDATE_GROUP_TOOL,
+            DELETE_GROUP_TOOL,
             LIST_SCENES_TOOL,
             RECALL_SCENE_TOOL,
             hue_tools::LIST_SMART_SCENES_TOOL,
@@ -4763,4 +4921,584 @@ fn hue_cancel_scheduled_cancels_job_and_reports_missing_and_terminal_jobs() {
         "validation",
         "missing required argument: job_id",
     );
+}
+
+
+fn assert_error_contains(outcome: &ToolOutcome, category: &str, needle: &str) {
+    assert!(
+        outcome.is_error(),
+        "expected error outcome, got {}",
+        outcome.content()
+    );
+    let value = outcome_json(outcome);
+    assert_eq!(value["error"]["category"], json!(category));
+    let message = value["error"]["message"].as_str().expect("message");
+    assert!(
+        message.contains(needle),
+        "expected message containing {needle:?}, got {message:?}"
+    );
+}
+
+fn group_member_child(rid: &str, rtype: &str) -> ResourceIdentifier {
+    serde_json::from_value(json!({"rid": rid, "rtype": rtype})).expect("resource identifier")
+}
+
+#[test]
+fn group_lifecycle_schemas_require_strict_arguments() {
+    let create = definition(CREATE_GROUP_TOOL).parameters().clone();
+    assert_eq!(create["type"], "object");
+    assert_eq!(create["additionalProperties"], false);
+    assert_eq!(create["required"], json!(["kind", "metadata"]));
+    assert_eq!(
+        sorted_keys(&create["properties"]),
+        sorted(&[
+            "kind",
+            "metadata",
+            "add",
+            "allow_room_reassign",
+            "request_id",
+            "verify",
+        ])
+    );
+    assert_eq!(
+        create["properties"]["kind"]["enum"],
+        json!(["room", "zone"])
+    );
+    let metadata = &create["properties"]["metadata"];
+    assert_eq!(metadata["type"], "object");
+    assert_eq!(metadata["additionalProperties"], false);
+    assert_eq!(metadata["required"], json!(["name", "archetype"]));
+    assert_eq!(
+        sorted_keys(&metadata["properties"]),
+        sorted(&["name", "archetype", "appdata", "image"])
+    );
+    let archetypes: Vec<&str> = RoomArchetype::ALL
+        .iter()
+        .map(|archetype| archetype.as_str())
+        .collect();
+    assert_eq!(
+        metadata["properties"]["archetype"]["enum"],
+        json!(archetypes)
+    );
+    assert_eq!(metadata["properties"]["name"]["maxLength"], json!(32));
+    assert_eq!(
+        metadata["properties"]["image"]["required"],
+        json!(["rid", "rtype"])
+    );
+    let add = &create["properties"]["add"];
+    assert_eq!(add["type"], "array");
+    assert_eq!(add["maxItems"], json!(64));
+    let member = &add["items"];
+    assert_eq!(member["type"], "object");
+    assert_eq!(member["additionalProperties"], false);
+    assert_eq!(member["required"], json!(["kind"]));
+    assert_eq!(member["properties"]["kind"]["enum"], json!(["light", "device"]));
+    assert_eq!(member["oneOf"], json!([{"required": ["id"]}, {"required": ["name"]}]));
+    assert_eq!(
+        create["properties"]["allow_room_reassign"]["type"],
+        "boolean"
+    );
+    assert!(create["properties"].get("verify").is_some());
+    assert!(create["properties"].get("request_id").is_some());
+
+    let update = definition(UPDATE_GROUP_TOOL).parameters().clone();
+    assert_eq!(update["additionalProperties"], false);
+    assert_eq!(update["required"], json!(["group", "metadata"]));
+    assert_eq!(
+        sorted_keys(&update["properties"]),
+        sorted(&["group", "metadata", "request_id", "verify"])
+    );
+    let update_metadata = &update["properties"]["metadata"];
+    assert_eq!(update_metadata["type"], "object");
+    assert_eq!(update_metadata["additionalProperties"], false);
+    assert_eq!(update_metadata["minProperties"], json!(1));
+    assert!(update_metadata.get("required").is_none());
+    assert_eq!(
+        sorted_keys(&update_metadata["properties"]),
+        sorted(&["name", "archetype", "appdata", "image"])
+    );
+    let group = &update["properties"]["group"];
+    assert_eq!(group["type"], "object");
+    assert_eq!(group["additionalProperties"], false);
+    assert_eq!(
+        sorted_keys(&group["properties"]),
+        sorted(&["id", "name", "kind"])
+    );
+    assert_eq!(group["properties"]["kind"]["enum"], json!(["room", "zone"]));
+    assert_eq!(group["oneOf"], json!([{"required": ["id"]}, {"required": ["name"]}]));
+
+    let delete = definition(DELETE_GROUP_TOOL).parameters().clone();
+    assert_eq!(delete["additionalProperties"], false);
+    assert_eq!(delete["required"], json!(["group"]));
+    assert_eq!(
+        sorted_keys(&delete["properties"]),
+        sorted(&["group", "force", "request_id", "verify"])
+    );
+    assert_eq!(delete["properties"]["force"]["type"], "boolean");
+    assert_eq!(
+        delete["properties"]["group"]["oneOf"],
+        json!([{"required": ["id"]}, {"required": ["name"]}])
+    );
+}
+
+#[test]
+fn group_create_tool_calls_backend_with_metadata_and_members() {
+    let backend = FakeBackend::new();
+    let metadata = json!({
+        "name": "Living room",
+        "archetype": "living_room",
+        "appdata": "living",
+        "image": {"rid": "image-1", "rtype": "image"},
+    });
+    let arguments = json!({
+        "kind": "room",
+        "metadata": metadata,
+        "add": [
+            {"id": "light-1", "kind": "light"},
+            {"name": "Desk plug", "kind": "device"},
+        ],
+        "allow_room_reassign": true,
+        "request_id": "req-create-group",
+        "verify": false,
+    });
+    let outcome = execute_tool(&backend, CREATE_GROUP_TOOL, &arguments);
+    let success = assert_success(&outcome);
+    let result = &success["result"];
+    assert_eq!(result["resource_id"], json!("group-new"));
+    assert_eq!(result["resource_type"], json!("room"));
+    assert_eq!(result["state"]["kind"], json!("room"));
+    assert_eq!(result["state"]["metadata"], metadata);
+    assert_eq!(result["verified"], json!(true));
+    assert_eq!(result["status"], json!("applied_verified"));
+    assert_eq!(result["reason"], json!("confirmed"));
+    assert_eq!(result["request_id"], json!("req-create-group"));
+    assert_eq!(
+        backend.calls(),
+        vec![RecordedCall::CreateGroup {
+            kind: "room",
+            metadata: metadata.clone(),
+            add: vec![
+                "id:light:light-1".to_owned(),
+                "name:device:Desk plug".to_owned(),
+            ],
+            allow_room_reassign: true,
+        }]
+    );
+    assert!(!backend
+        .last_verification
+        .lock()
+        .expect("verification lock")
+        .expect("set")
+        .is_enabled());
+
+    let zone_metadata = json!({"name": "Garden zone", "archetype": "garden"});
+    let outcome = execute_tool(
+        &backend,
+        CREATE_GROUP_TOOL,
+        &json!({"kind": "zone", "metadata": zone_metadata}),
+    );
+    let success = assert_success(&outcome);
+    assert_eq!(success["result"]["resource_type"], json!("zone"));
+    assert_eq!(success["result"]["state"]["kind"], json!("zone"));
+    assert_eq!(success["result"]["state"]["metadata"], zone_metadata);
+    assert_eq!(
+        backend.calls().last().cloned(),
+        Some(RecordedCall::CreateGroup {
+            kind: "zone",
+            metadata: zone_metadata.clone(),
+            add: Vec::new(),
+            allow_room_reassign: false,
+        })
+    );
+    assert!(backend
+        .last_verification
+        .lock()
+        .expect("verification lock")
+        .expect("set")
+        .is_enabled());
+}
+
+#[test]
+fn group_update_tool_resolves_selector_and_updates_metadata_only() {
+    let backend = FakeBackend::new();
+    let metadata = json!({
+        "name": "Den",
+        "archetype": "office",
+        "appdata": "work",
+        "image": {"rid": "image-2", "rtype": "image"},
+    });
+    let outcome = execute_tool(
+        &backend,
+        UPDATE_GROUP_TOOL,
+        &json!({
+            "group": {"name": "Living room", "kind": "room"},
+            "metadata": metadata,
+            "request_id": "req-update-group",
+        }),
+    );
+    let success = assert_success(&outcome);
+    let result = &success["result"];
+    assert_eq!(result["resource_id"], json!("resolved-group"));
+    assert_eq!(result["resource_type"], json!("room"));
+    assert_eq!(result["state"]["kind"], json!("room"));
+    assert_eq!(result["state"]["metadata"], metadata);
+    assert_eq!(result["request_id"], json!("req-update-group"));
+    assert_eq!(
+        backend.calls(),
+        vec![RecordedCall::UpdateGroup {
+            selector: "name:room:Living room".to_owned(),
+            metadata: json!({"metadata": metadata}),
+        }]
+    );
+
+    let outcome = execute_tool(
+        &backend,
+        UPDATE_GROUP_TOOL,
+        &json!({
+            "group": {"id": "zone-1", "kind": "zone"},
+            "metadata": {"name": "Backyard"},
+        }),
+    );
+    let success = assert_success(&outcome);
+    assert_eq!(success["result"]["resource_id"], json!("zone-1"));
+    assert_eq!(success["result"]["resource_type"], json!("zone"));
+    assert_eq!(success["result"]["state"]["kind"], json!("zone"));
+    assert_eq!(
+        success["result"]["state"]["metadata"],
+        json!({"name": "Backyard"})
+    );
+    assert_eq!(
+        backend.calls().last().cloned(),
+        Some(RecordedCall::UpdateGroup {
+            selector: "id:zone:zone-1".to_owned(),
+            metadata: json!({"metadata": {"name": "Backyard"}}),
+        })
+    );
+}
+
+#[test]
+fn group_delete_tool_passes_force_and_echoes_errors() {
+    let backend = FakeBackend::new();
+    let outcome = execute_tool(
+        &backend,
+        DELETE_GROUP_TOOL,
+        &json!({
+            "group": {"id": "room-1", "kind": "room"},
+            "force": true,
+            "request_id": "req-delete-group",
+            "verify": false,
+        }),
+    );
+    let success = assert_success(&outcome);
+    let result = &success["result"];
+    assert_eq!(result["resource_id"], json!("room-1"));
+    assert_eq!(result["resource_type"], json!("room"));
+    assert_eq!(result["state"]["kind"], json!("room"));
+    assert_eq!(result["state"]["detached_children"], json!([]));
+    assert_eq!(result["verified"], json!(true));
+    assert_eq!(result["request_id"], json!("req-delete-group"));
+    assert_eq!(
+        backend.calls(),
+        vec![RecordedCall::DeleteGroup {
+            selector: "id:room:room-1".to_owned(),
+            force: true,
+        }]
+    );
+    assert!(!backend
+        .last_verification
+        .lock()
+        .expect("verification lock")
+        .expect("set")
+        .is_enabled());
+
+    let outcome = execute_tool(
+        &backend,
+        DELETE_GROUP_TOOL,
+        &json!({"group": {"name": "Garden zone", "kind": "zone"}}),
+    );
+    assert_success(&outcome);
+    assert_eq!(
+        backend.calls().last().cloned(),
+        Some(RecordedCall::DeleteGroup {
+            selector: "name:zone:Garden zone".to_owned(),
+            force: false,
+        })
+    );
+
+    let mut failing = FakeBackend::new();
+    failing.group_write_error = Some(
+        HueError::rejected("bridge rejected group delete", vec!["room: busy".to_owned()]),
+    );
+    let outcome = execute_tool(
+        &failing,
+        DELETE_GROUP_TOOL,
+        &json!({
+            "group": {"id": "room-1"},
+            "request_id": "req-delete-error",
+        }),
+    );
+    assert_eq!(
+        outcome_json(&outcome),
+        json!({
+            "ok": false,
+            "error": {
+                "category": "rejected",
+                "message": "bridge rejected group delete",
+                "diagnostics": ["room: busy"],
+                "request_id": "req-delete-error",
+            }
+        })
+    );
+}
+
+#[test]
+fn group_lifecycle_results_report_detached_children_and_grouped_light() {
+    let mut backend = FakeBackend::new();
+    let state = GroupWriteState::new(GroupKind::Zone)
+        .with_children(vec![group_member_child("light-1", "light")])
+        .with_detached_children(vec![group_member_child("light-2", "light")])
+        .with_grouped_light_id(ResourceId::parse("grouped-1").expect("resource id"));
+    assert_eq!(state.kind(), GroupKind::Zone);
+    assert_eq!(state.children().expect("children").len(), 1);
+    assert_eq!(
+        state.detached_children().expect("detached").len(),
+        1
+    );
+    assert_eq!(
+        state.grouped_light_id().expect("grouped").as_str(),
+        "grouped-1"
+    );
+    backend.group_write_state = Some(state);
+    let outcome = execute_tool(
+        &backend,
+        DELETE_GROUP_TOOL,
+        &json!({"group": {"id": "zone-1", "kind": "zone"}}),
+    );
+    let success = assert_success(&outcome);
+    let value = &success["result"]["state"];
+    assert_eq!(
+        value["children"],
+        json!([{"rid": "light-1", "rtype": "light"}])
+    );
+    assert_eq!(
+        value["detached_children"],
+        json!([{"rid": "light-2", "rtype": "light"}])
+    );
+    assert_eq!(value["grouped_light_id"], json!("grouped-1"));
+}
+
+#[test]
+fn group_lifecycle_validation_rejects_invalid_arguments_without_backend_calls() {
+    let cases: Vec<(&str, Value, &str)> = vec![
+        (CREATE_GROUP_TOOL, json!("room"), "arguments must be a JSON object"),
+        (
+            CREATE_GROUP_TOOL,
+            json!({"metadata": {"name": "Room", "archetype": "living_room"}}),
+            "missing required argument: kind",
+        ),
+        (
+            CREATE_GROUP_TOOL,
+            json!({"kind": "light", "metadata": {"name": "Room", "archetype": "living_room"}}),
+            "argument kind must be one of: room, zone",
+        ),
+        (
+            CREATE_GROUP_TOOL,
+            json!({"kind": "room", "metadata": "secret"}),
+            "argument metadata must be a JSON object",
+        ),
+        (
+            CREATE_GROUP_TOOL,
+            json!({"kind": "room", "metadata": {"name": "Room"}}),
+            "metadata.archetype is required when creating a group",
+        ),
+        (
+            CREATE_GROUP_TOOL,
+            json!({"kind": "room", "metadata": {"name": "", "archetype": "living_room"}}),
+            "metadata.name must be between 1 and 32 characters",
+        ),
+        (
+            CREATE_GROUP_TOOL,
+            json!({"kind": "room", "metadata": {"name": "Room", "archetype": "spaceship"}}),
+            "metadata.archetype must be a supported CLIP room archetype",
+        ),
+        (
+            CREATE_GROUP_TOOL,
+            json!({"kind": "room", "metadata": {"name": "Room", "archetype": "living_room", "owner": "me"}}),
+            "unknown argument: metadata.owner",
+        ),
+        (
+            CREATE_GROUP_TOOL,
+            json!({"kind": "room", "metadata": {"name": "Room", "archetype": "living_room", "image": {"rid": "bad id", "rtype": "image"}}}),
+            "invalid argument metadata.image.rid",
+        ),
+        (
+            CREATE_GROUP_TOOL,
+            json!({"kind": "zone", "metadata": {"name": "Zone", "archetype": "garden"}, "add": [{"id": "device-1", "kind": "device"}]}),
+            "argument add.0.kind must be light for zone members",
+        ),
+        (
+            CREATE_GROUP_TOOL,
+            json!({"kind": "room", "metadata": {"name": "Room", "archetype": "living_room"}, "add": [{"id": "light-1", "kind": "light"}, {"id": "light-1", "kind": "light"}]}),
+            "duplicate member: add.1",
+        ),
+        (
+            CREATE_GROUP_TOOL,
+            json!({"kind": "room", "metadata": {"name": "Room", "archetype": "living_room"}, "add": [{"id": "light-1"}]}),
+            "missing required argument: add.0.kind",
+        ),
+        (
+            CREATE_GROUP_TOOL,
+            json!({"kind": "room", "metadata": {"name": "Room", "archetype": "living_room"}, "add": [{"id": "light-1", "kind": "light", "owner": "me"}]}),
+            "unknown argument: add.0.owner",
+        ),
+        (
+            CREATE_GROUP_TOOL,
+            json!({"kind": "room", "metadata": {"name": "Room", "archetype": "living_room"}, "allow_room_reassign": "yes"}),
+            "argument allow_room_reassign must be a boolean",
+        ),
+        (
+            CREATE_GROUP_TOOL,
+            json!({"kind": "room", "metadata": {"name": "Room", "archetype": "living_room"}, "unknown": true}),
+            "unknown argument: unknown",
+        ),
+        (
+            UPDATE_GROUP_TOOL,
+            json!({"group": {"id": "room-1"}, "metadata": {}}),
+            "group update metadata must set at least one field",
+        ),
+        (
+            UPDATE_GROUP_TOOL,
+            json!({"group": {"id": "room-1"}, "metadata": {"name": ""}}),
+            "metadata.name must be between 1 and 32 characters",
+        ),
+        (
+            UPDATE_GROUP_TOOL,
+            json!({"metadata": {"name": "Den"}}),
+            "missing required argument: group",
+        ),
+        (
+            UPDATE_GROUP_TOOL,
+            json!({"group": {"id": "room-1"}}),
+            "missing required argument: metadata",
+        ),
+        (
+            UPDATE_GROUP_TOOL,
+            json!({"group": {"id": "room-1", "name": "Living"}, "metadata": {"name": "Den"}}),
+            "argument group must set exactly one of id or name",
+        ),
+        (
+            UPDATE_GROUP_TOOL,
+            json!({"group": {"kind": "room"}, "metadata": {"name": "Den"}}),
+            "argument group must set exactly one of id or name",
+        ),
+        (
+            UPDATE_GROUP_TOOL,
+            json!({"group": {"id": "room-1", "kind": "light"}, "metadata": {"name": "Den"}}),
+            "argument group.kind must be one of: room, zone",
+        ),
+        (
+            UPDATE_GROUP_TOOL,
+            json!({"group": {"id": "bad id"}, "metadata": {"name": "Den"}}),
+            "invalid argument group.id",
+        ),
+        (
+            UPDATE_GROUP_TOOL,
+            json!({"group": {"id": "room-1"}, "metadata": {"name": "Den"}, "add": []}),
+            "unknown argument: add",
+        ),
+        (
+            DELETE_GROUP_TOOL,
+            json!({"group": {"kind": "room"}}),
+            "argument group must set exactly one of id or name",
+        ),
+        (
+            DELETE_GROUP_TOOL,
+            json!({"group": {"id": "room-1"}, "force": "yes"}),
+            "argument force must be a boolean",
+        ),
+        (
+            DELETE_GROUP_TOOL,
+            json!({"group": {"id": "room-1"}, "request_id": "bad id"}),
+            "argument request_id must be 1 to 128 characters",
+        ),
+        (
+            DELETE_GROUP_TOOL,
+            json!({}),
+            "missing required argument: group",
+        ),
+    ];
+    for (tool, arguments, needle) in cases {
+        let backend = FakeBackend::new();
+        let outcome = execute_tool(&backend, tool, &arguments);
+        assert_error_contains(&outcome, "validation", needle);
+        assert!(
+            backend.calls().is_empty(),
+            "backend called for invalid {tool} arguments: {arguments}"
+        );
+    }
+    let backend = FakeBackend::new();
+    let wide_add: Vec<Value> = (0..65)
+        .map(|index| json!({"id": format!("light-{index}"), "kind": "light"}))
+        .collect();
+    let outcome = execute_tool(
+        &backend,
+        CREATE_GROUP_TOOL,
+        &json!({
+            "kind": "room",
+            "metadata": {"name": "Room", "archetype": "living_room"},
+            "add": wide_add,
+        }),
+    );
+    assert_error_contains(&outcome, "validation", "argument add allows at most 64 members");
+    assert!(backend.calls().is_empty());
+}
+
+#[test]
+fn group_selectors_and_member_selectors_expose_parts() {
+    let group = GroupSelector::from_name("Living Room", Some(GroupKind::Room));
+    assert_eq!(group.kind(), Some(GroupKind::Room));
+    assert_eq!(group.name(), Some("Living Room"));
+    assert!(group.id().is_none());
+    let group_id = ResourceId::parse("room-1").expect("resource id");
+    let group = GroupSelector::from_id(group_id.clone(), None);
+    assert_eq!(group.kind(), None);
+    assert_eq!(group.id(), Some(&group_id));
+    assert!(group.name().is_none());
+
+    let member_id = ResourceId::parse("device-1").expect("resource id");
+    let member = GroupMemberSelector::from_id(member_id.clone(), GroupMemberKind::Device);
+    assert_eq!(member.kind(), GroupMemberKind::Device);
+    assert_eq!(member.kind().as_str(), "device");
+    assert_eq!(member.id(), Some(&member_id));
+    assert!(member.name().is_none());
+    let member = GroupMemberSelector::from_name("Desk", GroupMemberKind::Light);
+    assert_eq!(member.kind(), GroupMemberKind::Light);
+    assert_eq!(member.kind().as_str(), "light");
+    assert_eq!(member.name(), Some("Desk"));
+    assert!(member.id().is_none());
+}
+
+#[test]
+fn group_delete_dependents_error_lists_counts_and_ids() {
+    let group_id = ResourceId::parse("room-1").expect("resource id");
+    let scenes = vec![
+        ResourceId::parse("scene-1").expect("resource id"),
+        ResourceId::parse("scene-2").expect("resource id"),
+    ];
+    let behavior_instances = vec![ResourceId::parse("behavior-1").expect("resource id")];
+    let error = group_delete_dependents_error(
+        GroupKind::Room,
+        &group_id,
+        &scenes,
+        &[],
+        &behavior_instances,
+    );
+    assert_eq!(error.category(), libhue::ErrorCategory::Validation);
+    let context = error.context();
+    assert!(context.contains("cannot delete room room-1 without force"));
+    assert!(context.contains("2 scene(s) [scene-1, scene-2]"));
+    assert!(context.contains("0 smart scene(s) [none]"));
+    assert!(context.contains("1 behavior instance(s) [behavior-1]"));
+    assert!(context.contains("set force true to delete anyway"));
+    assert!(error.diagnostics().is_empty());
 }

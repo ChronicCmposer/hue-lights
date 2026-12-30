@@ -6,9 +6,9 @@ use hue_scheduler::{
 use libhue::{
     BehaviorInstanceCreate, BehaviorInstanceResource, BehaviorInstanceUpdate,
     BehaviorScriptResource, BridgeResource, DiagnosticResourceType, ErrorCategory, EventResource,
-    GroupView, GroupedLightState, HueError, LightResource, LightState, ResourceId, ResourceType,
-    SceneCreate, SceneRecall, SceneResource, SmartSceneCreate, SmartSceneResource,
-    SmartSceneUpdate,
+    GroupKind, GroupMetadataInput, GroupUpdate, GroupView, GroupedLightState, HueError,
+    LightResource, LightState, ResourceId, ResourceIdentifier, ResourceType, SceneCreate,
+    SceneRecall, SceneResource, SmartSceneCreate, SmartSceneResource, SmartSceneUpdate,
 };
 use serde::{Serialize, Serializer};
 use serde_json::Value;
@@ -438,6 +438,238 @@ impl TargetWrite {
     pub fn state(&self) -> &LightState {
         &self.state
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupSelector {
+    kind: Option<GroupKind>,
+    value: TargetSelectorValue,
+}
+
+impl GroupSelector {
+    pub fn from_id(id: ResourceId, kind: Option<GroupKind>) -> Self {
+        Self {
+            kind,
+            value: TargetSelectorValue::Id(id),
+        }
+    }
+
+    pub fn from_name(name: impl Into<String>, kind: Option<GroupKind>) -> Self {
+        Self {
+            kind,
+            value: TargetSelectorValue::Name(name.into()),
+        }
+    }
+
+    pub fn kind(&self) -> Option<GroupKind> {
+        self.kind
+    }
+
+    pub fn id(&self) -> Option<&ResourceId> {
+        match &self.value {
+            TargetSelectorValue::Id(id) => Some(id),
+            TargetSelectorValue::Name(_) => None,
+        }
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        match &self.value {
+            TargetSelectorValue::Id(_) => None,
+            TargetSelectorValue::Name(name) => Some(name),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GroupMemberKind {
+    Light,
+    Device,
+}
+
+impl GroupMemberKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Device => "device",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupMemberSelector {
+    kind: GroupMemberKind,
+    value: TargetSelectorValue,
+}
+
+impl GroupMemberSelector {
+    pub fn from_id(id: ResourceId, kind: GroupMemberKind) -> Self {
+        Self {
+            kind,
+            value: TargetSelectorValue::Id(id),
+        }
+    }
+
+    pub fn from_name(name: impl Into<String>, kind: GroupMemberKind) -> Self {
+        Self {
+            kind,
+            value: TargetSelectorValue::Name(name.into()),
+        }
+    }
+
+    pub fn kind(&self) -> GroupMemberKind {
+        self.kind
+    }
+
+    pub fn id(&self) -> Option<&ResourceId> {
+        match &self.value {
+            TargetSelectorValue::Id(id) => Some(id),
+            TargetSelectorValue::Name(_) => None,
+        }
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        match &self.value {
+            TargetSelectorValue::Id(_) => None,
+            TargetSelectorValue::Name(name) => Some(name),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupCreateRequest {
+    kind: GroupKind,
+    metadata: GroupMetadataInput,
+    add: Vec<GroupMemberSelector>,
+    allow_room_reassign: bool,
+}
+
+impl GroupCreateRequest {
+    pub fn new(
+        kind: GroupKind,
+        metadata: GroupMetadataInput,
+        add: Vec<GroupMemberSelector>,
+        allow_room_reassign: bool,
+    ) -> Self {
+        Self {
+            kind,
+            metadata,
+            add,
+            allow_room_reassign,
+        }
+    }
+
+    pub fn kind(&self) -> GroupKind {
+        self.kind
+    }
+
+    pub fn metadata(&self) -> &GroupMetadataInput {
+        &self.metadata
+    }
+
+    pub fn add(&self) -> &[GroupMemberSelector] {
+        &self.add
+    }
+
+    pub fn allow_room_reassign(&self) -> bool {
+        self.allow_room_reassign
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct GroupWriteState {
+    kind: GroupKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: Option<GroupMetadataInput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    children: Option<Vec<ResourceIdentifier>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detached_children: Option<Vec<ResourceIdentifier>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grouped_light_id: Option<ResourceId>,
+}
+
+impl GroupWriteState {
+    pub fn new(kind: GroupKind) -> Self {
+        Self {
+            kind,
+            metadata: None,
+            children: None,
+            detached_children: None,
+            grouped_light_id: None,
+        }
+    }
+
+    pub fn with_metadata(mut self, metadata: GroupMetadataInput) -> Self {
+        self.metadata = Some(metadata);
+        self
+    }
+
+    pub fn with_children(mut self, children: Vec<ResourceIdentifier>) -> Self {
+        self.children = Some(children);
+        self
+    }
+
+    pub fn with_detached_children(mut self, children: Vec<ResourceIdentifier>) -> Self {
+        self.detached_children = Some(children);
+        self
+    }
+
+    pub fn with_grouped_light_id(mut self, grouped_light_id: ResourceId) -> Self {
+        self.grouped_light_id = Some(grouped_light_id);
+        self
+    }
+
+    pub fn kind(&self) -> GroupKind {
+        self.kind
+    }
+
+    pub fn metadata(&self) -> Option<&GroupMetadataInput> {
+        self.metadata.as_ref()
+    }
+
+    pub fn children(&self) -> Option<&[ResourceIdentifier]> {
+        self.children.as_deref()
+    }
+
+    pub fn detached_children(&self) -> Option<&[ResourceIdentifier]> {
+        self.detached_children.as_deref()
+    }
+
+    pub fn grouped_light_id(&self) -> Option<&ResourceId> {
+        self.grouped_light_id.as_ref()
+    }
+}
+
+pub type GroupWriteResult = HueWriteResult<GroupWriteState>;
+
+pub fn group_delete_dependents_error(
+    kind: GroupKind,
+    id: &ResourceId,
+    scene_ids: &[ResourceId],
+    smart_scene_ids: &[ResourceId],
+    behavior_instance_ids: &[ResourceId],
+) -> HueError {
+    fn format_ids(ids: &[ResourceId]) -> String {
+        if ids.is_empty() {
+            "none".to_owned()
+        } else {
+            ids.iter()
+                .map(ResourceId::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    }
+    HueError::validation(format!(
+        "cannot delete {} {} without force: referenced by {} scene(s) [{}], {} smart scene(s) [{}], and {} behavior instance(s) [{}]; set force true to delete anyway",
+        kind.as_str(),
+        id.as_str(),
+        scene_ids.len(),
+        format_ids(scene_ids),
+        smart_scene_ids.len(),
+        format_ids(smart_scene_ids),
+        behavior_instance_ids.len(),
+        format_ids(behavior_instance_ids),
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1277,6 +1509,49 @@ pub trait HueBackend: Send + Sync {
     ) -> HueResult<ResourceWriteResult> {
         let _ = verification;
         self.delete_scene(id)
+    }
+
+    fn create_group(&self, request: &GroupCreateRequest) -> HueResult<GroupWriteResult>;
+
+    fn create_group_with_verification(
+        &self,
+        request: &GroupCreateRequest,
+        verification: Verification,
+    ) -> HueResult<GroupWriteResult> {
+        let _ = verification;
+        self.create_group(request)
+    }
+
+    fn update_group(
+        &self,
+        selector: &GroupSelector,
+        request: &GroupUpdate,
+    ) -> HueResult<GroupWriteResult>;
+
+    fn update_group_with_verification(
+        &self,
+        selector: &GroupSelector,
+        request: &GroupUpdate,
+        verification: Verification,
+    ) -> HueResult<GroupWriteResult> {
+        let _ = verification;
+        self.update_group(selector, request)
+    }
+
+    fn delete_group(
+        &self,
+        selector: &GroupSelector,
+        force: bool,
+    ) -> HueResult<GroupWriteResult>;
+
+    fn delete_group_with_verification(
+        &self,
+        selector: &GroupSelector,
+        force: bool,
+        verification: Verification,
+    ) -> HueResult<GroupWriteResult> {
+        let _ = verification;
+        self.delete_group(selector, force)
     }
 
     fn create_scheduled(

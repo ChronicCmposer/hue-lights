@@ -1,6 +1,6 @@
 # core/tools
 
-`hue_tools` defines the 30 Hue model tools, their strict JSON Schemas and
+`hue_tools` defines the 33 Hue model tools, their strict JSON Schemas and
 handlers, and the `HueBackend` trait they call. It depends on `libhue` for
 resource and state types and does not depend on the host's state store. A host
 implements `HueBackend` over its own cache, live client, and error mapping.
@@ -16,13 +16,15 @@ implements `HueBackend` over its own cache, live client, and error mapping.
 | `SceneRecallResult`, `SceneLightResult` | Event-confirmed scene recall result with per-light verification, status, reason, observations, errors, and diagnostics |
 | `HueReadResult`, `HueReadSource` | Read value plus freshness metadata: `source` (`cache` or `live`) and `as_of` snapshot timestamp |
 | `TargetKind`, `TargetSelector`, `TargetWrite`, `TargetState`, `TargetWriteResult`, `WritePath` | Composite write inputs and per-target results for `set_targets` and `adjust_brightness`; results expose `skipped()` |
+| `GroupSelector`, `GroupMemberSelector`, `GroupMemberKind`, `GroupCreateRequest`, `GroupWriteState`, `GroupWriteResult` | Group lifecycle inputs, member selectors (`light` or `device`), and the typed write state carrying group `kind`, optional `metadata`, `children`, `detached_children`, and `grouped_light_id` |
+| `group_delete_dependents_error` | Builds the validation error listing dependent scene, smart-scene, and behavior-instance counts and IDs when a delete lacks `force` |
 | `BrightnessAdjustment` | Relative brightness input for `adjust_brightness`: `Factor(f64)` or `Delta(f64)` |
-| `tool_definitions()` | Returns the 30 `ToolDefinition` values in tool-table order |
+| `tool_definitions()` | Returns the 33 `ToolDefinition` values in tool-table order |
 | `ToolDefinition` | `name()`, `description()`, `parameters()`, `to_json()` for OpenAI-style function definitions |
 | `execute_tool(backend, name, arguments)` | Runs one tool with a parsed JSON value |
 | `execute_tool_json(backend, name, arguments_json)` | Runs one tool from a JSON string; empty input means `{}` |
 | `ToolOutcome` | `content()` JSON envelope and `is_error()` flag |
-| Schema constants | `BRIDGE_INFO_TOOL`, `LIST_LIGHTS_TOOL`, `GET_LIGHT_TOOL`, `SET_LIGHT_TOOL`, `LIST_GROUPS_TOOL`, `GET_GROUP_TOOL`, `SET_GROUP_TOOL`, `LIST_SCENES_TOOL`, `RECALL_SCENE_TOOL`, `LIST_SMART_SCENES_TOOL`, `GET_SMART_SCENE_TOOL`, `CREATE_SMART_SCENE_TOOL`, `UPDATE_SMART_SCENE_TOOL`, `DELETE_SMART_SCENE_TOOL`, `LIST_BEHAVIOR_SCRIPTS_TOOL`, `GET_BEHAVIOR_SCRIPT_TOOL`, `LIST_BEHAVIOR_INSTANCES_TOOL`, `GET_BEHAVIOR_INSTANCE_TOOL`, `CREATE_BEHAVIOR_INSTANCE_TOOL`, `UPDATE_BEHAVIOR_INSTANCE_TOOL`, `DELETE_BEHAVIOR_INSTANCE_TOOL`, `CREATE_SCENE_TOOL`, `DELETE_SCENE_TOOL`, `LIST_RESOURCES_TOOL`, `GET_RESOURCE_TOOL`, `HUE_SET_TOOL`, `HUE_ADJUST_TOOL`, `HUE_SET_AT_TOOL`, `HUE_LIST_SCHEDULED_TOOL`, `HUE_CANCEL_SCHEDULED_TOOL`, `MAX_SET_TARGETS` |
+| Schema constants | `BRIDGE_INFO_TOOL`, `LIST_LIGHTS_TOOL`, `GET_LIGHT_TOOL`, `SET_LIGHT_TOOL`, `LIST_GROUPS_TOOL`, `GET_GROUP_TOOL`, `SET_GROUP_TOOL`, `LIST_SCENES_TOOL`, `RECALL_SCENE_TOOL`, `LIST_SMART_SCENES_TOOL`, `GET_SMART_SCENE_TOOL`, `CREATE_SMART_SCENE_TOOL`, `UPDATE_SMART_SCENE_TOOL`, `DELETE_SMART_SCENE_TOOL`, `LIST_BEHAVIOR_SCRIPTS_TOOL`, `GET_BEHAVIOR_SCRIPT_TOOL`, `LIST_BEHAVIOR_INSTANCES_TOOL`, `GET_BEHAVIOR_INSTANCE_TOOL`, `CREATE_BEHAVIOR_INSTANCE_TOOL`, `UPDATE_BEHAVIOR_INSTANCE_TOOL`, `DELETE_BEHAVIOR_INSTANCE_TOOL`, `CREATE_SCENE_TOOL`, `DELETE_SCENE_TOOL`, `LIST_RESOURCES_TOOL`, `GET_RESOURCE_TOOL`, `HUE_SET_TOOL`, `HUE_ADJUST_TOOL`, `HUE_SET_AT_TOOL`, `HUE_LIST_SCHEDULED_TOOL`, `HUE_CANCEL_SCHEDULED_TOOL`, `CREATE_GROUP_TOOL`, `UPDATE_GROUP_TOOL`, `DELETE_GROUP_TOOL`, `MAX_SET_TARGETS` |
 
 `read_tools` re-exports `execute_tool`, `execute_tool_json`, and `ToolOutcome`
 for callers that used the earlier module path. `mutation_tools`, `read_tools`,
@@ -141,6 +143,9 @@ arguments JSON returns the `validation` message `arguments must be valid JSON`.
 | `hue_list_groups` | `{"detail"?: boolean, "ids"?: [string], "fresh"?: boolean, "max_age_ms"?: integer}` | `{"groups": [CompactGroup \| GroupView], "source", "as_of"}` | Lists unified rooms and zones as compact rows by default |
 | `hue_get_group` | `{"id": string, "fresh"?: boolean, "max_age_ms"?: integer}` | `{"group": GroupView, "source", "as_of"}` | Gets one full room or zone by its room/zone resource ID |
 | `hue_set_group` | `{"id": string, "state": GroupedLightState, "request_id"?: string, "verify"?: boolean | VerifyWindow}` | `{"resource_id", "resource_type", "state", "verified", "observed"}` | Sets a grouped light by grouped-light resource ID and waits for confirmation |
+| `hue_create_group` | `{"kind": "room" \| "zone", "metadata": GroupMetadataInput, "add"?: [GroupMemberSelector], "allow_room_reassign"?: boolean, "request_id"?: string, "verify"?: ...}` | `{"resource_id", "resource_type", "state", "verified", "observed", ...}` | Creates a room or zone with validated metadata and optional initial members |
+| `hue_update_group` | `{"group": GroupSelector, "metadata": GroupMetadataInput, "request_id"?: string, "verify"?: ...}` | `{"resource_id", "resource_type", "state", "verified", "observed", ...}` | Updates group metadata only; children are never changed |
+| `hue_delete_group` | `{"group": GroupSelector, "force"?: boolean, "request_id"?: string, "verify"?: ...}` | `{"resource_id", "resource_type", "state", "verified", "observed", ...}` | Deletes a room or zone, gating dependent references behind `force` and reporting detached children |
 | `hue_list_scenes` | `{"detail"?: boolean, "ids"?: [string], "fresh"?: boolean, "max_age_ms"?: integer}` | `{"scenes": [CompactScene \| SceneResource], "source", "as_of"}` | Lists scenes as compact rows by default |
 | `hue_recall_scene` | `{"id": string, "recall": SceneRecall, "request_id"?: string}` | `{"resource_id", "resource_type", "recall", "verified", "results"}` | Recalls a scene with optional duration and brightness and waits for member-light confirmation |
 | `hue_list_smart_scenes` | `{"detail"?: boolean, "ids"?: [string], "fresh"?: boolean, "max_age_ms"?: integer}` | `{"smart_scenes": [CompactSmartScene \| SmartSceneResource], "source", "as_of"}` | Lists smart scenes as compact rows by default, including state, transition duration, and active timeslot |
@@ -223,7 +228,24 @@ the derived transition timing.
 
 `hue_get_group` addresses a room or zone; `hue_set_group` addresses the
 grouped-light resource reported in `grouped_light` of `hue_list_groups` or
-`hue_get_group`. `hue_recall_scene` returns `recall` and per-light confirmation
+`hue_get_group`. `hue_update_group` and `hue_delete_group` address a room or
+zone with a nested `group` selector that sets exactly one of `id` or `name`
+plus an optional `kind` (`room` or `zone`), matching the name rules of the
+`hue_set` selector. `hue_create_group` takes a `kind`, four-field metadata
+(`name` and `archetype` required on create, optional `appdata` and `image`),
+and an optional `add` array of up to 64 member selectors by `id` or `name`
+with a required `kind` of `light` or `device`; zones accept light selectors
+only, and duplicate selectors are rejected. `allow_room_reassign` defaults to
+`false`. Create always sends the complete `children` list, which may be empty.
+`hue_update_group` requires a non-empty `metadata` object with at least one of
+`name`, `archetype`, `appdata`, or `image` and never sends `children`.
+`hue_delete_group` accepts `force` defaulting to `false`; the backend preflights
+scenes, smart scenes, and behavior instances that reference the group and
+rejects the delete with dependent counts and IDs unless `force` is true, while
+deleting a non-empty group is allowed. Group lifecycle results use the shared
+write result shape; `state` carries the group `kind` plus optional `metadata`,
+`children`, `detached_children`, and `grouped_light_id` when known, and
+lifecycle tools use the existing write status and reason values. `hue_recall_scene` returns `recall` and per-light confirmation
 results instead of `state`. Confirmed light and group state writes report
 `verified: true`, `status: "applied_verified"`, and the fresh `observed` state
 alongside `state`; accepted-but-unverified writes report `verified: false`,

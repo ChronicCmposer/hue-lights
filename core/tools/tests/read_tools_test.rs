@@ -455,6 +455,35 @@ impl HueBackend for FakeBackend {
         ))
     }
 
+    fn create_group(
+        &self,
+        _request: &hue_tools::GroupCreateRequest,
+    ) -> HueResult<hue_tools::GroupWriteResult> {
+        Err(HueError::validation(
+            "mutation tools are not implemented in this phase",
+        ))
+    }
+
+    fn update_group(
+        &self,
+        _selector: &hue_tools::GroupSelector,
+        _request: &libhue::GroupUpdate,
+    ) -> HueResult<hue_tools::GroupWriteResult> {
+        Err(HueError::validation(
+            "mutation tools are not implemented in this phase",
+        ))
+    }
+
+    fn delete_group(
+        &self,
+        _selector: &hue_tools::GroupSelector,
+        _force: bool,
+    ) -> HueResult<hue_tools::GroupWriteResult> {
+        Err(HueError::validation(
+            "mutation tools are not implemented in this phase",
+        ))
+    }
+
     fn create_scheduled(
         &self,
         _request: &CreateScheduledRequest,

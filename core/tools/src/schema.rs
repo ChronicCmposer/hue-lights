@@ -1,4 +1,7 @@
-use libhue::{DiagnosticResourceType, MAX_RESOURCE_ID_LEN, MAX_TRANSITION_DURATION_MS};
+use libhue::{
+    DiagnosticResourceType, GroupKind, MAX_RESOURCE_ID_LEN, MAX_TRANSITION_DURATION_MS,
+    RoomArchetype,
+};
 use libhue::state::{
     AlertAction, BRIGHTNESS_MAX, BRIGHTNESS_MIN, DeltaAction, Effect, GRADIENT_POINTS_MAX,
     GRADIENT_POINTS_MIN, GradientMode, MIREK_MAX, MIREK_MIN, RecallAction, SIGNALING_COLORS_MAX,
@@ -10,7 +13,7 @@ use hue_scheduler::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::backend::TargetKind;
+use crate::backend::{GroupMemberKind, TargetKind};
 
 pub const BRIDGE_INFO_TOOL: &str = "hue_bridge_info";
 pub const LIST_LIGHTS_TOOL: &str = "hue_list_lights";
@@ -19,6 +22,9 @@ pub const SET_LIGHT_TOOL: &str = "hue_set_light";
 pub const LIST_GROUPS_TOOL: &str = "hue_list_groups";
 pub const GET_GROUP_TOOL: &str = "hue_get_group";
 pub const SET_GROUP_TOOL: &str = "hue_set_group";
+pub const CREATE_GROUP_TOOL: &str = "hue_create_group";
+pub const UPDATE_GROUP_TOOL: &str = "hue_update_group";
+pub const DELETE_GROUP_TOOL: &str = "hue_delete_group";
 pub const HUE_SET_TOOL: &str = "hue_set";
 pub const HUE_ADJUST_TOOL: &str = "hue_adjust";
 pub const LIST_SCENES_TOOL: &str = "hue_list_scenes";
@@ -43,11 +49,22 @@ pub const HUE_SET_AT_TOOL: &str = "hue_set_at";
 pub const HUE_LIST_SCHEDULED_TOOL: &str = "hue_list_scheduled";
 pub const HUE_CANCEL_SCHEDULED_TOOL: &str = "hue_cancel_scheduled";
 pub const MAX_SET_TARGETS: usize = 32;
+pub(crate) const MAX_GROUP_MEMBERS: usize = 64;
 
 pub(crate) const TARGET_KIND_VARIANTS: &[(&str, TargetKind)] = &[
     ("light", TargetKind::Light),
     ("room", TargetKind::Room),
     ("zone", TargetKind::Zone),
+];
+
+pub(crate) const GROUP_KIND_VARIANTS: &[(&str, GroupKind)] = &[
+    ("room", GroupKind::Room),
+    ("zone", GroupKind::Zone),
+];
+
+pub(crate) const GROUP_MEMBER_KIND_VARIANTS: &[(&str, GroupMemberKind)] = &[
+    ("light", GroupMemberKind::Light),
+    ("device", GroupMemberKind::Device),
 ];
 
 pub(crate) const DELTA_ACTION_VARIANTS: &[(&str, DeltaAction)] = &[
@@ -646,6 +663,171 @@ fn grouped_light_state_schema() -> Value {
             "signaling": signaling_schema(),
         },
         "minProperties": 1,
+        "additionalProperties": false,
+    })
+}
+
+fn room_archetype_names() -> Vec<&'static str> {
+    RoomArchetype::ALL
+        .iter()
+        .map(|archetype| archetype.as_str())
+        .collect()
+}
+
+fn group_metadata_properties(require_create_fields: bool) -> Value {
+    let properties = json!({
+        "name": resource_name_property("Group name."),
+        "archetype": {
+            "type": "string",
+            "description": "CLIP room archetype.",
+            "enum": room_archetype_names(),
+        },
+        "appdata": {
+            "type": "string",
+            "description": "Application-defined data attached to the group.",
+        },
+        "image": resource_reference_schema("Optional image resource reference.", None),
+    });
+    if require_create_fields {
+        json!({
+            "type": "object",
+            "description": "Metadata for a created Hue room or zone.",
+            "properties": properties,
+            "required": ["name", "archetype"],
+            "additionalProperties": false,
+        })
+    } else {
+        json!({
+            "type": "object",
+            "description": "Metadata update for a Hue room or zone; set at least one field.",
+            "properties": properties,
+            "minProperties": 1,
+            "additionalProperties": false,
+        })
+    }
+}
+
+fn group_selector_schema(description: &str) -> Value {
+    json!({
+        "type": "object",
+        "description": description,
+        "properties": {
+            "id": id_property("The Hue room or zone resource ID."),
+            "name": {
+                "type": "string",
+                "description": "Exact Hue room or zone name, matched case-insensitively.",
+                "minLength": 1,
+            },
+            "kind": {
+                "type": "string",
+                "description": "Group kind filter.",
+                "enum": variant_names(GROUP_KIND_VARIANTS),
+            },
+        },
+        "oneOf": [
+            {"required": ["id"]},
+            {"required": ["name"]},
+        ],
+        "additionalProperties": false,
+    })
+}
+
+fn group_member_selector_schema(description: &str) -> Value {
+    json!({
+        "type": "object",
+        "description": description,
+        "properties": {
+            "id": id_property("The Hue light or device resource ID."),
+            "name": {
+                "type": "string",
+                "description": "Exact Hue light or device name, matched case-insensitively.",
+                "minLength": 1,
+            },
+            "kind": {
+                "type": "string",
+                "description": "Member resource kind.",
+                "enum": variant_names(GROUP_MEMBER_KIND_VARIANTS),
+            },
+        },
+        "required": ["kind"],
+        "oneOf": [
+            {"required": ["id"]},
+            {"required": ["name"]},
+        ],
+        "additionalProperties": false,
+    })
+}
+
+fn group_create_arguments_schema() -> Value {
+    let mut properties = Map::new();
+    properties.insert(
+        "kind".to_owned(),
+        json!({
+            "type": "string",
+            "description": "Group kind to create: room (device children) or zone (light children).",
+            "enum": variant_names(GROUP_KIND_VARIANTS),
+        }),
+    );
+    properties.insert("metadata".to_owned(), group_metadata_properties(true));
+    properties.insert(
+        "add".to_owned(),
+        json!({
+            "type": "array",
+            "description": "Optional initial members to add to the new group; rooms accept lights and devices and zones accept lights only.",
+            "maxItems": MAX_GROUP_MEMBERS,
+            "items": group_member_selector_schema("A light or device to add to the new group."),
+        }),
+    );
+    properties.insert(
+        "allow_room_reassign".to_owned(),
+        json!({
+            "type": "boolean",
+            "description": "Allow room members currently owned by another room to move into this room; defaults to false.",
+        }),
+    );
+    write_control_properties(&mut properties);
+    json!({
+        "type": "object",
+        "properties": Value::Object(properties),
+        "required": ["kind", "metadata"],
+        "additionalProperties": false,
+    })
+}
+
+fn group_update_arguments_schema() -> Value {
+    let mut properties = Map::new();
+    properties.insert(
+        "group".to_owned(),
+        group_selector_schema("The room or zone to update. Set exactly one of id or name; optional kind restricts the match."),
+    );
+    properties.insert("metadata".to_owned(), group_metadata_properties(false));
+    write_control_properties(&mut properties);
+    json!({
+        "type": "object",
+        "properties": Value::Object(properties),
+        "required": ["group", "metadata"],
+        "additionalProperties": false,
+    })
+}
+
+fn group_delete_arguments_schema() -> Value {
+    let mut properties = Map::new();
+    properties.insert(
+        "group".to_owned(),
+        group_selector_schema("The room or zone to delete. Set exactly one of id or name; optional kind restricts the match."),
+    );
+    properties.insert(
+        "force".to_owned(),
+        json!({
+            "type": "boolean",
+            "description": "Delete even when scenes, smart scenes, or behavior instances reference the group; defaults to false.",
+        }),
+    );
+    write_control_properties(&mut properties);
+    json!({
+        "type": "object",
+        "properties": Value::Object(properties),
+        "required": ["group"],
         "additionalProperties": false,
     })
 }
@@ -1368,6 +1550,21 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 grouped_light_state_schema(),
                 true,
             ),
+        ),
+        ToolDefinition::new(
+            CREATE_GROUP_TOOL,
+            "Create a Hue room or zone with metadata (name and archetype required, optional appdata and image) and optional initial members; rooms accept lights and devices and zones accept lights only; confirms the new group through events or a live read.",
+            group_create_arguments_schema(),
+        ),
+        ToolDefinition::new(
+            UPDATE_GROUP_TOOL,
+            "Update metadata on a Hue room or zone selected by id or name; metadata is required and sets at least one of name, archetype, appdata, or image; children are never changed.",
+            group_update_arguments_schema(),
+        ),
+        ToolDefinition::new(
+            DELETE_GROUP_TOOL,
+            "Delete a Hue room or zone selected by id or name and confirm the removal through events or a live read; scenes, smart scenes, or behavior instances referencing the group require force true; deleting a non-empty group detaches its members and reports them.",
+            group_delete_arguments_schema(),
         ),
         ToolDefinition::new(
             LIST_SCENES_TOOL,

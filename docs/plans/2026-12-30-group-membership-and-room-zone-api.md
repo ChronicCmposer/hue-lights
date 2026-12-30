@@ -1,6 +1,6 @@
 ---
 status: in-progress
-phase: 2
+phase: 3
 updated: 2026-12-30
 ---
 
@@ -183,28 +183,28 @@ temporarily suppresses its action in scenes tied to that group and re-adding res
 
 ### Phase P3: core/tools group lifecycle tools
 
-- [ ] P3.1 Add schema constants and definitions for `hue_create_group`, `hue_update_group`, and
+- [x] P3.1 Add schema constants and definitions for `hue_create_group`, `hue_update_group`, and
   `hue_delete_group` in `core/tools/src/schema.rs`: strict additional-properties-false schemas,
   create `kind` (`room`/`zone`), shared four-field metadata with local archetype enum (name +
   archetype required on create; optional appdata/image), optional `add` member selectors,
   `allow_room_reassign`, nested `group` selector for update/delete (exactly one of id/name,
   optional kind), metadata-only update with at least one field, delete `force`, and standard
   `request_id`/`verify`.
-- [ ] P3.2 Extend the `HueBackend` trait and shared request/result types in
+- [x] P3.2 Extend the `HueBackend` trait and shared request/result types in
   `core/tools/src/backend.rs` for create/update/delete group lifecycle operations, including
   verification variants, selector/member input types, delete dependent-conflict error context,
   and result data needed for detached children/grouped-light reporting. Implement argument
   parsing and handlers in `core/tools/src/mutation_tools.rs` with strict validation and existing
   error envelopes; reuse `HueWriteResult` serialization; these lifecycle tools use existing write statuses, while the `unchanged`/`no_change` enum extension lands with the membership tool in P4.
-- [ ] P3.3 Update tool registration/execution and fake-backend tests in
+- [x] P3.3 Update tool registration/execution and fake-backend tests in
   `core/tools/tests/mutation_tools_test.rs` and `core/tools/tests/read_tools_test.rs` for the
   new tool count, schema validation, selector parsing, metadata fields, create optional members,
   delete force flag, request-id echo, and error envelopes. Update `core/tools/README.md` tool
   table and API list.
-- [ ] P3.4 Verify:
+- [x] P3.4 Verify:
   `bazel build //core/tools/... --jobs=1` and
   `bazel test //core/tools:read_tools_test //core/tools:mutation_tools_test --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P3.5 Review the diff, classify and log defects (`P3-NN` or `No defects found.`), update
+- [x] P3.5 Review the diff, classify and log defects (`P3-NN` or `No defects found.`), update
   the plan copies, and commit locally.
 
 ### Phase P4: core/tools membership tool and no-op result contract
@@ -317,3 +317,5 @@ temporarily suppresses its action in scenes tied to that group and re-adding res
 
 
 - 2026-12-30: Phase P2 complete (P2.1-P2.5). Added `core/libhue/src/groups.rs` with the 40-value `RoomArchetype` enum, `GroupMetadataInput` (`name`, `archetype`, `appdata`, `image`), `GroupCreate`, and `GroupUpdate`; metadata, archetype, non-empty update, set-field-only serialization, and room `device`/zone `light` child-reference validation with duplicate rejection are enforced locally. Added `get_room`, `get_zone`, and `get_grouped_light` client reads and `create_room`, `update_room`, `delete_room`, `create_zone`, `update_zone`, and `delete_zone` writes over shared internal room/zone request helpers with POST/PUT/DELETE envelope confirmation, error mapping, and redaction. Added hermetic coverage in `state_test.rs`, `mutation_test.rs`, and `resource_test.rs` plus opt-in live mutation coverage in `live_test.rs` that restores original room metadata/children and deletes temporary room/zone groups; updated `core/libhue/README.md`. Verification: `bazel build //core/libhue/... --jobs=1` passed (11 targets); `bazel test //core/libhue:models_test //core/libhue:resource_test //core/libhue:mutation_test //core/libhue:state_test --jobs=1 --nocache_test_results --test_output=errors` passed 4/4. Review found no defects; no open Critical or High defect; committed locally in `/root/dev/hue-lights`; Phase P3 may proceed.
+
+- 2026-12-30: Phase P3 complete (P3.1-P3.5). Added `hue_create_group`, `hue_update_group`, and `hue_delete_group` tool constants, strict additional-properties-false schemas, group metadata input with the 40-value local room-archetype enum, group/member selector schemas with exactly one of id or name, and tool definitions in resource order. Extended `HueBackend` with create/update/delete group lifecycle methods and verification variants plus `GroupSelector`, `GroupMemberSelector`, `GroupMemberKind`, `GroupCreateRequest`, `GroupWriteState`/`GroupWriteResult`, and `group_delete_dependents_error` carrying dependent counts and IDs. Implemented strict argument parsing and handlers in `mutation_tools.rs` reusing libhue validation and `HueWriteResult` serialization; lifecycle tools use the existing write statuses. Added fake-backend and schema tests covering tool order/count, metadata and archetype validation, optional create members and `allow_room_reassign`, update selector resolution and metadata-only updates, delete `force`, verification forwarding, request-id echo, result state reporting, validation errors without backend calls, and error envelopes; updated `core/tools/README.md`. Verification: `bazel build //core/tools/... --jobs=1` passed (3 targets); `bazel test //core/tools:read_tools_test //core/tools:mutation_tools_test --jobs=1 --nocache_test_results --test_output=errors` passed 2/2. Review found no defects; no open Critical or High defect; committed locally in `/root/dev/hue-lights`; Phase P4 may proceed.
