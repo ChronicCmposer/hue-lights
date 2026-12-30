@@ -9,20 +9,21 @@ use hue_scheduler::{
     TargetResult, TargetResultStatus, VerificationCheck, parse_utc_timestamp,
 };
 use hue_tools::{
-    BrightnessAdjustment, Freshness, HueBackend, HueReadResult, HueReadSource, HueResult,
-    HueWriteResult, ResourceWriteResult, SceneLightResult, SceneRecallResult, TargetKind,
-    TargetSelector, TargetState, TargetWrite, TargetWriteResult, TransitionTiming,
+    BrightnessAdjustment, Freshness, GroupCreateRequest, GroupMemberKind, GroupMemberSelector,
+    GroupSelector, GroupWriteResult, GroupWriteState, HueBackend, HueReadResult, HueReadSource,
+    HueResult, HueWriteResult, ResourceWriteResult, SceneLightResult, SceneRecallResult,
+    TargetKind, TargetSelector, TargetState, TargetWrite, TargetWriteResult, TransitionTiming,
     Verification, VerificationAttempt, WritePath, WriteReason, WriteStatus,
-    error_write_status_reason,
+    error_write_status_reason, group_delete_dependents_error,
 };
 use libhue::state::{BRIGHTNESS_MAX, BRIGHTNESS_MIN, DimmingState, DynamicsState};
 use libhue::{
     BehaviorInstanceCreate, BehaviorInstanceResource, BehaviorInstanceUpdate,
     BehaviorScriptResource, BridgeResource, ConfigurationValidation, DiagnosticResourceType,
-    ErrorCategory, EventResource, GroupKind, GroupView, GroupedLightState, HueError,
-    LightResource, LightState, ResourceId, ResourceType, SceneActionState, SceneCreate,
-    SceneRecall, SceneResource, SmartSceneCreate, SmartSceneResource, SmartSceneUpdate,
-    validate_behavior_configuration,
+    ErrorCategory, EventResource, GroupCreate, GroupKind, GroupUpdate, GroupView,
+    GroupedLightState, HueError, LightResource, LightState, ResourceId, ResourceIdentifier,
+    ResourceType, RoomResource, SceneActionState, SceneCreate, SceneRecall, SceneResource,
+    SmartSceneCreate, SmartSceneResource, SmartSceneUpdate, validate_behavior_configuration,
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -500,6 +501,214 @@ fn resolve_target(
             format_candidates(&matches)
         ))),
     }
+}
+
+fn format_group_candidates(groups: &[&GroupView]) -> String {
+    if groups.is_empty() {
+        return "none".to_owned();
+    }
+    groups
+        .iter()
+        .map(|group| {
+            format!(
+                "{}/{} \"{}\"",
+                group.kind().as_str(),
+                group.id().as_str(),
+                group.name()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn resolve_group_selector(
+    groups: &[GroupView],
+    selector: &GroupSelector,
+) -> Result<GroupView, HueError> {
+    let filtered: Vec<&GroupView> = groups
+        .iter()
+        .filter(|group| selector.kind().is_none_or(|kind| group.kind() == kind))
+        .collect();
+    if let Some(id) = selector.id() {
+        let matches: Vec<&GroupView> = filtered
+            .into_iter()
+            .filter(|group| group.id() == id)
+            .collect();
+        return match matches.as_slice() {
+            [single] => Ok((**single).clone()),
+            [] => Err(HueError::validation("group id was not found")),
+            _ => Err(HueError::validation(format!(
+                "group id matched multiple resources: {}",
+                format_group_candidates(&matches)
+            ))),
+        };
+    }
+    let Some(requested_name) = selector.name() else {
+        return Err(HueError::validation(
+            "group selector must set id or name",
+        ));
+    };
+    let requested_name = requested_name.to_lowercase();
+    let matches: Vec<&GroupView> = filtered
+        .iter()
+        .copied()
+        .filter(|group| group.name().to_lowercase() == requested_name)
+        .collect();
+    match matches.as_slice() {
+        [single] => Ok((**single).clone()),
+        [] => Err(HueError::validation(format!(
+            "group name was not found; candidates: {}",
+            format_group_candidates(&filtered)
+        ))),
+        _ => Err(HueError::validation(format!(
+            "group name matched multiple resources: {}",
+            format_group_candidates(&matches)
+        ))),
+    }
+}
+
+#[derive(Clone)]
+struct MemberCandidate {
+    kind: GroupMemberKind,
+    id: ResourceId,
+    name: String,
+}
+
+fn format_member_candidates(candidates: &[&MemberCandidate]) -> String {
+    if candidates.is_empty() {
+        return "none".to_owned();
+    }
+    candidates
+        .iter()
+        .map(|candidate| {
+            format!(
+                "{}/{} \"{}\"",
+                candidate.kind.as_str(),
+                candidate.id.as_str(),
+                candidate.name
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn resolve_member_selector(
+    candidates: &[MemberCandidate],
+    selector: &GroupMemberSelector,
+) -> Result<MemberCandidate, HueError> {
+    let filtered: Vec<&MemberCandidate> = candidates
+        .iter()
+        .filter(|candidate| candidate.kind == selector.kind())
+        .collect();
+    if let Some(id) = selector.id() {
+        let matches: Vec<&MemberCandidate> = filtered
+            .into_iter()
+            .filter(|candidate| candidate.id == *id)
+            .collect();
+        return match matches.as_slice() {
+            [single] => Ok((**single).clone()),
+            [] => Err(HueError::validation("member id was not found")),
+            _ => Err(HueError::validation(format!(
+                "member id matched multiple resources: {}",
+                format_member_candidates(&matches)
+            ))),
+        };
+    }
+    let Some(requested_name) = selector.name() else {
+        return Err(HueError::validation(
+            "member selector must set id or name",
+        ));
+    };
+    let requested_name = requested_name.to_lowercase();
+    let matches: Vec<&MemberCandidate> = filtered
+        .iter()
+        .copied()
+        .filter(|candidate| candidate.name.to_lowercase() == requested_name)
+        .collect();
+    match matches.as_slice() {
+        [single] => Ok((**single).clone()),
+        [] => Err(HueError::validation(format!(
+            "member name was not found; candidates: {}",
+            format_member_candidates(&filtered)
+        ))),
+        _ => Err(HueError::validation(format!(
+            "member name matched multiple resources: {}",
+            format_member_candidates(&matches)
+        ))),
+    }
+}
+
+fn resource_identifier(id: &ResourceId, rtype: &str) -> HueResult<ResourceIdentifier> {
+    serde_json::from_value(json!({"rid": id.as_str(), "rtype": rtype}))
+        .map_err(|_| HueError::protocol("failed to encode resource identifier"))
+}
+
+fn group_resource_type(kind: GroupKind) -> ResourceType {
+    match kind {
+        GroupKind::Room => ResourceType::Room,
+        GroupKind::Zone => ResourceType::Zone,
+    }
+}
+
+fn reference_matches_group(
+    reference: &ResourceIdentifier,
+    kind: GroupKind,
+    id: &ResourceId,
+) -> bool {
+    reference.rtype() == kind.as_str() && reference.rid() == id
+}
+
+fn behavior_instance_references_group(
+    instance: &BehaviorInstanceResource,
+    kind: GroupKind,
+    id: &ResourceId,
+) -> bool {
+    instance.dependees().is_some_and(|dependees| {
+        dependees
+            .iter()
+            .any(|dependee| reference_matches_group(dependee.target(), kind, id))
+    })
+}
+
+fn detached_children_from_pre_state(pre_state: &Value) -> HueResult<Vec<ResourceIdentifier>> {
+    let Some(children) = pre_state
+        .as_object()
+        .and_then(|fields| fields.get("children"))
+    else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_value(children.clone())
+        .map_err(|_| HueError::protocol("failed to decode previous group children"))
+}
+
+fn group_write_result(result: ResourceWriteResult, state: GroupWriteState) -> GroupWriteResult {
+    let mut converted = HueWriteResult::new(
+        result.resource_id().clone(),
+        result.resource_type(),
+        state,
+        result.verified(),
+        result.observed().clone(),
+        result.diagnostics().to_vec(),
+    )
+    .with_status_reason(result.status(), result.reason())
+    .with_states(
+        result.pre_state().clone(),
+        result.expected().clone(),
+        result.post_state().clone(),
+        result.changed_fields().to_vec(),
+    )
+    .with_light_ids(
+        result.affected_light_ids().to_vec(),
+        result.skipped_light_ids().to_vec(),
+    )
+    .with_verification(
+        result.verification_attempts().to_vec(),
+        result.confirmed_at().map(str::to_owned),
+    );
+    if let Some(written_at) = result.written_at() {
+        converted = converted.with_written_at(written_at);
+    }
+    converted
 }
 
 fn group_members<'a>(
@@ -3063,6 +3272,297 @@ impl HueStoreBackend {
         }
     }
 
+    fn resolve_group(&self, selector: &GroupSelector) -> HueResult<GroupView> {
+        if !self.connected() {
+            self.refresh_all()?;
+        }
+        self.store.select(|state| {
+            let groups = state.groups()?;
+            resolve_group_selector(&groups, selector)
+        })
+    }
+
+    fn grouped_light_id_for_group(&self, id: &ResourceId) -> Option<ResourceId> {
+        self.store
+            .select(|state| {
+                state
+                    .group(id)
+                    .ok()
+                    .and_then(|group| group.grouped_light().map(|light| light.id().clone()))
+            })
+    }
+
+    fn resolve_create_group_children(
+        &self,
+        request: &GroupCreateRequest,
+    ) -> HueResult<Vec<ResourceIdentifier>> {
+        if request.add().is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.connected() {
+            self.refresh_all()?;
+        }
+        let (lights, devices, rooms) = self.store.select(
+            |state| -> HueResult<(Vec<LightResource>, Vec<EventResource>, Vec<RoomResource>)> {
+                let lights = state.lights()?;
+                let devices =
+                    state.event_resources(DiagnosticResourceType::Device.as_str())?;
+                let rooms = state
+                    .event_resources(ResourceType::Room.as_str())?
+                    .into_iter()
+                    .map(|resource| resource.decode::<RoomResource>())
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((lights, devices, rooms))
+            },
+        )?;
+        let mut candidates = Vec::with_capacity(lights.len() + devices.len());
+        for light in &lights {
+            candidates.push(MemberCandidate {
+                kind: GroupMemberKind::Light,
+                id: light.id().clone(),
+                name: light.metadata().name().to_owned(),
+            });
+        }
+        for device in &devices {
+            let name = device
+                .metadata()?
+                .map(|metadata| metadata.name().to_owned())
+                .unwrap_or_default();
+            candidates.push(MemberCandidate {
+                kind: GroupMemberKind::Device,
+                id: device.id().clone(),
+                name,
+            });
+        }
+        let light_by_id: BTreeMap<ResourceId, LightResource> = lights
+            .into_iter()
+            .map(|light| (light.id().clone(), light))
+            .collect();
+        let mut seen: BTreeSet<ResourceId> = BTreeSet::new();
+        let mut children = Vec::with_capacity(request.add().len());
+        for (index, selector) in request.add().iter().enumerate() {
+            if request.kind() == GroupKind::Zone && selector.kind() != GroupMemberKind::Light {
+                return Err(HueError::validation(format!(
+                    "member {}: zone members must be lights",
+                    index + 1
+                )));
+            }
+            let candidate = resolve_member_selector(&candidates, selector).map_err(|error| {
+                HueError::new(
+                    error.category(),
+                    format!("member {}: {}", index + 1, error.context()),
+                )
+            })?;
+            let child = match (request.kind(), selector.kind()) {
+                (GroupKind::Zone, GroupMemberKind::Light) => {
+                    resource_identifier(&candidate.id, "light")?
+                }
+                (GroupKind::Room, GroupMemberKind::Device) => {
+                    resource_identifier(&candidate.id, "device")?
+                }
+                (GroupKind::Room, GroupMemberKind::Light) => {
+                    let light = light_by_id.get(&candidate.id).ok_or_else(|| {
+                        HueError::protocol("resolved light was not found")
+                    })?;
+                    if light.owner().rtype() != "device" {
+                        return Err(HueError::validation(format!(
+                            "member {}: light has no owning device",
+                            index + 1
+                        )));
+                    }
+                    light.owner().clone()
+                }
+                (GroupKind::Zone, GroupMemberKind::Device) => {
+                    return Err(HueError::validation(format!(
+                        "member {}: zone members must be lights",
+                        index + 1
+                    )));
+                }
+            };
+            if request.kind() == GroupKind::Room && !request.allow_room_reassign() {
+                if let Some(room) = rooms.iter().find(|room| {
+                    room.children()
+                        .iter()
+                        .any(|existing| existing.rtype() == "device" && existing.rid() == child.rid())
+                }) {
+                    return Err(HueError::validation(format!(
+                        "member {}: device {} is assigned to room {} \"{}\"; set allow_room_reassign true to move it",
+                        index + 1,
+                        child.rid(),
+                        room.id(),
+                        room.metadata().name()
+                    )));
+                }
+            }
+            if seen.insert(child.rid().clone()) {
+                children.push(child);
+            }
+        }
+        Ok(children)
+    }
+
+    fn write_create_group(
+        &self,
+        request: &GroupCreateRequest,
+        verification: Verification,
+    ) -> HueResult<GroupWriteResult> {
+        let kind = request.kind();
+        let metadata = request.metadata().clone();
+        let children = self.resolve_create_group_children(request)?;
+        let create = GroupCreate::new(metadata.clone(), children.clone());
+        create.validate(kind)?;
+        let (state_value, expected) = resource_request_fields(&create, &[])?;
+        let result = self.execute_resource_write(
+            ResourceWriteRequest {
+                resource_type: group_resource_type(kind),
+                existing_id: None,
+                state: state_value,
+                expected,
+                absent: false,
+            },
+            verification,
+            || {
+                let id = match kind {
+                    GroupKind::Room => self.service.create_room(create.clone())?,
+                    GroupKind::Zone => self.service.create_zone(create.clone())?,
+                };
+                Ok(ResourceCommand::id(id))
+            },
+        )?;
+        let mut state = GroupWriteState::new(kind)
+            .with_metadata(metadata)
+            .with_children(children);
+        if let Some(grouped_light_id) = self.grouped_light_id_for_group(result.resource_id()) {
+            state = state.with_grouped_light_id(grouped_light_id);
+        }
+        Ok(group_write_result(result, state))
+    }
+
+    fn write_update_group(
+        &self,
+        selector: &GroupSelector,
+        request: &GroupUpdate,
+        verification: Verification,
+    ) -> HueResult<GroupWriteResult> {
+        let group = self.resolve_group(selector)?;
+        let kind = group.kind();
+        let id = group.id().clone();
+        if request.children().is_some() {
+            return Err(HueError::validation(
+                "group update accepts metadata only",
+            ));
+        }
+        let metadata = request.metadata().cloned().ok_or_else(|| {
+            HueError::validation("group update metadata must set at least one field")
+        })?;
+        let update = GroupUpdate::new().with_metadata(metadata.clone());
+        update.validate(kind)?;
+        let (state_value, expected) = resource_request_fields(&update, &[])?;
+        let result = self.execute_resource_write(
+            ResourceWriteRequest {
+                resource_type: group_resource_type(kind),
+                existing_id: Some(id.clone()),
+                state: state_value,
+                expected,
+                absent: false,
+            },
+            verification,
+            || {
+                match kind {
+                    GroupKind::Room => self.service.update_room(id.clone(), update.clone())?,
+                    GroupKind::Zone => self.service.update_zone(id.clone(), update.clone())?,
+                }
+                Ok(ResourceCommand::updated())
+            },
+        )?;
+        let mut state = GroupWriteState::new(kind).with_metadata(metadata);
+        if let Some(grouped_light) = group.grouped_light() {
+            state = state.with_grouped_light_id(grouped_light.id().clone());
+        }
+        Ok(group_write_result(result, state))
+    }
+
+    fn write_delete_group(
+        &self,
+        selector: &GroupSelector,
+        force: bool,
+        verification: Verification,
+    ) -> HueResult<GroupWriteResult> {
+        self.refresh_all()?;
+        let (group, scenes, smart_scenes, behavior_instances) = self.store.select(
+            |state| -> HueResult<(
+                GroupView,
+                Vec<SceneResource>,
+                Vec<SmartSceneResource>,
+                Vec<BehaviorInstanceResource>,
+            )> {
+                let groups = state.groups()?;
+                let group = resolve_group_selector(&groups, selector)?;
+                let scenes = state.scenes()?;
+                let smart_scenes = state.smart_scenes()?;
+                let behavior_instances = state.behavior_instances()?;
+                Ok((group, scenes, smart_scenes, behavior_instances))
+            },
+        )?;
+        let kind = group.kind();
+        let id = group.id().clone();
+        let scene_ids: Vec<ResourceId> = scenes
+            .iter()
+            .filter(|scene| reference_matches_group(scene.group(), kind, &id))
+            .map(|scene| scene.id().clone())
+            .collect();
+        let smart_scene_ids: Vec<ResourceId> = smart_scenes
+            .iter()
+            .filter(|scene| reference_matches_group(scene.group(), kind, &id))
+            .map(|scene| scene.id().clone())
+            .collect();
+        let behavior_instance_ids: Vec<ResourceId> = behavior_instances
+            .iter()
+            .filter(|instance| behavior_instance_references_group(instance, kind, &id))
+            .map(|instance| instance.id().clone())
+            .collect();
+        if !force
+            && !(scene_ids.is_empty()
+                && smart_scene_ids.is_empty()
+                && behavior_instance_ids.is_empty())
+        {
+            return Err(group_delete_dependents_error(
+                kind,
+                &id,
+                &scene_ids,
+                &smart_scene_ids,
+                &behavior_instance_ids,
+            ));
+        }
+        let grouped_light_id = group
+            .grouped_light()
+            .map(|grouped_light| grouped_light.id().clone());
+        let result = self.execute_resource_write(
+            ResourceWriteRequest {
+                resource_type: group_resource_type(kind),
+                existing_id: Some(id.clone()),
+                state: Value::Null,
+                expected: Map::new(),
+                absent: true,
+            },
+            verification,
+            || {
+                match kind {
+                    GroupKind::Room => self.service.delete_room(id.clone())?,
+                    GroupKind::Zone => self.service.delete_zone(id.clone())?,
+                }
+                Ok(ResourceCommand::updated())
+            },
+        )?;
+        let detached_children = detached_children_from_pre_state(result.pre_state())?;
+        let mut state =
+            GroupWriteState::new(kind).with_detached_children(detached_children);
+        if let Some(grouped_light_id) = grouped_light_id {
+            state = state.with_grouped_light_id(grouped_light_id);
+        }
+        Ok(group_write_result(result, state))
+    }
+
     fn write_create_smart_scene(
         &self,
         request: &SmartSceneCreate,
@@ -3700,6 +4200,52 @@ impl HueBackend for HueStoreBackend {
         verification: Verification,
     ) -> HueResult<ResourceWriteResult> {
         self.write_delete_behavior_instance(id, verification)
+    }
+
+    fn create_group(&self, request: &GroupCreateRequest) -> HueResult<GroupWriteResult> {
+        self.write_create_group(request, Verification::default_enabled())
+    }
+
+    fn create_group_with_verification(
+        &self,
+        request: &GroupCreateRequest,
+        verification: Verification,
+    ) -> HueResult<GroupWriteResult> {
+        self.write_create_group(request, verification)
+    }
+
+    fn update_group(
+        &self,
+        selector: &GroupSelector,
+        request: &GroupUpdate,
+    ) -> HueResult<GroupWriteResult> {
+        self.write_update_group(selector, request, Verification::default_enabled())
+    }
+
+    fn update_group_with_verification(
+        &self,
+        selector: &GroupSelector,
+        request: &GroupUpdate,
+        verification: Verification,
+    ) -> HueResult<GroupWriteResult> {
+        self.write_update_group(selector, request, verification)
+    }
+
+    fn delete_group(
+        &self,
+        selector: &GroupSelector,
+        force: bool,
+    ) -> HueResult<GroupWriteResult> {
+        self.write_delete_group(selector, force, Verification::default_enabled())
+    }
+
+    fn delete_group_with_verification(
+        &self,
+        selector: &GroupSelector,
+        force: bool,
+        verification: Verification,
+    ) -> HueResult<GroupWriteResult> {
+        self.write_delete_group(selector, force, verification)
     }
 
     fn create_scene(&self, request: &SceneCreate) -> HueResult<ResourceWriteResult> {

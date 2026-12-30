@@ -5,7 +5,10 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use libhue::state::DimmingState;
-use libhue::{ErrorCategory, HttpTimeouts, RetryPolicy};
+use libhue::{
+    ErrorCategory, GroupCreate, GroupMetadataInput, GroupUpdate, HttpTimeouts, RetryPolicy,
+    RoomArchetype,
+};
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -241,6 +244,44 @@ async fn serve_connection(
                 ),
             )
         }
+        ("POST", "/clip/v2/resource/room") => (
+            200,
+            "{\"errors\":[],\"data\":[{\"rid\":\"room-new\",\"rtype\":\"room\"}]}"
+                .to_owned(),
+        ),
+        ("POST", "/clip/v2/resource/zone") => (
+            200,
+            "{\"errors\":[],\"data\":[{\"rid\":\"zone-new\",\"rtype\":\"zone\"}]}"
+                .to_owned(),
+        ),
+        ("PUT", path)
+            if path.starts_with("/clip/v2/resource/room/")
+                || path.starts_with("/clip/v2/resource/zone/") =>
+        {
+            let mut segments = path.rsplit('/');
+            let id = segments.next().unwrap_or_default();
+            let kind = segments.next().unwrap_or_default();
+            (
+                200,
+                format!(
+                    "{{\"errors\":[],\"data\":[{{\"rid\":\"{id}\",\"rtype\":\"{kind}\"}}]}}"
+                ),
+            )
+        }
+        ("DELETE", path)
+            if path.starts_with("/clip/v2/resource/room/")
+                || path.starts_with("/clip/v2/resource/zone/") =>
+        {
+            let mut segments = path.rsplit('/');
+            let id = segments.next().unwrap_or_default();
+            let kind = segments.next().unwrap_or_default();
+            (
+                200,
+                format!(
+                    "{{\"errors\":[],\"data\":[{{\"rid\":\"{id}\",\"rtype\":\"{kind}\"}}]}}"
+                ),
+            )
+        }
         _ => (404, "{\"errors\":[],\"data\":[]}".to_owned()),
     };
     state.leave();
@@ -457,6 +498,53 @@ fn shutdown_stops_accepting_work_and_joins_every_worker() {
         .call(|_client, _runtime| Ok::<(), HueError>(()))
         .expect_err("closed service rejects work");
     assert_eq!(error.category(), ErrorCategory::Protocol);
+}
+
+
+#[test]
+fn group_lifecycle_commands_route_through_workers() {
+    let server = TestServer::start(0);
+    let service = service_for(&server, 2);
+    let metadata = GroupMetadataInput::new("Den").with_archetype(RoomArchetype::Office);
+    let create = GroupCreate::new(metadata.clone(), Vec::new());
+    let room_id = service
+        .create_room(create.clone())
+        .expect("create room");
+    assert_eq!(room_id, ResourceId::parse("room-new").expect("resource id"));
+    let update = GroupUpdate::new().with_metadata(metadata);
+    service
+        .update_room(room_id.clone(), update.clone())
+        .expect("update room");
+    service
+        .delete_room(room_id)
+        .expect("delete room");
+    let zone_id = service.create_zone(create).expect("create zone");
+    assert_eq!(zone_id, ResourceId::parse("zone-new").expect("resource id"));
+    service
+        .update_zone(zone_id.clone(), update)
+        .expect("update zone");
+    service.delete_zone(zone_id).expect("delete zone");
+    let requests = server.state.requests();
+    assert_eq!(requests.len(), 6);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].target, "/clip/v2/resource/room");
+    assert!(requests[0].body.contains("\"name\":\"Den\""));
+    assert!(requests[0].body.contains("\"archetype\":\"office\""));
+    assert!(requests[0].body.contains("\"children\":[]"));
+    assert_eq!(requests[1].method, "PUT");
+    assert_eq!(requests[1].target, "/clip/v2/resource/room/room-new");
+    assert!(requests[1].body.contains("\"metadata\""));
+    assert!(requests[1].body.contains("\"name\":\"Den\""));
+    assert!(!requests[1].body.contains("children"));
+    assert_eq!(requests[2].method, "DELETE");
+    assert_eq!(requests[2].target, "/clip/v2/resource/room/room-new");
+    assert_eq!(requests[3].method, "POST");
+    assert_eq!(requests[3].target, "/clip/v2/resource/zone");
+    assert_eq!(requests[4].method, "PUT");
+    assert_eq!(requests[4].target, "/clip/v2/resource/zone/zone-new");
+    assert_eq!(requests[5].method, "DELETE");
+    assert_eq!(requests[5].target, "/clip/v2/resource/zone/zone-new");
+    service.shutdown().expect("shutdown");
 }
 
 #[test]

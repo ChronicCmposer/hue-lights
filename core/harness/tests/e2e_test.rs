@@ -53,7 +53,7 @@ const NEW_SCHEDULING_TOOL_NAMES: [&str; 19] = [
 ];
 
 fn assert_model_tool_definitions(tools: &[Value]) {
-    assert_eq!(tools.len(), 31);
+    assert_eq!(tools.len(), 35);
     let find = |name: &str| -> &Value {
         tools
             .iter()

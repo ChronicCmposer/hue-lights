@@ -5,9 +5,9 @@ use std::thread::JoinHandle;
 
 use libhue::{
     BehaviorInstanceCreate, BehaviorInstanceUpdate, BridgeEndpoint, BridgeResource,
-    BridgeTrustConfig, EventResource, GroupedLightState, HueClient, HueClientOptions, HueError,
-    LightState, MutationResult, ResourceId, ResourceType, SceneCreate, SceneRecall,
-    SmartSceneCreate, SmartSceneUpdate,
+    BridgeTrustConfig, EventResource, GroupCreate, GroupUpdate, GroupedLightState, HueClient,
+    HueClientOptions, HueError, LightState, MutationResult, ResourceId, ResourceType, SceneCreate,
+    SceneRecall, SmartSceneCreate, SmartSceneUpdate,
 };
 
 const DEFAULT_WORKERS: usize = 4;
@@ -292,6 +292,42 @@ impl HueService {
     pub fn delete_behavior_instance(&self, id: ResourceId) -> Result<(), HueError> {
         self.call(move |client, runtime| {
             runtime.block_on(client.delete_behavior_instance(&id))
+        })
+    }
+
+    pub fn create_room(&self, request: GroupCreate) -> Result<ResourceId, HueError> {
+        self.call(move |client, runtime| {
+            runtime.block_on(client.create_room(&request))
+        })
+    }
+
+    pub fn update_room(&self, id: ResourceId, request: GroupUpdate) -> Result<(), HueError> {
+        self.call(move |client, runtime| {
+            runtime.block_on(client.update_room(&id, &request))
+        })
+    }
+
+    pub fn delete_room(&self, id: ResourceId) -> Result<(), HueError> {
+        self.call(move |client, runtime| {
+            runtime.block_on(client.delete_room(&id))
+        })
+    }
+
+    pub fn create_zone(&self, request: GroupCreate) -> Result<ResourceId, HueError> {
+        self.call(move |client, runtime| {
+            runtime.block_on(client.create_zone(&request))
+        })
+    }
+
+    pub fn update_zone(&self, id: ResourceId, request: GroupUpdate) -> Result<(), HueError> {
+        self.call(move |client, runtime| {
+            runtime.block_on(client.update_zone(&id, &request))
+        })
+    }
+
+    pub fn delete_zone(&self, id: ResourceId) -> Result<(), HueError> {
+        self.call(move |client, runtime| {
+            runtime.block_on(client.delete_zone(&id))
         })
     }
 

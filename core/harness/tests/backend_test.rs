@@ -18,7 +18,8 @@ use hue_scheduler::{
     TerminalStatus, TriggerSelection, WriteSpec, notification_id_for_job,
 };
 use hue_tools::{
-    BrightnessAdjustment, GET_LIGHT_TOOL, HUE_ADJUST_TOOL, HUE_SET_TOOL, HueReadSource,
+    BrightnessAdjustment, GET_LIGHT_TOOL, GroupCreateRequest, GroupMemberKind,
+    GroupMemberSelector, GroupSelector, HUE_ADJUST_TOOL, HUE_SET_TOOL, HueReadSource,
     LIST_LIGHTS_TOOL, RECALL_SCENE_TOOL, SET_LIGHT_TOOL, TargetKind, TargetSelector, TargetState,
     TargetWrite, Verification, WritePath, WriteReason, WriteStatus, execute_tool,
 };
@@ -29,9 +30,9 @@ use libhue::state::{
 };
 use libhue::{
     BehaviorInstanceCreate, BehaviorInstanceUpdate, BridgeEndpoint, BridgeTrustConfig,
-    DiagnosticResourceType, ErrorCategory, GroupedLightState, HueClientOptions, HttpTimeouts,
-    LightState, ResourceId, ResourceType, RetryPolicy, SceneCreate, SceneRecall,
-    SmartSceneCreate, SmartSceneUpdate,
+    DiagnosticResourceType, ErrorCategory, GroupKind, GroupMetadataInput, GroupUpdate,
+    GroupedLightState, HueClientOptions, HttpTimeouts, LightState, ResourceId, ResourceType,
+    RetryPolicy, RoomArchetype, SceneCreate, SceneRecall, SmartSceneCreate, SmartSceneUpdate,
 };
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -92,6 +93,7 @@ fn server_acceptor() -> TlsAcceptor {
 struct RecordedRequest {
     method: String,
     target: String,
+    body: String,
 }
 
 #[derive(Clone)]
@@ -377,6 +379,24 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
+fn merge_json_value(target: &mut Value, patch: &Value) {
+    match (target, patch) {
+        (Value::Object(target), Value::Object(patch)) => {
+            for (name, value) in patch {
+                match target.get_mut(name) {
+                    Some(existing) => merge_json_value(existing, value),
+                    None => {
+                        target.insert(name.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        (target, patch) => {
+            *target = patch.clone();
+        }
+    }
+}
+
 async fn serve_connection(
     socket: TcpStream,
     acceptor: TlsAcceptor,
@@ -407,15 +427,21 @@ async fn serve_connection(
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default().to_owned();
     let target = parts.next().unwrap_or_default().to_owned();
-    state
-        .requests
-        .lock()
-        .expect("requests lock")
-        .push(RecordedRequest {
-            method: method.clone(),
-            target: target.clone(),
-        });
+    let content_length = lines
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
     if method == "GET" && target == "/eventstream/clip/v2" {
+        state
+            .requests
+            .lock()
+            .expect("requests lock")
+            .push(RecordedRequest {
+                method: method.clone(),
+                target: target.clone(),
+                body: String::new(),
+            });
         let mut events = state.events.subscribe();
         let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
         tls.write_all(header.as_bytes()).await?;
@@ -438,6 +464,28 @@ async fn serve_connection(
         let _ = tls.shutdown().await;
         return Ok(());
     }
+    let body_start = header_end + 4;
+    while buffer.len() < body_start + content_length {
+        let count = tls.read(&mut scratch).await?;
+        if count == 0 {
+            break;
+        }
+        if buffer.len() + count > 64 * 1024 {
+            return Ok(());
+        }
+        buffer.extend_from_slice(&scratch[..count]);
+    }
+    let body_end = (body_start + content_length).min(buffer.len());
+    let body = String::from_utf8_lossy(&buffer[body_start..body_end]).to_string();
+    state
+        .requests
+        .lock()
+        .expect("requests lock")
+        .push(RecordedRequest {
+            method: method.clone(),
+            target: target.clone(),
+            body: body.clone(),
+        });
     let delay_ms = state.response_delay_ms.load(Ordering::SeqCst);
     if delay_ms > 0 {
         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -495,7 +543,9 @@ async fn serve_connection(
                 || path.starts_with("/clip/v2/resource/grouped_light/")
                 || path.starts_with("/clip/v2/resource/scene/")
                 || path.starts_with("/clip/v2/resource/smart_scene/")
-                || path.starts_with("/clip/v2/resource/behavior_instance/") =>
+                || path.starts_with("/clip/v2/resource/behavior_instance/")
+                || path.starts_with("/clip/v2/resource/room/")
+                || path.starts_with("/clip/v2/resource/zone/") =>
         {
             if state
                 .fail_puts
@@ -531,6 +581,17 @@ async fn serve_connection(
                         *state.resources.lock().expect("resources lock") = resources;
                     }
                 }
+                if kind == "room" || kind == "zone" {
+                    let patch: Value =
+                        serde_json::from_str(&body).unwrap_or(Value::Null);
+                    let mut resources = state.resources.lock().expect("resources lock");
+                    if let Some(existing) = resources.iter_mut().find(|resource| {
+                        resource.get("id").and_then(Value::as_str) == Some(id)
+                            && resource.get("type").and_then(Value::as_str) == Some(kind)
+                    }) {
+                        merge_json_value(existing, &patch);
+                    }
+                }
                 let identifier = json!({"rid": id, "rtype": kind});
                 (200, BridgeState::envelope(vec![identifier]))
             }
@@ -538,7 +599,9 @@ async fn serve_connection(
         ("POST", path)
             if path == "/clip/v2/resource/smart_scene"
                 || path == "/clip/v2/resource/behavior_instance"
-                || path == "/clip/v2/resource/scene" =>
+                || path == "/clip/v2/resource/scene"
+                || path == "/clip/v2/resource/room"
+                || path == "/clip/v2/resource/zone" =>
         {
             if state
                 .fail_puts
@@ -564,15 +627,31 @@ async fn serve_connection(
                 let (kind, id) = match path {
                     "/clip/v2/resource/smart_scene" => ("smart_scene", "smart-new"),
                     "/clip/v2/resource/behavior_instance" => ("behavior_instance", "behavior-new"),
+                    "/clip/v2/resource/room" => ("room", "room-new"),
+                    "/clip/v2/resource/zone" => ("zone", "zone-new"),
                     _ => ("scene", "scene-new"),
                 };
+                if kind == "room" || kind == "zone" {
+                    let request: Value =
+                        serde_json::from_str(&body).unwrap_or(Value::Null);
+                    state.add_resource(json!({
+                        "id": id,
+                        "type": kind,
+                        "id_v1": "/groups/1",
+                        "children": request.get("children").cloned().unwrap_or_else(|| json!([])),
+                        "services": [],
+                        "metadata": request.get("metadata").cloned().unwrap_or_else(|| json!({}))
+                    }));
+                }
                 (200, BridgeState::envelope(vec![json!({"rid": id, "rtype": kind})]))
             }
         }
         ("DELETE", path)
             if path.starts_with("/clip/v2/resource/smart_scene/")
                 || path.starts_with("/clip/v2/resource/behavior_instance/")
-                || path.starts_with("/clip/v2/resource/scene/") =>
+                || path.starts_with("/clip/v2/resource/scene/")
+                || path.starts_with("/clip/v2/resource/room/")
+                || path.starts_with("/clip/v2/resource/zone/") =>
         {
             if state
                 .fail_puts
@@ -598,6 +677,9 @@ async fn serve_connection(
                 let mut segments = path.rsplit('/');
                 let id = segments.next().unwrap_or_default();
                 let kind = segments.next().unwrap_or_default();
+                if kind == "room" || kind == "zone" {
+                    state.remove_resource(kind, id);
+                }
                 (200, BridgeState::envelope(vec![json!({"rid": id, "rtype": kind})]))
             }
         }
@@ -854,6 +936,47 @@ fn grouped_light_owned_json(
         "on": {"on": on},
         "dimming": {"brightness": brightness}
     })
+}
+
+fn light_owned_json(
+    id: &str,
+    owner_id: &str,
+    name: &str,
+    on: bool,
+    brightness: f64,
+) -> Value {
+    let mut light = light_json(id, name, on, brightness);
+    light["owner"] = json!({"rid": owner_id, "rtype": "device"});
+    light
+}
+
+fn room_with_devices_json(id: &str, name: &str, device_ids: &[&str]) -> Value {
+    let children: Vec<Value> = device_ids
+        .iter()
+        .map(|device_id| json!({"rid": device_id, "rtype": "device"}))
+        .collect();
+    json!({
+        "id": id,
+        "type": "room",
+        "id_v1": "/groups/1",
+        "children": children,
+        "services": [],
+        "metadata": {"name": name, "archetype": "living_room"}
+    })
+}
+
+fn behavior_instance_group_dependee_json(id: &str, kind: &str, group_id: &str) -> Value {
+    let mut instance = behavior_instance_json(id, "running");
+    instance["dependees"] = json!([{
+        "target": {"rid": group_id, "rtype": kind},
+        "level": "critical",
+        "type": "ResourceDependee"
+    }]);
+    instance
+}
+
+fn group_metadata(name: &str, archetype: RoomArchetype) -> GroupMetadataInput {
+    GroupMetadataInput::new(name).with_archetype(archetype)
 }
 
 fn write_id(id: &str, state: LightState) -> TargetWrite {
@@ -5520,6 +5643,607 @@ fn scheduling_default_verify_cap_is_flat_not_duration_scaled() {
 }
 
 static NEXT_SCHEDULER_STORE: AtomicUsize = AtomicUsize::new(0);
+
+#[test]
+fn group_create_confirms_metadata_and_children_through_sse() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_owned_json("light-1", "device-1", "Desk", true, 50.0),
+        light_owned_json("light-2", "device-2", "Floor", true, 50.0),
+        device_json("device-1", "Desk Lamp"),
+        device_json("device-2", "Floor Lamp"),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("room post request", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("POST", "/clip/v2/resource/room") == 1
+        });
+        let room = json!({
+            "id": "room-new",
+            "type": "room",
+            "id_v1": "/groups/9",
+            "children": [
+                {"rid": "device-1", "rtype": "device"},
+                {"rid": "device-2", "rtype": "device"}
+            ],
+            "services": [],
+            "metadata": {"name": "Den", "archetype": "office", "appdata": "work"}
+        });
+        let grouped = grouped_light_owned_json("grouped-new", "room", "room-new", true, 60.0);
+        state_for_emitter.add_resource(room.clone());
+        state_for_emitter.add_resource(grouped.clone());
+        state_for_emitter.emit_add("evt-room-add", vec![room, grouped]);
+    });
+    let metadata = group_metadata("Den", RoomArchetype::Office).with_appdata("work");
+    let request = GroupCreateRequest::new(
+        GroupKind::Room,
+        metadata.clone(),
+        vec![
+            GroupMemberSelector::from_id(resource_id("light-1"), GroupMemberKind::Light),
+            GroupMemberSelector::from_name("floor lamp", GroupMemberKind::Device),
+        ],
+        false,
+    );
+    let created = backend.create_group(&request).expect("create room");
+    emitter.join().expect("join emitter");
+    assert_eq!(created.resource_id(), &resource_id("room-new"));
+    assert_eq!(created.resource_type(), ResourceType::Room);
+    assert!(created.verified());
+    assert_eq!(created.status(), WriteStatus::AppliedVerified);
+    assert_eq!(created.reason(), WriteReason::Confirmed);
+    assert_eq!(created.pre_state(), &Value::Null);
+    assert!(created.changed_fields().contains(&"metadata".to_owned()));
+    assert!(created.changed_fields().contains(&"children".to_owned()));
+    assert_eq!(created.state().kind(), GroupKind::Room);
+    assert_eq!(created.state().metadata(), Some(&metadata));
+    let children = created.state().children().expect("children");
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[0].rid(), &resource_id("device-1"));
+    assert_eq!(children[0].rtype(), "device");
+    assert_eq!(children[1].rid(), &resource_id("device-2"));
+    assert_eq!(children[1].rtype(), "device");
+    assert_eq!(
+        created.state().grouped_light_id(),
+        Some(&resource_id("grouped-new"))
+    );
+    let requests = server.state.requests();
+    let post = requests
+        .iter()
+        .find(|request| {
+            request.method == "POST" && request.target == "/clip/v2/resource/room"
+        })
+        .expect("room post request");
+    let body: Value = serde_json::from_str(&post.body).expect("room post body");
+    let body_map = body.as_object().expect("body object");
+    assert_eq!(body_map.len(), 2);
+    assert_eq!(
+        body["metadata"],
+        json!({"name": "Den", "archetype": "office", "appdata": "work"})
+    );
+    assert_eq!(
+        body["children"],
+        json!([
+            {"rid": "device-1", "rtype": "device"},
+            {"rid": "device-2", "rtype": "device"}
+        ])
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn group_create_zone_maps_light_members_and_empty_create_sends_empty_children() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_owned_json("light-1", "device-1", "Desk", true, 50.0),
+        device_json("device-1", "Desk Lamp"),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("zone post request", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("POST", "/clip/v2/resource/zone") == 1
+        });
+        let zone = json!({
+            "id": "zone-new",
+            "type": "zone",
+            "id_v1": "/zones/9",
+            "children": [{"rid": "light-1", "rtype": "light"}],
+            "services": [],
+            "metadata": {"name": "Garden zone", "archetype": "garden"}
+        });
+        state_for_emitter.add_resource(zone.clone());
+        state_for_emitter.emit_add("evt-zone-add", vec![zone]);
+    });
+    let metadata = group_metadata("Garden zone", RoomArchetype::Garden);
+    let request = GroupCreateRequest::new(
+        GroupKind::Zone,
+        metadata.clone(),
+        vec![GroupMemberSelector::from_name("desk", GroupMemberKind::Light)],
+        false,
+    );
+    let created = backend.create_group(&request).expect("create zone");
+    emitter.join().expect("join emitter");
+    assert!(created.verified());
+    assert_eq!(created.resource_id(), &resource_id("zone-new"));
+    assert_eq!(created.resource_type(), ResourceType::Zone);
+    assert_eq!(created.state().metadata(), Some(&metadata));
+    let children = created.state().children().expect("children");
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].rid(), &resource_id("light-1"));
+    assert_eq!(children[0].rtype(), "light");
+    let zone_post = server
+        .state
+        .requests()
+        .into_iter()
+        .find(|request| {
+            request.method == "POST" && request.target == "/clip/v2/resource/zone"
+        })
+        .expect("zone post request");
+    let first_body: Value =
+        serde_json::from_str(&zone_post.body).expect("zone post body");
+    assert_eq!(
+        first_body["children"],
+        json!([{"rid": "light-1", "rtype": "light"}])
+    );
+
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("empty zone post request", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("POST", "/clip/v2/resource/zone") == 2
+        });
+        let zone = json!({
+            "id": "zone-new",
+            "type": "zone",
+            "id_v1": "/zones/9",
+            "children": [],
+            "services": [],
+            "metadata": {"name": "Empty zone", "archetype": "other"}
+        });
+        state_for_emitter.add_resource(zone.clone());
+        state_for_emitter.emit_add("evt-empty-zone-add", vec![zone]);
+    });
+    let empty_metadata = group_metadata("Empty zone", RoomArchetype::Other);
+    let empty_request =
+        GroupCreateRequest::new(GroupKind::Zone, empty_metadata.clone(), Vec::new(), false);
+    let empty = backend
+        .create_group(&empty_request)
+        .expect("create empty zone");
+    emitter.join().expect("join emitter");
+    assert!(empty.verified());
+    assert_eq!(empty.state().metadata(), Some(&empty_metadata));
+    assert_eq!(empty.state().children().expect("children").len(), 0);
+    let zone_requests: Vec<_> = server
+        .state
+        .requests()
+        .into_iter()
+        .filter(|request| {
+            request.method == "POST" && request.target == "/clip/v2/resource/zone"
+        })
+        .collect();
+    assert_eq!(zone_requests.len(), 2);
+    let empty_body: Value =
+        serde_json::from_str(&zone_requests[1].body).expect("empty zone post body");
+    assert_eq!(empty_body["children"], json!([]));
+    assert_eq!(empty_body["metadata"], json!({"name": "Empty zone", "archetype": "other"}));
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn group_create_rejects_member_errors_and_room_reassign_without_flag() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_owned_json("light-1", "device-1", "Desk", true, 50.0),
+        light_owned_json("light-2", "device-2", "Floor", true, 50.0),
+        device_json("device-1", "Desk Lamp"),
+        device_json("device-2", "Floor Lamp"),
+        room_with_devices_json("room-other", "Other", &["device-2"]),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let metadata = group_metadata("Den", RoomArchetype::Office);
+
+    let unknown = backend
+        .create_group(&GroupCreateRequest::new(
+            GroupKind::Room,
+            metadata.clone(),
+            vec![GroupMemberSelector::from_name(
+                "SECRET-NAME",
+                GroupMemberKind::Light,
+            )],
+            false,
+        ))
+        .expect_err("unknown member name");
+    assert_eq!(unknown.category(), ErrorCategory::Validation);
+    assert_eq!(
+        unknown.context(),
+        "member 1: member name was not found; candidates: light/light-1 \"Desk\", light/light-2 \"Floor\""
+    );
+    assert!(!unknown.context().contains("SECRET-NAME"));
+    assert_eq!(
+        server
+            .state
+            .count_requests("POST", "/clip/v2/resource/room"),
+        0
+    );
+
+    let reassign = backend
+        .create_group(&GroupCreateRequest::new(
+            GroupKind::Room,
+            metadata.clone(),
+            vec![GroupMemberSelector::from_id(
+                resource_id("light-2"),
+                GroupMemberKind::Light,
+            )],
+            false,
+        ))
+        .expect_err("room reassign requires flag");
+    assert_eq!(reassign.category(), ErrorCategory::Validation);
+    assert_eq!(
+        reassign.context(),
+        "member 1: device device-2 is assigned to room room-other \"Other\"; set allow_room_reassign true to move it"
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("POST", "/clip/v2/resource/room"),
+        0
+    );
+
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("reassigned room post request", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("POST", "/clip/v2/resource/room") == 1
+        });
+        let room = json!({
+            "id": "room-new",
+            "type": "room",
+            "id_v1": "/groups/9",
+            "children": [{"rid": "device-2", "rtype": "device"}],
+            "services": [],
+            "metadata": {"name": "Den", "archetype": "office"}
+        });
+        state_for_emitter.add_resource(room.clone());
+        state_for_emitter.emit_add("evt-reassigned-room-add", vec![room]);
+    });
+    let created = backend
+        .create_group(&GroupCreateRequest::new(
+            GroupKind::Room,
+            metadata,
+            vec![GroupMemberSelector::from_id(
+                resource_id("light-2"),
+                GroupMemberKind::Light,
+            )],
+            true,
+        ))
+        .expect("create room with reassign flag");
+    emitter.join().expect("join emitter");
+    assert!(created.verified());
+    let children = created.state().children().expect("children");
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].rid(), &resource_id("device-2"));
+    assert_eq!(children[0].rtype(), "device");
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn group_update_resolves_name_selector_and_sends_metadata_only() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_owned_json("light-1", "device-1", "Desk", true, 50.0),
+        device_json("device-1", "Desk Lamp"),
+        room_with_devices_json("room-1", "Living Room", &["device-1"]),
+        grouped_light_owned_json("grouped-1", "room", "room-1", true, 65.0),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("room update request", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("PUT", "/clip/v2/resource/room/room-1") == 1
+        });
+        state_for_emitter.emit_update(
+            "evt-room-update",
+            vec![json!({
+                "id": "room-1",
+                "type": "room",
+                "metadata": {"name": "Den", "archetype": "office"}
+            })],
+        );
+    });
+    let metadata = group_metadata("Den", RoomArchetype::Office);
+    let update = GroupUpdate::new().with_metadata(metadata.clone());
+    let selector = GroupSelector::from_name("living room", Some(GroupKind::Room));
+    let updated = backend
+        .update_group(&selector, &update)
+        .expect("update room");
+    emitter.join().expect("join emitter");
+    assert!(updated.verified());
+    assert_eq!(updated.resource_id(), &resource_id("room-1"));
+    assert_eq!(updated.resource_type(), ResourceType::Room);
+    assert_eq!(updated.state().kind(), GroupKind::Room);
+    assert_eq!(updated.state().metadata(), Some(&metadata));
+    assert_eq!(
+        updated.state().grouped_light_id(),
+        Some(&resource_id("grouped-1"))
+    );
+    assert_eq!(updated.pre_state()["metadata"]["name"], json!("Living Room"));
+    assert_eq!(updated.post_state()["metadata"]["name"], json!("Den"));
+    assert_eq!(updated.post_state()["metadata"]["archetype"], json!("office"));
+    assert_eq!(updated.changed_fields(), &["metadata".to_owned()]);
+    assert_eq!(updated.expected(), &json!({"metadata": metadata}));
+    let requests = server.state.requests();
+    let put = requests
+        .iter()
+        .find(|request| {
+            request.method == "PUT" && request.target == "/clip/v2/resource/room/room-1"
+        })
+        .expect("room put request");
+    let body: Value = serde_json::from_str(&put.body).expect("room put body");
+    let body_map = body.as_object().expect("body object");
+    assert_eq!(body_map.len(), 1);
+    assert_eq!(
+        body["metadata"],
+        json!({"name": "Den", "archetype": "office"})
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn group_selectors_report_candidates_without_echoing_values() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        room_with_devices_json("room-1", "Office", &[]),
+        zone_with_lights_json("zone-1", "Office", &[]),
+    ]);
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let update = GroupUpdate::new().with_metadata(GroupMetadataInput::new("Den"));
+
+    let ambiguous = backend
+        .update_group(
+            &GroupSelector::from_name("office", None),
+            &update,
+        )
+        .expect_err("ambiguous group name");
+    assert_eq!(ambiguous.category(), ErrorCategory::Validation);
+    assert_eq!(
+        ambiguous.context(),
+        "group name matched multiple resources: room/room-1 \"Office\", zone/zone-1 \"Office\""
+    );
+
+    let unknown = backend
+        .update_group(
+            &GroupSelector::from_name("SECRET-NAME", Some(GroupKind::Room)),
+            &update,
+        )
+        .expect_err("unknown group name");
+    assert_eq!(
+        unknown.context(),
+        "group name was not found; candidates: room/room-1 \"Office\""
+    );
+    assert!(!unknown.context().contains("SECRET-NAME"));
+
+    let unknown_id = backend
+        .update_group(
+            &GroupSelector::from_id(resource_id("SECRET-ID"), Some(GroupKind::Room)),
+            &update,
+        )
+        .expect_err("unknown group id");
+    assert_eq!(unknown_id.context(), "group id was not found");
+    assert!(!unknown_id.context().contains("SECRET-ID"));
+
+    let unknown_delete = backend
+        .delete_group(
+            &GroupSelector::from_id(resource_id("SECRET-ID"), None),
+            true,
+        )
+        .expect_err("unknown delete group id");
+    assert_eq!(unknown_delete.context(), "group id was not found");
+    assert!(!unknown_delete.context().contains("SECRET-ID"));
+
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/room/room-1"),
+        0
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("PUT", "/clip/v2/resource/zone/zone-1"),
+        0
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("DELETE", "/clip/v2/resource/room/room-1"),
+        0
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn group_delete_refuses_dependents_unless_forced_with_fresh_reads() {
+    let base_resources = vec![
+        bridge_json(),
+        light_owned_json("light-1", "device-1", "Desk", true, 50.0),
+        device_json("device-1", "Desk Lamp"),
+        device_json("device-2", "Floor Lamp"),
+        room_with_devices_json("room-1", "Living Room", &["device-1", "device-2"]),
+        grouped_light_owned_json("grouped-1", "room", "room-1", true, 65.0),
+    ];
+    let server = TestBridge::start(base_resources.clone());
+    let harness = server.harness();
+    wait_connected(&harness);
+    let backend = harness.backend();
+    let seed_gets = server.state.count_requests("GET", "/clip/v2/resource");
+    let mut dependent_resources = base_resources;
+    dependent_resources.push(scene_json());
+    dependent_resources.push(smart_scene_json("smart-1", "Wake", "active"));
+    dependent_resources.push(behavior_instance_group_dependee_json(
+        "instance-1", "room", "room-1",
+    ));
+    server.state.set_resources(dependent_resources);
+    let selector = GroupSelector::from_name("living room", Some(GroupKind::Room));
+    let error = backend
+        .delete_group(&selector, false)
+        .expect_err("delete refused with dependents");
+    assert_eq!(error.category(), ErrorCategory::Validation);
+    assert_eq!(
+        error.context(),
+        "cannot delete room room-1 without force: referenced by 1 scene(s) [scene-1], 1 smart scene(s) [smart-1], and 1 behavior instance(s) [instance-1]; set force true to delete anyway"
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("DELETE", "/clip/v2/resource/room/room-1"),
+        0
+    );
+    assert_eq!(
+        server.state.count_requests("GET", "/clip/v2/resource"),
+        seed_gets + 1
+    );
+
+    let state_for_emitter = server.state.clone();
+    let emitter = std::thread::spawn(move || {
+        wait_until("room delete request", Duration::from_secs(2), || {
+            state_for_emitter.count_requests("DELETE", "/clip/v2/resource/room/room-1") == 1
+        });
+        state_for_emitter.remove_resource("room", "room-1");
+        state_for_emitter.emit_delete(
+            "evt-room-delete",
+            vec![json!({"id": "room-1", "type": "room"})],
+        );
+    });
+    let deleted = backend.delete_group(&selector, true).expect("forced delete");
+    emitter.join().expect("join emitter");
+    assert!(deleted.verified());
+    assert_eq!(deleted.status(), WriteStatus::AppliedVerified);
+    assert_eq!(deleted.resource_id(), &resource_id("room-1"));
+    assert_eq!(deleted.resource_type(), ResourceType::Room);
+    assert_eq!(deleted.observed(), &Value::Null);
+    assert_eq!(deleted.post_state(), &Value::Null);
+    assert!(deleted.changed_fields().contains(&"children".to_owned()));
+    assert_eq!(deleted.pre_state()["children"].as_array().expect("children").len(), 2);
+    assert_eq!(deleted.state().kind(), GroupKind::Room);
+    let detached = deleted.state().detached_children().expect("detached children");
+    assert_eq!(detached.len(), 2);
+    assert_eq!(detached[0].rid(), &resource_id("device-1"));
+    assert_eq!(detached[0].rtype(), "device");
+    assert_eq!(detached[1].rid(), &resource_id("device-2"));
+    assert_eq!(detached[1].rtype(), "device");
+    assert_eq!(
+        deleted.state().grouped_light_id(),
+        Some(&resource_id("grouped-1"))
+    );
+    assert_eq!(
+        server.state.count_requests("GET", "/clip/v2/resource"),
+        seed_gets + 2
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("DELETE", "/clip/v2/resource/room/room-1"),
+        1
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
+
+#[test]
+fn group_lifecycle_confirms_with_live_get_when_listener_disconnected() {
+    let server = TestBridge::start(vec![
+        bridge_json(),
+        light_owned_json("light-1", "device-1", "Desk", true, 50.0),
+        device_json("device-1", "Desk Lamp"),
+        room_with_devices_json("room-1", "Living Room", &["device-1"]),
+        grouped_light_owned_json("grouped-1", "room", "room-1", true, 65.0),
+    ]);
+    let harness = server.harness_with(
+        Duration::from_secs(1),
+        RetryPolicy::new(1, Duration::from_secs(30), Duration::from_secs(30))
+            .expect("reconnect"),
+    );
+    wait_connected(&harness);
+    let backend = harness.backend();
+    server.state.close_streams();
+    wait_disconnected(&harness);
+
+    let zone_metadata = group_metadata("Garden", RoomArchetype::Garden);
+    let created = backend
+        .create_group(&GroupCreateRequest::new(
+            GroupKind::Zone,
+            zone_metadata.clone(),
+            Vec::new(),
+            false,
+        ))
+        .expect("create zone disconnected");
+    assert!(created.verified());
+    assert_eq!(created.resource_id(), &resource_id("zone-new"));
+    assert_eq!(created.state().metadata(), Some(&zone_metadata));
+    assert_eq!(created.state().children().expect("children").len(), 0);
+    assert_eq!(
+        server
+            .state
+            .count_requests("GET", "/clip/v2/resource/zone/zone-new"),
+        1
+    );
+
+    let update_metadata = GroupMetadataInput::new("Den");
+    let updated = backend
+        .update_group(
+            &GroupSelector::from_id(resource_id("room-1"), Some(GroupKind::Room)),
+            &GroupUpdate::new().with_metadata(update_metadata.clone()),
+        )
+        .expect("update room disconnected");
+    assert!(updated.verified());
+    assert_eq!(updated.state().metadata(), Some(&update_metadata));
+    assert_eq!(updated.pre_state()["metadata"]["name"], json!("Living Room"));
+    assert_eq!(updated.post_state()["metadata"]["name"], json!("Den"));
+    assert_eq!(
+        server
+            .state
+            .count_requests("GET", "/clip/v2/resource/room/room-1"),
+        1
+    );
+
+    let deleted = backend
+        .delete_group(
+            &GroupSelector::from_id(resource_id("room-1"), Some(GroupKind::Room)),
+            false,
+        )
+        .expect("delete room disconnected");
+    assert!(deleted.verified());
+    assert_eq!(deleted.observed(), &Value::Null);
+    let detached = deleted.state().detached_children().expect("detached children");
+    assert_eq!(detached.len(), 1);
+    assert_eq!(detached[0].rid(), &resource_id("device-1"));
+    assert_eq!(
+        deleted.state().grouped_light_id(),
+        Some(&resource_id("grouped-1"))
+    );
+    assert_eq!(
+        server
+            .state
+            .count_requests("GET", "/clip/v2/resource/room/room-1"),
+        2
+    );
+    harness.shutdown().expect("shutdown");
+    server.stop();
+}
 
 fn temp_scheduler_path() -> PathBuf {
     let index = NEXT_SCHEDULER_STORE.fetch_add(1, Ordering::SeqCst);
