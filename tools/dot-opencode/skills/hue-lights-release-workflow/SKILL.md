@@ -13,7 +13,7 @@ Run in order; end with publish unless told otherwise.
 4. `hue_lights_release_publish()`
 
 - On failure, stop and report the error/log tail.
-- Done: commit + `vX.Y.Z` tag pushed to all remotes, build OK, publish reports the hue-lights release archive (`/root/Downloads/hue-lights-linux-aarch64-musl-vX.Y.Z.tar.gz`).
+- Done: commit + `vX.Y.Z` tag pushed to all remotes, build OK, publish reports the hue-lights and hue-lights-mcp deployment archives (`/root/Downloads/hue-lights-linux-aarch64-musl-vX.Y.Z.tar.gz` and `/root/Downloads/hue-lights-mcp-linux-aarch64-musl-deployment-vX.Y.Z.tar.gz`).
 - Uploading the release archive to the matching GitHub release is a separate step that requires explicit user approval.
 - Missing tools: `bazel run //tools/dot-opencode:stage`, reload OpenCode.
 

@@ -11,6 +11,7 @@ export interface PlanStep {
 
 export const RELEASE_TARGETS = [
   "//:hue_lights_linux_aarch64_musl",
+  "//:hue_lights_mcp_linux_aarch64_musl_deployment",
 ];
 
 export const RELEASE_CONFIG = "release";
@@ -56,7 +57,7 @@ export function planReleaseBuild(root: string): PlanStep[] {
   }
   steps.push({
     key: "build",
-    label: "build hue-lights release archive",
+    label: "build hue-lights release archives",
     command: "bazel",
     args: [
       "build",

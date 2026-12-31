@@ -166,7 +166,7 @@ export default Plugin.define({
       editor.add({
         name: "hue_lights_release_build",
         description:
-          "Build the hue-lights Linux aarch64 musl release archive in the release config with bazel build --config=release --jobs=1, bootstrapping workspace_status when missing. Use this tool instead of searching the repository for release build commands.",
+          "Build the hue-lights Linux aarch64 musl release archive and the hue-lights-mcp deployment archive in the release config with bazel build --config=release --jobs=1, bootstrapping workspace_status when missing. Use this tool instead of searching the repository for release build commands.",
         input: noInput,
         options: { codemode: true },
         execute: Tool.durable({
@@ -200,7 +200,7 @@ export default Plugin.define({
       editor.add({
         name: "hue_lights_release_publish",
         description:
-          "Build the hue-lights release archive first, then run bazel run --config=release --jobs=1 //:publish. This is the complete release build and publish operation; use this tool instead of searching the repository for publish commands.",
+          "Build the hue-lights release archives first, then run bazel run --config=release --jobs=1 //:publish. This is the complete release build and publish operation; use this tool instead of searching the repository for publish commands.",
         input: noInput,
         options: { codemode: true },
         execute: Tool.durable({

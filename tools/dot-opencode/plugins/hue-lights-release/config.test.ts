@@ -43,8 +43,11 @@ test("planBump invokes the bump_version wrapper with the requested level", () =>
   assert.deepEqual(planBump()[0].args, ["run", "//:bump_version", "--", "patch"]);
 });
 
-test("RELEASE_TARGETS includes the hue-lights release archive", () => {
-  assert.deepEqual(RELEASE_TARGETS, ["//:hue_lights_linux_aarch64_musl"]);
+test("RELEASE_TARGETS includes both hue-lights release archives", () => {
+  assert.deepEqual(RELEASE_TARGETS, [
+    "//:hue_lights_linux_aarch64_musl",
+    "//:hue_lights_mcp_linux_aarch64_musl_deployment",
+  ]);
 });
 
 test("planReleaseBuild bootstraps workspace_status only when missing", () => {

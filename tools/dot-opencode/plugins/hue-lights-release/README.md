@@ -9,11 +9,12 @@ hue-lights release operations:
   `bazel run //:bump_version -- patch`; the thin wrapper resolves the pinned
   workspace-tools binary and supplies `--branch main --message-prefix hue-lights`.
 - `hue_lights_release_build` — bootstrap `workspace_status` when missing, then
-  build the hue-lights Linux aarch64 musl release archive with
-  `bazel build --config=release --jobs=1 //:hue_lights_linux_aarch64_musl`.
+  build the hue-lights and hue-lights-mcp release archives with
+  `bazel build --config=release --jobs=1 //:hue_lights_linux_aarch64_musl //:hue_lights_mcp_linux_aarch64_musl_deployment`.
 - `hue_lights_release_publish` — run the release build first, then
   `bazel run --config=release --jobs=1 //:publish`, producing the versioned
-  `hue-lights-linux-aarch64-musl-vX.Y.Z.tar.gz`.
+  `hue-lights-linux-aarch64-musl-vX.Y.Z.tar.gz` and
+  `hue-lights-mcp-linux-aarch64-musl-deployment-vX.Y.Z.tar.gz`.
 
 This plugin is project-local only. It is not part of the OpenCode image plugin
 archives, deployment plugin index, or `/config/opencode/plugins`.
