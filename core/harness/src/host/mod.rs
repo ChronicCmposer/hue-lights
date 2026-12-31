@@ -1,6 +1,5 @@
 mod args;
 mod ffi;
-mod notifications;
 mod output;
 mod snapshot;
 mod state_path;
@@ -288,7 +287,7 @@ unsafe extern "C" fn external_message_next_callback(user_data: *mut c_void) -> *
             }
         };
         let secrets: Vec<&str> = state.secrets.iter().map(String::as_str).collect();
-        let frame = match notifications::build_frame(&notification, &secrets) {
+        let frame = match hue_harness_core::build_notification_frame(&notification, &secrets) {
             Ok(frame) => frame,
             Err(error) => {
                 write_notification_error(state, &error);

@@ -1,6 +1,6 @@
 ---
 status: planned
-phase: 7
+phase: 8
 updated: 2026-12-31
 ---
 
@@ -319,30 +319,30 @@ OpenCode 2.6.7 facts confirmed during grilling:
 
 ### Phase P8: scheduler notifier, event replay, and origin routing
 
-- [ ] P8.1 Add a background notifier task in `core/mcp` that wakes from the scheduler store's
+- [x] P8.1 Add a background notifier task in `core/mcp` that wakes from the scheduler store's
   wake/notification hint (with a bounded poll fallback if needed), reads pending notifications,
   builds the harness-compatible notification frame using existing redaction/size bounds
   (`source: hue-scheduler`, `kind: scheduled_job_terminal`, text, metadata, description, and
   optional session_id), and routes it to active `hue.scheduled_job.finished` streams whose
   `session_id` filter matches. Keep buffers, subscriber queues, and metadata bounded.
-- [ ] P8.2 Acknowledge scheduler notifications with correct ordering: deliver/enqueue matching
+- [x] P8.2 Acknowledge scheduler notifications with correct ordering: deliver/enqueue matching
   events before marking delivered; acknowledge jobs without an origin session without emitting
   an event; never publish an event for malformed origin data. Ensure notifier shutdown is clean
   and does not race scheduler worker/store updates.
-- [ ] P8.3 Use the scheduler notification store as the replay source: event ID and cursor are
+- [x] P8.3 Use the scheduler notification store as the replay source: event ID and cursor are
   the notification ID; replay pending plus retained delivered notifications in stable order;
   when a requested cursor has been pruned, emit `active` with `truncated: true`; duplicate
   delivery is safe because OpenCode dedupes by `eventId`. Enforce existing scheduler retention
   bounds with no new state file.
-- [ ] P8.4 Add hermetic tests with a temporary scheduler store and raw MCP event streams:
+- [x] P8.4 Add hermetic tests with a temporary scheduler store and raw MCP event streams:
   matching origin routes only to matching session streams, no-origin jobs are acknowledged
   without events, notification text/secret redaction, event frame shape/size bounds, replay
   from cursor, pruned cursor truncation, duplicate event IDs, notifier wake/shutdown, and
   scheduler store stability across concurrent reads.
-- [ ] P8.5 Verify:
+- [x] P8.5 Verify:
   `bazel build //core/mcp/... --jobs=1` and the notifier/event tests with
   `--jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P8.6 Review the diff, classify and log defects (`P8-NN` or `No defects found.`), update
+- [x] P8.6 Review the diff, classify and log defects (`P8-NN` or `No defects found.`), update
   the plan copies, and commit locally.
 
 ### Phase P9: OpenCode plugin mDNS resolver and server registration
@@ -480,6 +480,7 @@ OpenCode 2.6.7 facts confirmed during grilling:
 
 ## Notes
 
+- 2026-12-31: Phase P8 complete (P8.1-P8.6). Added the `core/mcp` scheduler notifier background thread that waits on the scheduler store wake generation with a bounded poll fallback, processes pending notifications oldest-first, acknowledges no-origin and malformed-origin notifications without events, builds harness-compatible bounded redacted `hue-scheduler`/`scheduled_job_terminal` frames for valid origins, publishes events only to active matching `session_id` streams before acknowledging, and stops cleanly before harness shutdown. Moved the harness notification frame builder into `hue_harness_core` as a shared `notification_frame` module with configurable `NotificationFrameLimits` so harness defaults stay unchanged and event frames fit event text/metadata/data bounds. Used the scheduler notification store as the replay source with notification IDs as event IDs and cursors, stable ordering, retained pending plus delivered replay, `active` `truncated: true` for pruned cursors, bounded replay queues, and no new state file; replay acknowledges pending notifications only after enqueueing and leaves the stream live after gap truncation. Added hermetic notifier tests with a temporary scheduler store and raw MCP event stream tests covering origin routing, no-origin/malformed acknowledgement, redaction, frame size bounds, cursor/pruned replay, duplicate event IDs, notifier wake/shutdown, concurrent store reads, and gap-truncated live delivery; documented the notifier, replay contract, and cursor semantics in `core/mcp/README.md`. Verification: `bazel build //core/mcp/... --jobs=1` passed (8 targets); `bazel test //core/mcp/... --jobs=1 --nocache_test_results --test_output=errors` passed 5/5; `bazel test //core/mcp:events_test //core/mcp:notifier_test --jobs=1 --nocache_test_results --test_output=errors` passed 2/2; `bazel test //core/harness:notifications_test //core/harness:host_test //core/harness:host_binary_test //core/harness:e2e_test --jobs=1 --nocache_test_results --test_output=errors` passed 4/4; `bazel test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 2/2. Review fixed two Medium defects (`P8-01` gap truncation terminating live event delivery and `P8-02` harness frame defaults exceeding event bounds); no open Critical or High defect; committed locally; Phase P9 may proceed.
 - 2026-12-31: Phase P7 complete (P7.1-P7.6). Advertised the MCP Events extension `io.modelcontextprotocol/events` in the server capabilities extension map and implemented `events/list` and `events/stream` through `rmcp` custom requests. Defined `hue.scheduled_job.finished` with push delivery, strict bounded `session_id` input schema, top-level `session_id`/`description` plus harness frame fields in the payload schema, and OpenCode-compatible active/event/heartbeat/terminated notifications keyed by the stream subscription id. Added an event hub with session filtering, multiple subscribers, bounded per-stream queues, subscriber cap, termination on overflow or hub shutdown, cancellation notification interception scoped to the JSON-RPC request key, and cleanup on client disconnect. Validated cursor/maxAgeMs requests without fake replay, documented the event contract in `core/mcp/README.md`, and added hermetic raw JSON-RPC `events_test` coverage plus an OpenCode-compatible fixture. Verification: `bazel build //core/mcp/... --jobs=1` passed (7 targets); `bazel test //core/mcp/... --jobs=1 --nocache_test_results --test_output=errors` passed 4/4; `bazel test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 2/2. Review fixed two Medium defects (`P7-01` payload shape mismatch and `P7-02` numeric/string request-id cancellation key collision); no open Critical or High defect; committed locally; Phase P8 may proceed.
 - 2026-12-31: Phase P6 complete (P6.1-P6.4). Added the `hue_mcp` advertiser abstraction backed by the pinned `mdns_sd` crate with a fixed service record (`_hue-lights-mcp._tcp.local.`, instance `Hue Lights MCP`, TXT `path=/mcp` and `v=1`) carrying only the bound loopback port. The server now advertises only after owner lock, bridge seed, SSE listener, scheduler worker, and loopback HTTP bind all succeed, fails startup and cleans up resources when registration fails, unregisters on graceful shutdown and drop with bounded daemon unregister/shutdown waits, and never includes the bridge address, application key, or certificate fingerprint in advertisement metadata. Added a hermetic fake-advertiser test suite covering startup ordering, exact identity/port/TXT, shutdown and drop unregistration, registration-failure cleanup, and skipped registration on HTTP bind, bridge seed, scheduler lock, and scheduler recovery failures; added `advertisement_test` with exact-record assertions and an opt-in live mDNS integration test gated by `HUE_MCP_LIVE_MDNS=1`; documented discovery in `core/mcp/README.md`. Verification: `bazel build //core/mcp/... --jobs=1` passed (6 targets); `bazel test //core/mcp/... --jobs=1 --nocache_test_results --test_output=errors` passed 3/3; `bazel test //core/mcp:advertisement_test --jobs=1 --nocache_test_results --test_output=errors --test_env=HUE_MCP_LIVE_MDNS=1 --test_timeout=60` passed 1/1; `bazel test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 2/2. Review found no defects; no open Critical or High defect; committed locally; Phase P7 may proceed.
 - 2026-12-31: Phase P5 complete (P5.1-P5.7). Added `core/mcp` crate `hue_mcp` and `hue-lights-mcp` binary with CLI/env parsing, loopback ephemeral HTTP bind, state/data path resolution, shared harness startup reuse, and fail-fast nonzero exits. Added the `rmcp` stateless Streamable HTTP MCP server at `/mcp` on protocol 2026-07-28 with tools capability, unchanged `hue_tools` tool definitions, `ToolExecutor` execution with harness JSON envelope, `isError` from `ToolOutcome::is_error()`, application-key redaction, no `structuredContent`, serialized tool execution, and bounded graceful shutdown. Captured `_meta["ai.opencode/sessionID"]` per tool call, added harness `ToolExecutor::execute_json_with_job_origin` with an origin-decorating `HueBackend` wrapper so `hue_set_at` stamps valid origins while malformed or absent values are ignored, and kept session IDs out of tool results and logs. Added a source-only `httpdate` pin for the `hyper` server feature and `rt-multi-thread` to the shared `tokio` pin; updated `third_party/README.md`. Added hermetic raw JSON-RPC/MCP and mock-bridge tests plus CLI/binary tests covering CLI/env validation, startup success and fail-fast nonzero exits, ephemeral loopback bind, tool-list equality, outcome envelopes/`isError`/redaction/no `structuredContent`, absent and malformed session IDs, origin stamping, and SIGTERM graceful shutdown. Verification: `bazel build //core/mcp/... --jobs=1` passed (5 targets); `bazel test //core/mcp/... --jobs=1 --nocache_test_results --test_output=errors` passed 2/2; `bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test --jobs=1 --nocache_test_results --test_output=errors` passed 130/130; `bazel test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 2/2. Review fixed four Low defects (`P5-01` to `P5-04`); no open Critical or High defect; committed locally; Phase P6 may proceed.

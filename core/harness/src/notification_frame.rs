@@ -1,38 +1,85 @@
 use hue_scheduler::SchedulerNotification;
 use serde_json::{Map, Value, json};
 
-pub(crate) const FRAME_SOURCE: &str = "hue-scheduler";
-pub(crate) const FRAME_KIND: &str = "scheduled_job_terminal";
+pub const NOTIFICATION_FRAME_SOURCE: &str = "hue-scheduler";
+pub const NOTIFICATION_FRAME_KIND: &str = "scheduled_job_terminal";
+pub const HARNESS_MAX_FRAME_BYTES: usize = 65_536;
+pub const HARNESS_MAX_TEXT_BYTES: usize = 32_768;
+pub const HARNESS_MAX_METADATA_BYTES: usize = 16_384;
 
-const MAX_FRAME_BYTES: usize = 65_536;
-const MAX_TEXT_BYTES: usize = 32_768;
-const MAX_METADATA_BYTES: usize = 16_384;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotificationFrameLimits {
+    max_frame_bytes: usize,
+    max_text_bytes: usize,
+    max_metadata_bytes: usize,
+}
 
-pub(crate) fn build_frame(
+impl NotificationFrameLimits {
+    pub const fn new(
+        max_frame_bytes: usize,
+        max_text_bytes: usize,
+        max_metadata_bytes: usize,
+    ) -> Self {
+        Self {
+            max_frame_bytes,
+            max_text_bytes,
+            max_metadata_bytes,
+        }
+    }
+
+    pub const fn max_frame_bytes(self) -> usize {
+        self.max_frame_bytes
+    }
+
+    pub const fn max_text_bytes(self) -> usize {
+        self.max_text_bytes
+    }
+
+    pub const fn max_metadata_bytes(self) -> usize {
+        self.max_metadata_bytes
+    }
+}
+
+pub const DEFAULT_NOTIFICATION_FRAME_LIMITS: NotificationFrameLimits =
+    NotificationFrameLimits::new(
+        HARNESS_MAX_FRAME_BYTES,
+        HARNESS_MAX_TEXT_BYTES,
+        HARNESS_MAX_METADATA_BYTES,
+    );
+
+pub fn build_notification_frame(
     notification: &SchedulerNotification,
     secrets: &[&str],
+) -> Result<String, String> {
+    build_notification_frame_with_limits(notification, secrets, DEFAULT_NOTIFICATION_FRAME_LIMITS)
+}
+
+pub fn build_notification_frame_with_limits(
+    notification: &SchedulerNotification,
+    secrets: &[&str],
+    limits: NotificationFrameLimits,
 ) -> Result<String, String> {
     let ordered: Vec<&str> = ordered_secrets(secrets);
     let mut metadata = match redact_value(&ordered, Value::Object(notification.metadata().clone())) {
         Value::Object(map) => map,
         _ => Map::new(),
     };
-    fit_metadata(&ordered, &mut metadata)?;
+    fit_metadata(&ordered, &mut metadata, limits.max_metadata_bytes())?;
     let mut text = truncate_utf8(
         &redact_text(&ordered, notification.text()),
-        MAX_TEXT_BYTES,
+        limits.max_text_bytes(),
     );
     loop {
         let frame_value = json!({
             "id": notification.notification_id(),
-            "source": FRAME_SOURCE,
-            "kind": FRAME_KIND,
+            "source": NOTIFICATION_FRAME_SOURCE,
+            "kind": NOTIFICATION_FRAME_KIND,
             "text": text,
             "metadata": Value::Object(metadata.clone()),
         });
         let frame = serde_json::to_string(&frame_value)
             .map_err(|error| format!("synthetic notification frame could not be encoded: {error}"))?;
-        if frame.len() <= MAX_FRAME_BYTES {
+        if frame.len() <= limits.max_frame_bytes() {
             return Ok(frame);
         }
         if text.len() <= 1 {
@@ -43,7 +90,7 @@ pub(crate) fn build_frame(
 }
 
 fn ordered_secrets<'a>(secrets: &'a [&'a str]) -> Vec<&'a str> {
-    let mut ordered: Vec<&str> = secrets
+    let mut ordered: Vec<&'a str> = secrets
         .iter()
         .copied()
         .filter(|secret| !secret.is_empty())
@@ -81,8 +128,12 @@ fn redact_value(ordered: &[&str], value: Value) -> Value {
     }
 }
 
-fn fit_metadata(ordered: &[&str], metadata: &mut Map<String, Value>) -> Result<(), String> {
-    if metadata_fits(metadata) {
+fn fit_metadata(
+    ordered: &[&str],
+    metadata: &mut Map<String, Value>,
+    max_metadata_bytes: usize,
+) -> Result<(), String> {
+    if metadata_fits(metadata, max_metadata_bytes) {
         return Ok(());
     }
     for key in [
@@ -93,7 +144,7 @@ fn fit_metadata(ordered: &[&str], metadata: &mut Map<String, Value>) -> Result<(
         "skipped_light_ids",
         "drifted_light_ids",
     ] {
-        while !metadata_fits(metadata) {
+        while !metadata_fits(metadata, max_metadata_bytes) {
             let items = match metadata.get(key) {
                 Some(Value::Array(items)) => items.clone(),
                 _ => break,
@@ -106,7 +157,7 @@ fn fit_metadata(ordered: &[&str], metadata: &mut Map<String, Value>) -> Result<(
             metadata.insert(key.to_owned(), Value::Array(trimmed));
             metadata.insert(format!("{key}_truncated"), json!(true));
         }
-        if metadata_fits(metadata) {
+        if metadata_fits(metadata, max_metadata_bytes) {
             return Ok(());
         }
     }
@@ -135,7 +186,7 @@ fn fit_metadata(ordered: &[&str], metadata: &mut Map<String, Value>) -> Result<(
     }
     minimal.insert("truncated".to_owned(), json!(true));
     *metadata = minimal;
-    if metadata_fits(metadata) {
+    if metadata_fits(metadata, max_metadata_bytes) {
         return Ok(());
     }
     let mut bare = Map::new();
@@ -154,15 +205,15 @@ fn fit_metadata(ordered: &[&str], metadata: &mut Map<String, Value>) -> Result<(
     }
     bare.insert("truncated".to_owned(), json!(true));
     *metadata = bare;
-    if metadata_fits(metadata) {
+    if metadata_fits(metadata, max_metadata_bytes) {
         return Ok(());
     }
     Err("synthetic notification metadata exceeds size limit".to_owned())
 }
 
-fn metadata_fits(metadata: &Map<String, Value>) -> bool {
+fn metadata_fits(metadata: &Map<String, Value>, max_metadata_bytes: usize) -> bool {
     serde_json::to_string(metadata)
-        .map(|text| text.len() <= MAX_METADATA_BYTES)
+        .map(|text| text.len() <= max_metadata_bytes)
         .unwrap_or(false)
 }
 
@@ -220,14 +271,14 @@ mod tests {
                 "nested": {"key": "app-key"},
             }),
         );
-        let frame = build_frame(&item, &["secret-token", "app-key"]).expect("frame");
+        let frame = build_notification_frame(&item, &["secret-token", "app-key"]).expect("frame");
         let value = parse_frame(&frame);
         let text = value["text"].as_str().expect("text");
         assert!(text.contains("[REDACTED]"), "{text}");
         assert!(!text.contains("secret-token"), "{text}");
         assert!(!text.contains("app-key"), "{text}");
-        assert_eq!(value["source"], json!(FRAME_SOURCE));
-        assert_eq!(value["kind"], json!(FRAME_KIND));
+        assert_eq!(value["source"], json!(NOTIFICATION_FRAME_SOURCE));
+        assert_eq!(value["kind"], json!(NOTIFICATION_FRAME_KIND));
         assert_eq!(value["id"], json!("notification-job-1"));
         assert_eq!(
             value["metadata"]["completed_at"],
@@ -250,8 +301,8 @@ mod tests {
                 "padding": padding,
             }),
         );
-        let frame = build_frame(&item, &["s"]).expect("frame");
-        assert!(frame.len() <= MAX_FRAME_BYTES, "{}", frame.len());
+        let frame = build_notification_frame(&item, &["s"]).expect("frame");
+        assert!(frame.len() <= HARNESS_MAX_FRAME_BYTES, "{}", frame.len());
         let value = parse_frame(&frame);
         assert_eq!(
             value["metadata"]["completed_at"],
@@ -268,8 +319,8 @@ mod tests {
             &text,
             json!({"completed_at": "2026-12-29T06:58:54.000Z"}),
         );
-        let frame = build_frame(&item, &[]).expect("frame");
-        assert!(frame.len() <= MAX_FRAME_BYTES, "{}", frame.len());
+        let frame = build_notification_frame(&item, &[]).expect("frame");
+        assert!(frame.len() <= HARNESS_MAX_FRAME_BYTES, "{}", frame.len());
         let value = parse_frame(&frame);
         assert!(
             value["text"]

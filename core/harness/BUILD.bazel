@@ -22,6 +22,7 @@ rust_library(
         "src/harness.rs",
         "src/lib.rs",
         "src/listener.rs",
+        "src/notification_frame.rs",
         "src/notification_inbox.rs",
         "src/origin_backend.rs",
         "src/reducer.rs",
@@ -137,9 +138,9 @@ rust_test(
 
 rust_test(
     name = "notifications_test",
-    srcs = ["src/host/notifications.rs"],
+    srcs = ["src/notification_frame.rs"],
     crate_name = "notifications_test",
-    crate_root = "src/host/notifications.rs",
+    crate_root = "src/notification_frame.rs",
     edition = "2024",
     deps = [
         "//core/scheduler:scheduler",
@@ -153,7 +154,6 @@ rust_library(
         "src/host/args.rs",
         "src/host/ffi.rs",
         "src/host/mod.rs",
-        "src/host/notifications.rs",
         "src/host/output.rs",
         "src/host/snapshot.rs",
         "src/host/state_path.rs",
