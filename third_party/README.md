@@ -30,14 +30,14 @@ layout:
   generate a `rust_library` target. Features and `--check-cfg` flags mirror the
   crate's Cargo metadata so no build script runs.
 
-The shared `serde` feature set enables `derive` and `serde_derive`; the pinned
+The shared `serde` feature set enables `derive`, `rc`, and `serde_derive`; the pinned
 proc-macro stack is `serde_derive`, `proc_macro2`, `quote`, `syn`, and
 `unicode_ident`. `serde_derive` uses the crate `version` attribute so
 `CARGO_PKG_VERSION_PATCH` matches the `__private<patch>` module names produced
 by the `serde`, `serde_core`, and `serde_json` overlays.
 
 The HTTP, async, and compression closure pins `tokio` with `rt`, `net`, `time`,
-`sync`, and `io-util` (no `macros`) and `reqwest` with `default-features = false`
+`sync`, `io-util`, and `macros`, and `reqwest` with `default-features = false`
 plus `http2`, `gzip`, `brotli`, and `deflate`. Its transitive crates include
 `bytes`, `pin-project-lite`, `futures-*`, `mio`, `socket2`, `http`, `hyper`,
 `hyper-util`, `http-body`, `http-body-util`, `httparse`, `h2`, `tower`,
@@ -63,12 +63,23 @@ auth, reqwest, chrono, or skill-digest optional crates are activated. Its schema
 proc-macro support closure pins `pastey`, `schemars`, `schemars_derive`, `dyn_clone`,
 `ref_cast`, `ref_cast_impl`, `serde_derive_internals`, `thiserror`, `thiserror_impl`,
 `unicode_general_category`, and the `rmcp_macros` parsing stack (`darling`, `darling_core`,
-`darling_macro`, `ident_case`, `strsim`). `serde_path_to_error` is not pinned because the
-`client` feature is not enabled. The shared `base64` pin is updated for the
-`server-side-http` feature, and the shared `syn` pin enables `full` and `extra-traits` for
-`rmcp_macros` and `darling_core`. `ref_cast`, `thiserror`, and `unicode_general_category`
-replace their build-script source generation with committed patches or overlays; no build
-script runs for this closure.
+`darling_macro`, `ident_case`, `strsim`). Its runtime closure adds `async-trait`, the
+`futures` stack (`futures`, `futures_channel`, `futures_core`, `futures_executor`,
+`futures_io`, `futures_macro`, `futures_sink`, `futures_task`, `futures_util`),
+`sse-stream`, `tokio-stream`, `jiff`, `rand`, `chacha20`, `rand_core`, and `uuid` with its
+`v4` random feature. A second `getrandom` pin supplies the `sys_rng` backend used by `rand`
+and `uuid`; its build script only sets an optional memory-sanitizer cfg and is not run, and
+`chacha20`'s x86-only CPU feature dependency is not pinned for this aarch64-only repository.
+`serde_path_to_error` is not pinned because the `client` feature is not enabled. The shared
+`base64` pin is updated for the `server-side-http` feature, the shared `syn` pin enables
+`full`, `extra-traits`, and `visit-mut` for the macro crates, the shared `indexmap` pin
+enables `serde` with `serde_core`, the shared `serde` and `serde_core` pins enable `rc`,
+the shared `tokio` pin enables `macros` with `tokio_macros`, the shared `tracing` pin
+enables `attributes` with `tracing_attributes`, the shared `futures_util` pin enables its
+async, channel, I/O, sink, and memory-search features, and the shared `futures_channel` and
+`futures_task` pins enable their sink support. `ref_cast`,
+`thiserror`, and `unicode_general_category` replace their build-script source generation
+with committed patches or overlays; no build script runs for this closure.
 
 The TLS closure pins `rustls`, `hyper-rustls`, `tokio-rustls`, `rustls-pki-types`,
 `rustls-webpki`, `ring`, `untrusted`, `zeroize`, `subtle`, `getrandom`,

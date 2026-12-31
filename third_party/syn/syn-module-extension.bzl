@@ -73,6 +73,7 @@ rust_library(
         "parsing",
         "printing",
         "proc-macro",
+        "visit-mut",
     ],
     crate_name = "syn",
     crate_root = "src/lib.rs",

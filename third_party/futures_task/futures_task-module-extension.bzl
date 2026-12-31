@@ -65,7 +65,11 @@ package(default_visibility = ["//visibility:public"])
 rust_library(
     name = "futures_task",
     srcs = glob(["src/**/*.rs"]),
-    crate_features = ["alloc"],
+    crate_features = [
+        "alloc",
+        "default",
+        "std",
+    ],
     crate_name = "futures_task",
     crate_root = "src/lib.rs",
     edition = "2018",

@@ -70,6 +70,7 @@ rust_library(
         "default",
         "io-util",
         "libc",
+        "macros",
         "net",
         "rt",
         "socket2",
@@ -101,6 +102,7 @@ rust_library(
         "@mio//:mio",
         "@pin_project_lite//:pin_project_lite",
         "@socket2//:socket2",
+        "@tokio_macros//:tokio_macros",
     ],
 )
 """ % (version,)
