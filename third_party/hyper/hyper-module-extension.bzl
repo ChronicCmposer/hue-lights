@@ -65,7 +65,7 @@ package(default_visibility = ["//visibility:public"])
 rust_library(
     name = "hyper",
     srcs = glob(["src/**/*.rs"]),
-    crate_features = ["client", "default", "http1", "http2"],
+    crate_features = ["client", "default", "http1", "http2", "server"],
     crate_name = "hyper",
     crate_root = "src/lib.rs",
     edition = "2021",
@@ -86,6 +86,7 @@ rust_library(
         "@h2//:h2",
         "@http//:http",
         "@http_body//:http_body",
+        "@httpdate//:httpdate",
         "@httparse//:httparse",
         "@itoa//:itoa",
         "@pin_project_lite//:pin_project_lite",

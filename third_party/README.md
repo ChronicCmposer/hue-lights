@@ -36,10 +36,11 @@ proc-macro stack is `serde_derive`, `proc_macro2`, `quote`, `syn`, and
 `CARGO_PKG_VERSION_PATCH` matches the `__private<patch>` module names produced
 by the `serde`, `serde_core`, and `serde_json` overlays.
 
-The HTTP, async, and compression closure pins `tokio` with `rt`, `net`, `time`,
-`sync`, `io-util`, and `macros`, and `reqwest` with `default-features = false`
+The HTTP, async, and compression closure pins `tokio` with `rt`, `rt-multi-thread`, `net`, `time`,
+`sync`, `io-util`, and `macros`; the shared `hyper` pin enables its `server` feature with a
+source-only `httpdate` pin, and `reqwest` with `default-features = false`
 plus `http2`, `gzip`, `brotli`, and `deflate`. Its transitive crates include
-`bytes`, `pin-project-lite`, `futures-*`, `mio`, `socket2`, `http`, `hyper`,
+`bytes`, `pin-project-lite`, `futures-*`, `mio`, `socket2`, `http`, `httpdate`, `hyper`,
 `hyper-util`, `http-body`, `http-body-util`, `httparse`, `h2`, `tower`,
 `tower-http`, `tower-service`, `tower-layer`, `flate2`, `miniz_oxide`,
 `simd-adler32`, `adler2`, `crc32fast`, `brotli`, `brotli-decompressor`,

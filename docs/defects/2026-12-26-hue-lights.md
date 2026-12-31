@@ -1036,3 +1036,39 @@ Checked: Phase P3 diff in `/root/dev/hue-lights` (`third_party/{async_trait,chac
 ## Phase P4 — scheduler origin metadata and notification provenance — 2026-12-31
 
 No defects found. Checked the Phase P4 diff in `/root/dev/hue-lights` (`core/scheduler/src/{model,control,engine}.rs`, `core/scheduler/tests/scheduler_test.rs`, `core/scheduler/README.md`, `core/tools/tests/mutation_tools_test.rs`, `core/harness/tests/backend_test.rs`, both plan copies, and both defect logs) against the scheduler origin contract, code-review guidance, and repository rules: `ScheduledJobOrigin` is optional and serde-defaulted with absent values omitted so old stores load and harness jobs stay origin-free; session IDs are bounded non-empty strings with control-character rejection that never echoes rejected values; origin validation runs before host work on create and during store validation; creation exposes `with_origin` and `with_origin_session_id` seams without changing tool schemas; terminal notification metadata includes optional bounded `origin_session_id` and preserves the existing metadata cap, retention, and ordering; compact and detail job views and `hue_list_scheduled` output omit origin; tests cover old-store loading, round-trip, rejection bounds, notification metadata presence and absence, harness compatibility, and unchanged tool output; sources are comment-free, changed files keep owner:group `999:992` and mode `0660`, and documentation adds no dependency, crate, or tool version numbers. Verification: `bazel build //core/scheduler/... //core/harness/... //core/tools/... --jobs=1` passed; `bazel test //core/scheduler/... //core/tools:read_tools_test //core/tools:mutation_tools_test //core/harness:backend_test //core/harness:store_test --jobs=1 --nocache_test_results --test_output=errors` passed 5/5; `bazel test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 2/2. No open Critical or High defect.
+
+## Phase P5 — core/mcp crate and MCP server runtime — 2026-12-31
+
+### P5-01
+- Severity: Low
+- Category: Third-party pin closure / HTTP server dependency
+- Status: fixed
+- Evidence: Enabling the `hyper` `server` feature for `core/mcp` failed compilation with `error[E0432]: unresolved import httpdate` in `src/common/date.rs`.
+- Description: The pinned `hyper` server feature requires the optional `httpdate` crate, which had no source-only pin in the repository.
+- Resolution or next step: Added `third_party/httpdate/` with a source-only pin and module extension, wired it into `MODULE.bazel`, added `@httpdate//:httpdate` to the generated `hyper` BUILD dependencies, and documented it in `third_party/README.md`. The third-party verification suite passed 130/130.
+
+### P5-02
+- Severity: Low
+- Category: Server runtime / request progress
+- Status: fixed
+- Evidence: Initial `core/mcp:mcp_test` runs timed out reading HTTP responses because the accept loop never progressed under the single-thread current-thread runtime once `Server::start` returned from `block_on`.
+- Description: The MCP HTTP accept loop must run on a runtime with active worker threads while the harness and signal wait loop run on the startup thread.
+- Resolution or next step: Switched `Server::start` to a multi-thread Tokio runtime with two worker threads, enabled the shared `tokio` pin's `rt-multi-thread` feature, and retained bounded runtime shutdown. The MCP tests pass.
+
+### P5-03
+- Severity: Low
+- Category: MCP test client / required protocol headers
+- Status: fixed
+- Evidence: The raw JSON-RPC test client received HTTP 400 `{"code":-32020,"message":"missing required Mcp-Method header"}`.
+- Description: Protocol 2026-07-28 stateless requests require the SEP-2243 `Mcp-Method` header and `tools/call` requests also require `Mcp-Name`; the test client omitted them.
+- Resolution or next step: Updated the raw test client to send matching headers derived from the JSON-RPC body. The MCP tests pass.
+
+### P5-04
+- Severity: Low
+- Category: Harness execution path / metrics and origin decoration
+- Status: fixed
+- Evidence: The first redaction/tool-metrics test found no `hue_list_lights` record in `tool-metrics.jsonl` because `core/mcp` called `hue_tools::execute_tool` directly instead of the harness `ToolExecutor`.
+- Description: Direct tool execution bypassed the harness metrics logger, and origin-decorating the backend only inside `core/mcp` duplicated backend forwarding outside the shared harness path.
+- Resolution or next step: Moved the origin-decorating `HueBackend` wrapper into `core/harness` and added `ToolExecutor::execute_json_with_job_origin`, which logs metrics through the existing executor path; `core/mcp` now calls the harness tool executor and serializes tool execution with a bounded single-permit gate to protect shared metrics state. The MCP tests cover metrics logging, redaction, and origin stamping.
+
+Checked: Phase P5 diff in `/root/dev/hue-lights` (`core/mcp/`, `core/harness/src/origin_backend.rs`, `core/harness/src/tool_metrics.rs`, `core/harness/src/lib.rs`, `core/harness/BUILD.bazel`, `third_party/httpdate/`, `third_party/hyper/hyper-module-extension.bzl`, `third_party/tokio/tokio-module-extension.bzl`, `third_party/README.md`, `MODULE.bazel`, both plan copies, and both defect logs) against the loaded code-philosophy, concurrency-philosophy, api-contracts-philosophy, code-review, and repository rules: the standalone binary depends on `hue_harness_core` without `libharness`; CLI/env parsing resolves `--bridge`, `HUE_BRIDGE_HOST`, then SSDP and fails fast nonzero on invalid arguments, missing/invalid trust values, path resolution errors, and loopback bind failures; the server binds `127.0.0.1` ephemeral port, serves only `/mcp`, advertises MCP 2026-07-28 tools capability, returns unchanged `hue_tools` definitions, runs tool calls through `ToolExecutor`, emits one harness JSON text block with `isError` and no `structuredContent`, redacts the application key in tool results and state logs, and keeps session IDs out of tool results and logs while stamping valid `_meta["ai.opencode/sessionID"]` origins on `hue_set_at` jobs; tool execution is serialized and shutdown bounds connection draining, accept joining, harness shutdown, and runtime shutdown; tests use committed TLS fixtures, loopback mocks, raw HTTP, and cleanup temp directories; new `httpdate` is a source-only pin with matching archive SHA-256 and Bazel-native download, hyper/tokio feature changes keep existing closures building, all changed files are comment-free with owner:group `999:992`, directories `0770`, files `0660`, synchronized plan copies (`phase: 5`), and clean `git diff --check`. Verification: `bazel build //core/mcp/... --jobs=1` passed (5 targets); `bazel test //core/mcp/... --jobs=1 --nocache_test_results --test_output=errors` passed 2/2; `bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test --jobs=1 --nocache_test_results --test_output=errors` passed 130/130; `bazel test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 2/2. No open Critical or High defect.

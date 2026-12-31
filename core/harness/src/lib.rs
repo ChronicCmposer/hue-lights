@@ -4,6 +4,7 @@ mod effects;
 mod harness;
 mod listener;
 mod notification_inbox;
+mod origin_backend;
 mod reducer;
 mod scheduler_host;
 mod scheduler_worker;

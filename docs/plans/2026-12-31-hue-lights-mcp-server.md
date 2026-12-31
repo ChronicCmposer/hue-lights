@@ -1,6 +1,6 @@
 ---
 status: planned
-phase: 4
+phase: 5
 updated: 2026-12-31
 ---
 
@@ -236,38 +236,38 @@ OpenCode 2.6.7 facts confirmed during grilling:
 
 ### Phase P5: core/mcp crate and MCP server runtime
 
-- [ ] P5.1 Create `core/mcp/` with package/crate `hue_mcp` and binary `hue-lights-mcp`
+- [x] P5.1 Create `core/mcp/` with package/crate `hue_mcp` and binary `hue-lights-mcp`
   (`//core/mcp:...` targets), depending on `hue_harness_core`/the shared harness core library,
   `hue_tools`, `hue_scheduler`, `hue_libhue`, `rmcp`, and the other required pinned crates. Do
   not depend on `libharness` or link the harness binary. Add `core/mcp/README.md` describing the
   standalone server and state layout.
-- [ ] P5.2 Implement the minimal CLI and environment surface: `--bridge <host[:port]>`,
+- [x] P5.2 Implement the minimal CLI and environment surface: `--bridge <host[:port]>`,
   `--port <u16>` default `0`, `--state-dir`, `--help`, `--version`; required
   `HUE_BRIDGE_CERT_SHA256` and `HUE_APPLICATION_KEY`; optional `HUE_BRIDGE_HOST` and XDG state/
   data roots. Resolve bridge address in the order `--bridge`, `HUE_BRIDGE_HOST`, then SSDP.
   Reuse the shared harness core startup path for owner lock, state log, bridge seed, SSE
   listener, scheduler worker, and loopback HTTP bind; fail fast nonzero on any startup error and
   do not advertise mDNS yet.
-- [ ] P5.3 Implement the `rmcp` Streamable HTTP MCP server at `/mcp` using the minimal pinned
+- [x] P5.3 Implement the `rmcp` Streamable HTTP MCP server at `/mcp` using the minimal pinned
   feature set and protocol 2026-07-28. Advertise the tools capability and delegate `tools/list`
   to the existing `core/tools` definitions without changing names, descriptions, or schemas.
   Delegate `tools/call` through the shared `execute_tool` path, returning one `text` content item
   with the harness JSON envelope, MCP `isError` from `ToolOutcome::is_error()`, and application
   key redaction; do not emit `structuredContent`.
-- [ ] P5.4 Capture `_meta["ai.opencode/sessionID"]` from each tool call's request context. Wrap
+- [x] P5.4 Capture `_meta["ai.opencode/sessionID"]` from each tool call's request context. Wrap
   or decorate the shared backend so scheduled-job creation stamps this optional origin session
   ID on the scheduler request while leaving all other tools and tool schemas unchanged. Ignore
   malformed/absent session IDs and never expose raw session metadata in tool results or logs.
   Handle graceful shutdown and bounded request/task cleanup.
-- [ ] P5.5 Add hermetic tests using a raw loopback JSON-RPC/MCP client and mock bridge fixtures:
+- [x] P5.5 Add hermetic tests using a raw loopback JSON-RPC/MCP client and mock bridge fixtures:
   CLI/env validation, startup success and fail-fast nonzero exits, loopback ephemeral bind, tool
   list equality with `core/tools`, `tools/call` outcome envelopes/`isError`/redaction, absent
   session ID behavior, and session origin stamping on schedule creation. Keep tests
   comment-free, owned `999:992`/`0660`.
-- [ ] P5.6 Verify:
+- [x] P5.6 Verify:
   `bazel build //core/mcp/... --jobs=1` and the new `core/mcp` test targets with
   `--jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P5.7 Review the diff, classify and log defects (`P5-NN` or `No defects found.`), update
+- [x] P5.7 Review the diff, classify and log defects (`P5-NN` or `No defects found.`), update
   the plan copies, and commit locally.
 
 ### Phase P6: mDNS service advertisement
@@ -480,6 +480,7 @@ OpenCode 2.6.7 facts confirmed during grilling:
 
 ## Notes
 
+- 2026-12-31: Phase P5 complete (P5.1-P5.7). Added `core/mcp` crate `hue_mcp` and `hue-lights-mcp` binary with CLI/env parsing, loopback ephemeral HTTP bind, state/data path resolution, shared harness startup reuse, and fail-fast nonzero exits. Added the `rmcp` stateless Streamable HTTP MCP server at `/mcp` on protocol 2026-07-28 with tools capability, unchanged `hue_tools` tool definitions, `ToolExecutor` execution with harness JSON envelope, `isError` from `ToolOutcome::is_error()`, application-key redaction, no `structuredContent`, serialized tool execution, and bounded graceful shutdown. Captured `_meta["ai.opencode/sessionID"]` per tool call, added harness `ToolExecutor::execute_json_with_job_origin` with an origin-decorating `HueBackend` wrapper so `hue_set_at` stamps valid origins while malformed or absent values are ignored, and kept session IDs out of tool results and logs. Added a source-only `httpdate` pin for the `hyper` server feature and `rt-multi-thread` to the shared `tokio` pin; updated `third_party/README.md`. Added hermetic raw JSON-RPC/MCP and mock-bridge tests plus CLI/binary tests covering CLI/env validation, startup success and fail-fast nonzero exits, ephemeral loopback bind, tool-list equality, outcome envelopes/`isError`/redaction/no `structuredContent`, absent and malformed session IDs, origin stamping, and SIGTERM graceful shutdown. Verification: `bazel build //core/mcp/... --jobs=1` passed (5 targets); `bazel test //core/mcp/... --jobs=1 --nocache_test_results --test_output=errors` passed 2/2; `bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test --jobs=1 --nocache_test_results --test_output=errors` passed 130/130; `bazel test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 2/2. Review fixed four Low defects (`P5-01` to `P5-04`); no open Critical or High defect; committed locally; Phase P6 may proceed.
 - 2026-12-31: Phase P1 complete (P1.1-P1.4). Added source-only per-crate pins for `mdns_sd`, `fastrand`, `flume`, `if_addrs`, `socket_pktinfo`, and `spin` under `third_party/`; wired their extensions into `MODULE.bazel`; documented the mDNS pin closure in `third_party/README.md`. Verification: `bazel build @mdns_sd//:mdns_sd @fastrand//:fastrand @flume//:flume @if_addrs//:if_addrs @socket_pktinfo//:socket_pktinfo @spin//:spin --jobs=1` passed (6 targets); `bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test --jobs=1 --nocache_test_results --test_output=errors` passed 96/96. Review found no defects; no open Critical or High defect; committed locally; Phase P2 may proceed.
 - 2026-12-31: Phase P2 complete (P2.1-P2.4). Added source-only per-crate pins for `rmcp`, `rmcp_macros`, and the schema/proc-macro support closure (`pastey`, `schemars`, `schemars_derive`, `dyn_clone`, `ref_cast`, `ref_cast_impl`, `serde_derive_internals`, `thiserror`, `thiserror_impl`, `unicode_general_category`, `darling`, `darling_core`, `darling_macro`, `ident_case`, `strsim`); `serde_path_to_error` stays unpinned because the client feature is disabled. Updated the shared `base64` pin for the server-side-http feature and the shared `syn` pin features for the macro crates. Rendered the `rmcp` BUILD target with the minimal server feature set plus the implicit `base64` and `uuid` features and full feature check-cfg values. Wired all new extensions into `MODULE.bazel`, added verifier inputs for the committed patches and overlays, and documented the closure in `third_party/README.md`. Verification: `bazel build @rmcp_macros//:rmcp_macros @schemars//:schemars @thiserror//:thiserror @pastey//:pastey @schemars_derive//:schemars_derive @dyn_clone//:dyn_clone @ref_cast//:ref_cast @ref_cast_impl//:ref_cast_impl @serde_derive_internals//:serde_derive_internals @thiserror_impl//:thiserror_impl @unicode_general_category//:unicode_general_category @darling//:darling @darling_core//:darling_core @darling_macro//:darling_macro @ident_case//:ident_case @strsim//:strsim @base64//:base64 --jobs=1` passed (17 targets); `bazel query @rmcp//:rmcp` passed; `bazel build @reqwest//:reqwest @hyper_util//:hyper_util --jobs=1` passed; `bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test --jobs=1 --nocache_test_results --test_output=errors` passed 113/113. Review fixed one Low verifier-input defect (`P2-01`); no open Critical or High defect; committed locally; Phase P3 may proceed.
 - 2026-12-31: Phase P3 complete (P3.1-P3.4). Added source-only per-crate pins for `async_trait`, `chacha20`, `futures`, `futures_executor`, `futures_io`, `futures_macro`, `getrandom_04`, `jiff`, `jiff_core`, `rand`, `rand_core`, `sse_stream`, `tokio_macros`, `tokio_stream`, `tracing_attributes`, and `uuid`; updated shared pin features for `futures_channel`, `futures_task`, `futures_util`, `indexmap`, `serde`, `serde_core`, `syn`, `tokio`, `tracing`, and `rmcp` dependencies; wired their module extensions into `MODULE.bazel` and documented the runtime closure in `third_party/README.md` without version numbers. Verification: `bazel build @rmcp//:rmcp @mdns_sd//:mdns_sd --jobs=1` passed; `bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test --jobs=1 --nocache_test_results --test_output=errors` passed 129/129; `bazel run //tools:verify --jobs=1` passed 167/167 after a serial rerun of two timing-sensitive harness tests (logged as P3-01, deferred). Review found no open Critical or High defect; committed locally; Phase P4 may proceed.
