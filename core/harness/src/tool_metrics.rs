@@ -5,9 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use hue_scheduler::ScheduledJobOrigin;
 use hue_tools::{HueBackend, ToolOutcome};
 use serde::Serialize;
 
+use crate::origin_backend::OriginBackend;
 use crate::state_log::Clock;
 
 const KNOWN_TOOLS: [&str; 11] = [
@@ -372,9 +374,31 @@ impl ToolExecutor {
     }
 
     pub fn execute_json(&self, tool: &str, arguments_json: &str) -> ToolOutcome {
+        self.execute_json_with_backend(self.backend.clone(), tool, arguments_json)
+    }
+
+    pub fn execute_json_with_job_origin(
+        &self,
+        tool: &str,
+        arguments_json: &str,
+        origin: Option<ScheduledJobOrigin>,
+    ) -> ToolOutcome {
+        let backend: Arc<dyn HueBackend> = match origin {
+            Some(origin) => Arc::new(OriginBackend::new(self.backend.clone(), Some(origin))),
+            None => self.backend.clone(),
+        };
+        self.execute_json_with_backend(backend, tool, arguments_json)
+    }
+
+    fn execute_json_with_backend(
+        &self,
+        backend: Arc<dyn HueBackend>,
+        tool: &str,
+        arguments_json: &str,
+    ) -> ToolOutcome {
         let started_at = self.clock.now();
         self.metrics.begin(started_at);
-        let outcome = hue_tools::execute_tool_json(self.backend.as_ref(), tool, arguments_json);
+        let outcome = hue_tools::execute_tool_json(backend.as_ref(), tool, arguments_json);
         let ended_at = self.clock.now();
         let record = self
             .metrics

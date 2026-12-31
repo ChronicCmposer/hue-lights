@@ -1,0 +1,107 @@
+load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+load("//rules:build_info.bzl", "build_info")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["README.md"])
+
+build_info(
+    name = "build_info_rs",
+    out = "build_info.rs",
+    mode = "rust",
+)
+
+rust_library(
+    name = "hue_mcp",
+    srcs = [
+        "src/args.rs",
+        "src/lib.rs",
+        "src/server.rs",
+        "src/state_path.rs",
+    ],
+    compile_data = [":build_info_rs"],
+    crate_name = "hue_mcp",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    rustc_env = {
+        "MCP_BUILD_INFO_RS": "$(execpath :build_info_rs)",
+    },
+    rustc_flags = [
+        "-Clink-arg=-Wl,--allow-multiple-definition",
+    ],
+    deps = [
+        "//core/harness:hue_harness_core",
+        "//core/libhue:libhue",
+        "//core/scheduler:scheduler",
+        "//core/tools:tools",
+        "//third_party/bytes:bytes",
+        "//third_party/http:http",
+        "//third_party/http_body_util:http_body_util",
+        "//third_party/hyper:hyper",
+        "//third_party/hyper_util:hyper_util",
+        "//third_party/libc:libc",
+        "//third_party/rmcp:rmcp",
+        "//third_party/serde_json:serde_json",
+        "//third_party/tokio:tokio",
+        "//third_party/tokio_util:tokio_util",
+        "//third_party/tower_service:tower_service",
+    ],
+)
+
+rust_binary(
+    name = "hue-lights-mcp",
+    srcs = ["src/main.rs"],
+    crate_name = "hue_lights_mcp",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    rustc_flags = [
+        "-Cstrip=symbols",
+        "-Clink-arg=-Wl,--allow-multiple-definition",
+    ],
+    deps = [":hue_mcp"],
+)
+
+rust_test(
+    name = "mcp_test",
+    srcs = ["tests/mcp_test.rs"],
+    compile_data = [
+        "tests/fixtures/tls/ca-cert.der",
+        "tests/fixtures/tls/localhost-cert.der",
+        "tests/fixtures/tls/localhost-key.pkcs8.der",
+    ],
+    crate_name = "mcp_test",
+    crate_root = "tests/mcp_test.rs",
+    data = [":hue-lights-mcp"],
+    edition = "2024",
+    env = {
+        "MCP_BIN": "$(rootpath :hue-lights-mcp)",
+    },
+    deps = [
+        ":hue_mcp",
+        "//core/scheduler:scheduler",
+        "//core/tools:tools",
+        "//third_party/libc:libc",
+        "//third_party/ring:ring",
+        "//third_party/rustls:rustls",
+        "//third_party/serde_json:serde_json",
+        "//third_party/tokio:tokio",
+        "//third_party/tokio_rustls:tokio_rustls",
+    ],
+)
+
+rust_test(
+    name = "cli_test",
+    srcs = ["tests/cli_test.rs"],
+    crate_name = "cli_test",
+    data = [":hue-lights-mcp"],
+    env = {
+        "MCP_BIN": "$(rootpath :hue-lights-mcp)",
+    },
+    crate_root = "tests/cli_test.rs",
+    edition = "2024",
+    deps = [
+        ":hue_mcp",
+    ],
+)

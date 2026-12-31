@@ -73,6 +73,7 @@ rust_library(
         "macros",
         "net",
         "rt",
+        "rt-multi-thread",
         "socket2",
         "sync",
         "time",

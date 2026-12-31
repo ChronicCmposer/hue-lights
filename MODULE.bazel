@@ -238,6 +238,10 @@ http = use_extension("//third_party/http:http-module-extension.bzl", "http")
 http.archive(name = "http")
 use_repo(http, "http")
 
+httpdate = use_extension("//third_party/httpdate:httpdate-module-extension.bzl", "httpdate")
+httpdate.archive(name = "httpdate")
+use_repo(httpdate, "httpdate")
+
 http_body = use_extension("//third_party/http_body:http_body-module-extension.bzl", "http_body")
 http_body.archive(name = "http_body")
 use_repo(http_body, "http_body")

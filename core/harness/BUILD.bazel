@@ -23,6 +23,7 @@ rust_library(
         "src/lib.rs",
         "src/listener.rs",
         "src/notification_inbox.rs",
+        "src/origin_backend.rs",
         "src/reducer.rs",
         "src/scheduler_host.rs",
         "src/scheduler_worker.rs",
