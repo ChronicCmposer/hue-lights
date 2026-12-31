@@ -20,6 +20,7 @@ rust_library(
         "src/args.rs",
         "src/events.rs",
         "src/lib.rs",
+        "src/notifier.rs",
         "src/server.rs",
         "src/state_path.rs",
     ],
@@ -136,10 +137,25 @@ rust_test(
     edition = "2024",
     deps = [
         ":hue_mcp",
+        "//core/scheduler:scheduler",
         "//third_party/ring:ring",
         "//third_party/rustls:rustls",
         "//third_party/serde_json:serde_json",
         "//third_party/tokio:tokio",
         "//third_party/tokio_rustls:tokio_rustls",
+    ],
+)
+
+rust_test(
+    name = "notifier_test",
+    srcs = ["tests/notifier_test.rs"],
+    crate_name = "notifier_test",
+    crate_root = "tests/notifier_test.rs",
+    edition = "2024",
+    deps = [
+        ":hue_mcp",
+        "//core/scheduler:scheduler",
+        "//third_party/serde_json:serde_json",
+        "//third_party/tokio:tokio",
     ],
 )

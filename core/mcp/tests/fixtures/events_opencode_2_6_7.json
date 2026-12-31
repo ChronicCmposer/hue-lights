@@ -52,7 +52,7 @@
     "active": {
       "method": "notifications/events/active",
       "params": {
-        "cursor": "e1-0000",
+        "cursor": null,
         "truncated": false,
         "heartbeatMs": 30000,
         "_meta": {

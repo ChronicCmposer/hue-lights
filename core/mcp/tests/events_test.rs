@@ -14,6 +14,7 @@ use hue_mcp::{
         request_key_from_request_id, terminated_params,
     },
 };
+use hue_scheduler::{SCHEDULER_SCHEMA_VERSION, SchedulerData, SchedulerStore, format_utc_ms};
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::{Map, Value, json};
@@ -456,6 +457,74 @@ fn stream_body(id: u64, session_id: &str) -> Value {
             "_meta": metadata(Some(session_id))
         }
     })
+}
+
+fn stream_body_with_cursor(id: u64, session_id: &str, cursor: Option<&str>) -> Value {
+    let mut body = stream_body(id, session_id);
+    if let Some(cursor) = cursor {
+        body["params"]["cursor"] = json!(cursor);
+    }
+    body
+}
+
+fn scheduler_store_for(temp: &TempDir) -> SchedulerStore {
+    SchedulerStore::new(temp.path().join("scheduler.json"))
+}
+
+fn notification_value(
+    id: &str,
+    session_id: Option<&str>,
+    text: &str,
+    created_at_ms: u64,
+    delivered: bool,
+) -> Value {
+    let mut metadata = Map::new();
+    metadata.insert("job_id".to_owned(), json!("job-1"));
+    if let Some(session_id) = session_id {
+        metadata.insert("origin_session_id".to_owned(), json!(session_id));
+    }
+    let mut value = json!({
+        "notification_id": id,
+        "job_id": "job-1",
+        "status": "fired",
+        "created_at_ms": created_at_ms,
+        "text": text,
+        "metadata": Value::Object(metadata),
+    });
+    if delivered {
+        value["delivered_at_ms"] = json!(created_at_ms);
+    }
+    value
+}
+
+fn seed_notifications(temp: &TempDir, notifications: Vec<Value>) {
+    let data: SchedulerData = serde_json::from_value(json!({
+        "schema_version": SCHEDULER_SCHEMA_VERSION,
+        "next_job_sequence": 1,
+        "jobs": [],
+        "notifications": notifications,
+    }))
+    .expect("scheduler data");
+    scheduler_store_for(temp)
+        .save(&data)
+        .expect("save scheduler store");
+}
+
+fn wait_for_notification_delivered(store: &SchedulerStore, id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let data = store.load().expect("load scheduler store");
+        let delivered = data
+            .notifications()
+            .iter()
+            .find(|notification| notification.notification_id() == id)
+            .is_some_and(|notification| notification.is_delivered());
+        if delivered {
+            return;
+        }
+        assert!(Instant::now() < deadline, "notification {id} was not delivered");
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn sample_record(session_id: &str, cursor: &str, event_id: &str) -> EventRecord {
@@ -934,4 +1003,176 @@ fn events_stream_disconnect_drops_only_its_subscription() {
     let cancelled = second.expect_message();
     assert_eq!(cancelled["error"]["code"], json!(-32800), "{cancelled}");
     wait_for_subscribers(&server.events(), 0);
+}
+
+#[test]
+fn events_stream_replays_notifications_after_cursor() {
+    let temp = TempDir::new("events-replay");
+    let base = 1_800_000_000_000;
+    seed_notifications(
+        &temp,
+        vec![
+            notification_value("notification-job-a1", Some("session-a"), "first", base, true),
+            notification_value("notification-job-a2", Some("session-a"), "second", base + 1_000, true),
+            notification_value("notification-job-b1", Some("session-b"), "other", base + 2_000, true),
+        ],
+    );
+    let bridge = MockBridge::start();
+    let server = TestServer::start(&temp, &bridge);
+    let mut stream = SseClient::open(
+        server.address(),
+        &stream_body_with_cursor(51, "session-a", Some("notification-job-a1")),
+    );
+    let active = stream.expect_message();
+    assert_eq!(active["method"], json!("notifications/events/active"));
+    assert_eq!(active["params"]["truncated"], json!(false));
+    assert_eq!(active["params"]["cursor"], json!("notification-job-a2"));
+    let event = stream.expect_message();
+    assert_eq!(event["method"], json!("notifications/events/event"));
+    assert_eq!(event["params"]["eventId"], json!("notification-job-a2"));
+    assert_eq!(event["params"]["cursor"], json!("notification-job-a2"));
+    assert_eq!(event["params"]["timestamp"], json!(format_utc_ms(base + 1_000)));
+    let data = &event["params"]["data"];
+    assert_eq!(data["id"], json!("notification-job-a2"));
+    assert_eq!(data["source"], json!("hue-scheduler"));
+    assert_eq!(data["kind"], json!("scheduled_job_terminal"));
+    assert_eq!(data["text"], json!("second"));
+    assert_eq!(data["session_id"], json!("session-a"));
+    assert_eq!(data["metadata"]["origin_session_id"], json!("session-a"));
+    assert_eq!(data["description"], json!("second"));
+    assert_eq!(
+        post_notification_status(
+            server.address(),
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": {"requestId": 51}
+            })
+        ),
+        202
+    );
+    let cancelled = stream.expect_message();
+    assert_eq!(cancelled["error"]["code"], json!(-32800), "{cancelled}");
+    wait_for_subscribers(&server.events(), 0);
+}
+
+#[test]
+fn events_stream_reports_pruned_cursor_as_truncated() {
+    let temp = TempDir::new("events-pruned");
+    let base = 1_800_000_000_000;
+    seed_notifications(
+        &temp,
+        vec![notification_value(
+            "notification-job-p1",
+            Some("session-a"),
+            "retained",
+            base,
+            true,
+        )],
+    );
+    let bridge = MockBridge::start();
+    let server = TestServer::start(&temp, &bridge);
+    let mut stream = SseClient::open(
+        server.address(),
+        &stream_body_with_cursor(52, "session-a", Some("notification-job-pruned")),
+    );
+    let active = stream.expect_message();
+    assert_eq!(active["method"], json!("notifications/events/active"));
+    assert_eq!(active["params"]["truncated"], json!(true));
+    assert_eq!(active["params"]["cursor"], json!("notification-job-p1"));
+    let event = stream.expect_message();
+    assert_eq!(event["params"]["eventId"], json!("notification-job-p1"));
+    assert_eq!(event["params"]["cursor"], json!("notification-job-p1"));
+    assert_eq!(event["params"]["data"]["id"], json!("notification-job-p1"));
+    assert_eq!(
+        post_notification_status(
+            server.address(),
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": {"requestId": 52}
+            })
+        ),
+        202
+    );
+    let cancelled = stream.expect_message();
+    assert_eq!(cancelled["error"]["code"], json!(-32800), "{cancelled}");
+    wait_for_subscribers(&server.events(), 0);
+}
+
+#[test]
+fn events_notifier_routes_matching_origin_and_acknowledges_no_origin() {
+    let temp = TempDir::new("events-notifier");
+    let bridge = MockBridge::start();
+    let server = TestServer::start(&temp, &bridge);
+    let mut first = SseClient::open(server.address(), &stream_body(61, "session-a"));
+    let mut second = SseClient::open(server.address(), &stream_body(62, "session-b"));
+    let first_active = first.expect_message();
+    let second_active = second.expect_message();
+    assert_eq!(first_active["method"], json!("notifications/events/active"));
+    assert_eq!(second_active["method"], json!("notifications/events/active"));
+    let store = scheduler_store_for(&temp);
+    seed_notifications(
+        &temp,
+        vec![
+            notification_value(
+                "notification-job-a",
+                Some("session-a"),
+                &format!("finished {APP_KEY}"),
+                100,
+                false,
+            ),
+            notification_value("notification-job-b", Some("session-b"), "finished b", 200, false),
+            notification_value("notification-job-none", None, "no origin", 300, false),
+        ],
+    );
+    wait_for_notification_delivered(&store, "notification-job-a");
+    wait_for_notification_delivered(&store, "notification-job-b");
+    wait_for_notification_delivered(&store, "notification-job-none");
+    let event_a = first.expect_message();
+    assert_eq!(event_a["method"], json!("notifications/events/event"));
+    assert_eq!(event_a["params"]["eventId"], json!("notification-job-a"));
+    assert_eq!(event_a["params"]["data"]["session_id"], json!("session-a"));
+    let text = event_a["params"]["data"]["text"].as_str().expect("text");
+    assert!(text.contains("[REDACTED]"), "{text}");
+    assert!(!text.contains(APP_KEY), "{text}");
+    let event_b = second.expect_message();
+    assert_eq!(event_b["params"]["eventId"], json!("notification-job-b"));
+    assert_eq!(event_b["params"]["data"]["session_id"], json!("session-b"));
+    first
+        .reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .expect("short timeout");
+    second
+        .reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .expect("short timeout");
+    assert!(first.next_message().is_none());
+    assert!(second.next_message().is_none());
+}
+
+#[test]
+fn events_hub_replay_truncation_keeps_stream_live() {
+    let hub = EventsHub::new();
+    let params = json!({
+        "name": "hue.scheduled_job.finished",
+        "arguments": {"session_id": "session-gap"}
+    });
+    let request = parse_events_stream_params(Some(&params)).expect("stream request");
+    let mut subscription = hub
+        .subscribe(request, "key-gap".to_owned())
+        .expect("subscribe");
+    let mut receiver = subscription.take_receiver().expect("receiver");
+    let first = sample_record("session-gap", "notification-job-1", "notification-job-1");
+    hub.replay(subscription.id(), true, std::slice::from_ref(&first));
+    assert_eq!(subscription.termination(), SubscriptionTermination::Live);
+    let live = sample_record("session-gap", "notification-job-2", "notification-job-2");
+    assert_eq!(hub.publish(live), 1);
+    let replayed = receiver.try_recv().expect("replayed event");
+    assert_eq!(replayed.event_id(), "notification-job-1");
+    let published = receiver.try_recv().expect("live event");
+    assert_eq!(published.event_id(), "notification-job-2");
+    assert_eq!(subscription.termination(), SubscriptionTermination::Live);
 }

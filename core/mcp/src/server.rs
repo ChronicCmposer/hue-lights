@@ -40,6 +40,7 @@ use tower_service::Service;
 
 use crate::advertisement::{Advertisement, Advertiser, MdnsAdvertiser, ServiceRecord};
 use crate::args::ServerOptions;
+use crate::notifier::{NotificationSource, Notifier};
 use crate::events::{
     EVENTS_ACTIVE_METHOD, EVENTS_EVENT_METHOD, EVENTS_EXTENSION, EVENTS_HEARTBEAT_METHOD,
     EVENTS_LIST_METHOD, EVENTS_STREAM_METHOD, EVENTS_TERMINATED_METHOD, EventSubscription,
@@ -66,6 +67,7 @@ struct McpHandler {
     version: String,
     tool_slots: Arc<Semaphore>,
     events: EventsHub,
+    source: NotificationSource,
     heartbeat_interval: Duration,
 }
 
@@ -74,6 +76,7 @@ impl McpHandler {
         executor: ToolExecutor,
         trust: BridgeTrustConfig,
         events: EventsHub,
+        source: NotificationSource,
         heartbeat_interval: Duration,
     ) -> Self {
         Self {
@@ -82,6 +85,7 @@ impl McpHandler {
             version: build_info::VERSION.to_owned(),
             tool_slots: Arc::new(Semaphore::new(1)),
             events,
+            source,
             heartbeat_interval,
         }
     }
@@ -164,13 +168,14 @@ impl ServerHandler for McpHandler {
         context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<CustomResult, ErrorData>> + Send + '_ {
         let events = self.events.clone();
+        let source = self.source.clone();
         let heartbeat = self.heartbeat_interval;
         async move {
             match request.method.as_str() {
                 EVENTS_LIST_METHOD => events.evaluate_events_list(request.params.as_ref()),
                 EVENTS_STREAM_METHOD => {
                     let request = parse_events_stream_params(request.params.as_ref())?;
-                    stream_events(events, request, context, heartbeat).await
+                    stream_events(events, source, request, context, heartbeat).await
                 }
                 _ => Err(ErrorData::new(
                     ErrorCode::METHOD_NOT_FOUND,
@@ -227,12 +232,15 @@ async fn send_event_notification(
 
 async fn stream_events(
     events: EventsHub,
+    source: NotificationSource,
     request: StreamRequest,
     context: RequestContext<RoleServer>,
     heartbeat: Duration,
 ) -> Result<CustomResult, ErrorData> {
     let subscription_id = context.id.clone().into_json_value();
     let request_key = request_key_from_request_id(&subscription_id);
+    let session_id = request.session_id().to_owned();
+    let requested_cursor = request.cursor().map(str::to_owned);
     let mut subscription: EventSubscription = events.subscribe(request, request_key).map_err(|_| {
         ErrorData::new(
             ErrorCode(-32024),
@@ -240,11 +248,50 @@ async fn stream_events(
             None,
         )
     })?;
+    let plan = {
+        let source = source.clone();
+        tokio::task::spawn_blocking(move || {
+            source.replay_plan(&session_id, requested_cursor.as_deref())
+        })
+        .await
+        .map_err(|error| {
+            ErrorData::internal_error(format!("event replay task failed: {error}"), None)
+        })?
+        .map_err(|error| {
+            ErrorData::internal_error(format!("event replay failed: {error}"), None)
+        })?
+    };
+    let cursor = plan.cursor().map(str::to_owned);
+    let truncated = plan.truncated();
+    events.replay(subscription.id(), truncated, plan.records());
+    let pending_ids = plan.pending_ids().to_vec();
+    if !pending_ids.is_empty()
+        && matches!(
+            subscription.termination(),
+            SubscriptionTermination::Live
+        )
+    {
+        let source = source.clone();
+        tokio::task::spawn_blocking(move || source.acknowledge(&pending_ids))
+            .await
+            .map_err(|error| {
+                ErrorData::internal_error(
+                    format!("event replay acknowledgement task failed: {error}"),
+                    None,
+                )
+            })?
+            .map_err(|error| {
+                ErrorData::internal_error(
+                    format!("event replay acknowledgement failed: {error}"),
+                    None,
+                )
+            })?;
+    }
     let interval = heartbeat_interval(heartbeat);
     let heartbeat_ms = interval.as_millis() as u64;
     let active = active_params(
-        Some(subscription.cursor()),
-        subscription.truncated(),
+        cursor.as_deref(),
+        truncated,
         heartbeat_ms,
         &subscription_id,
     );
@@ -255,7 +302,7 @@ async fn stream_events(
     let mut heartbeat_tick = tokio::time::interval(interval);
     heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     heartbeat_tick.tick().await;
-    let mut last_cursor = Some(subscription.cursor().to_owned());
+    let mut last_cursor = cursor;
     let cancel = subscription.cancel_token();
     loop {
         tokio::select! {
@@ -430,6 +477,7 @@ pub struct Server {
     harness: Option<Harness>,
     advertisement: Option<Box<dyn Advertisement>>,
     events: EventsHub,
+    notifier: Option<Notifier>,
 }
 
 impl Server {
@@ -511,13 +559,28 @@ impl Server {
                 redact_secret(&warning_secret, message)
             );
         });
+        let scheduler_store = SchedulerStore::new(paths.scheduler());
         let harness_options = HarnessOptions::new(endpoint, trust.clone())
             .with_logger(logger)
-            .with_scheduler_store(SchedulerStore::new(paths.scheduler()))
+            .with_scheduler_store(scheduler_store.clone())
             .with_tool_metrics(metrics_logger, warning);
         let harness = Harness::start(harness_options).map_err(|error| error.to_string())?;
         let events = EventsHub::new();
-        let handler = McpHandler::new(harness.tool_executor(), trust, events.clone(), heartbeat);
+        let source = NotificationSource::new(scheduler_store, vec![app_key.clone()]);
+        let notifier = match Notifier::start(source.clone(), events.clone()) {
+            Ok(notifier) => notifier,
+            Err(error) => {
+                let _ = harness.shutdown();
+                return Err(error);
+            }
+        };
+        let handler = McpHandler::new(
+            harness.tool_executor(),
+            trust,
+            events.clone(),
+            source,
+            heartbeat,
+        );
         let cancel = CancellationToken::new();
         let config = StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)
@@ -539,6 +602,7 @@ impl Server {
             harness: Some(harness),
             advertisement: None,
             events,
+            notifier: Some(notifier),
         };
         let record = ServiceRecord::new(address.port());
         match advertiser.advertise(&record) {
@@ -561,6 +625,7 @@ impl Server {
 
     pub fn shutdown(mut self) -> Result<(), String> {
         let advertisement_result = self.unregister_advertisement();
+        let notifier_result = self.stop_notifier();
         self.events.shutdown();
         self.stop_accept();
         let accept_result = self.join_accept();
@@ -573,10 +638,18 @@ impl Server {
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_timeout(Duration::from_secs(2));
         }
+        notifier_result?;
         advertisement_result?;
         accept_result?;
         harness_result?;
         Ok(())
+    }
+
+    fn stop_notifier(&mut self) -> Result<(), String> {
+        match self.notifier.take() {
+            Some(mut notifier) => notifier.shutdown(),
+            None => Ok(()),
+        }
     }
 
     fn unregister_advertisement(&mut self) -> Result<(), String> {
@@ -610,6 +683,7 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.unregister_advertisement();
+        let _ = self.stop_notifier();
         self.events.shutdown();
         self.stop_accept();
         if let Some(harness) = self.harness.take() {

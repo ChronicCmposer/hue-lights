@@ -33,7 +33,6 @@ pub const EVENT_CANCELLED_CODE: i32 = -32800;
 pub const EVENT_TERMINATED_CODE: i32 = -32603;
 
 struct EventStreamState {
-    cursor: String,
     session_id: String,
     request_key: String,
     sender: Option<mpsc::Sender<EventRecord>>,
@@ -49,7 +48,6 @@ pub struct EventsHub {
 }
 
 struct EventsHubInner {
-    event_id: AtomicU64,
     next_subscription: AtomicU64,
     subscribers: Mutex<HashMap<u64, EventStreamState>>,
 }
@@ -64,12 +62,10 @@ pub enum SubscriptionTermination {
 pub struct EventSubscription {
     id: u64,
     hub: EventsHub,
-    cursor: String,
     session_id: String,
     requested_cursor: Option<String>,
     requested_max_age_ms: Option<u64>,
     receiver: Option<mpsc::Receiver<EventRecord>>,
-    truncated: bool,
     cancel: CancellationToken,
 }
 
@@ -77,7 +73,6 @@ impl EventsHub {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(EventsHubInner {
-                event_id: AtomicU64::new(1),
                 next_subscription: AtomicU64::new(1),
                 subscribers: Mutex::new(HashMap::new()),
             }),
@@ -102,11 +97,9 @@ impl EventsHub {
             return Err(SubscribeError::TooManySubscribers);
         }
         let id = self.inner.next_subscription.fetch_add(1, Ordering::SeqCst);
-        let cursor = format!("e{}-0000", id);
         let (sender, receiver) = mpsc::channel(MAX_EVENTS_PER_SUBSCRIBER);
         let cancel = CancellationToken::new();
         let state = EventStreamState {
-            cursor: cursor.clone(),
             session_id: request.session_id.clone(),
             request_key,
             sender: Some(sender),
@@ -120,12 +113,10 @@ impl EventsHub {
         Ok(EventSubscription {
             id,
             hub: self.clone(),
-            cursor,
             session_id: request.session_id,
             requested_cursor: request.cursor,
             requested_max_age_ms: request.max_age_ms,
             receiver: Some(receiver),
-            truncated: false,
             cancel,
         })
     }
@@ -137,7 +128,6 @@ impl EventsHub {
             if state.session_id != record.session_id
                 || state.terminated
                 || state.cancelled
-                || state.truncated
             {
                 continue;
             }
@@ -147,26 +137,49 @@ impl EventsHub {
                 .map(|sender| sender.try_send(record.clone()).is_ok())
                 .unwrap_or(false);
             if sent {
-                state.cursor = record.cursor.clone();
                 delivered += 1;
             } else {
-                state.truncated = true;
-                state.terminated = true;
-                state.sender = None;
-                state.cancel.cancel();
+                overflow_stream(state);
             }
         }
         delivered
     }
 
+    pub fn replay(&self, id: u64, truncated: bool, records: &[EventRecord]) {
+        let mut subscribers = self.lock_subscribers();
+        let Some(state) = subscribers.get_mut(&id) else {
+            return;
+        };
+        if state.terminated || state.cancelled {
+            return;
+        }
+        state.truncated = state.truncated || truncated;
+        for record in records {
+            if record.session_id != state.session_id {
+                continue;
+            }
+            let sent = state
+                .sender
+                .as_ref()
+                .map(|sender| sender.try_send(record.clone()).is_ok())
+                .unwrap_or(false);
+            if !sent {
+                overflow_stream(state);
+                return;
+            }
+        }
+    }
+
+    pub fn active_for_session(&self, session_id: &str) -> bool {
+        self.lock_subscribers().values().any(|state| {
+            state.session_id == session_id && !state.terminated && !state.cancelled
+        })
+    }
+
     pub fn cancel_request(&self, request_key: &str) {
         let mut subscribers = self.lock_subscribers();
         for state in subscribers.values_mut() {
-            if state.request_key != request_key
-                || state.terminated
-                || state.cancelled
-                || state.truncated
-            {
+            if state.request_key != request_key || state.terminated || state.cancelled {
                 continue;
             }
             state.cancelled = true;
@@ -178,7 +191,7 @@ impl EventsHub {
     pub fn shutdown(&self) {
         let mut subscribers = self.lock_subscribers();
         for state in subscribers.values_mut() {
-            if state.terminated || state.cancelled || state.truncated {
+            if state.terminated || state.cancelled {
                 continue;
             }
             state.terminated = true;
@@ -198,16 +211,19 @@ impl EventsHub {
         ids
     }
 
-    pub fn next_event_id(&self) -> u64 {
-        self.inner.event_id.fetch_add(1, Ordering::SeqCst)
-    }
-
     fn lock_subscribers(&self) -> std::sync::MutexGuard<'_, HashMap<u64, EventStreamState>> {
         self.inner
             .subscribers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+fn overflow_stream(state: &mut EventStreamState) {
+    state.truncated = true;
+    state.terminated = true;
+    state.sender = None;
+    state.cancel.cancel();
 }
 
 impl Default for EventsHub {
@@ -219,10 +235,6 @@ impl Default for EventsHub {
 impl EventSubscription {
     pub fn id(&self) -> u64 {
         self.id
-    }
-
-    pub fn cursor(&self) -> &str {
-        &self.cursor
     }
 
     pub fn session_id(&self) -> &str {
@@ -237,10 +249,6 @@ impl EventSubscription {
         self.requested_max_age_ms
     }
 
-    pub fn truncated(&self) -> bool {
-        self.truncated
-    }
-
     pub fn cancel_token(&self) -> CancellationToken {
         self.cancel.clone()
     }
@@ -253,9 +261,7 @@ impl EventSubscription {
         let subscribers = self.hub.lock_subscribers();
         match subscribers.get(&self.id) {
             Some(state) if state.cancelled => SubscriptionTermination::Cancelled,
-            Some(state) if state.terminated || state.truncated => {
-                SubscriptionTermination::Terminated
-            }
+            Some(state) if state.terminated => SubscriptionTermination::Terminated,
             _ => SubscriptionTermination::Live,
         }
     }
