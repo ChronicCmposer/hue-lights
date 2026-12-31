@@ -5,8 +5,9 @@ use hue_scheduler::{
     Baseline, BridgeTime, BridgeTimeSource, CancelScheduledRequest, CancelScheduledResult,
     ControlError, CreateScheduledRequest, CreateScheduledResult, DriftTolerance, HostError,
     ListScheduledRequest, ListScheduledResult, OnDrift, ResolvedTarget, ResolvedTargets,
-    SchedulerControl, SchedulerStore, TargetResolver, TargetSpec, TrackedTransition,
-    TransitionTracker, Trigger, format_utc_ms,
+    ScheduledJobOrigin, SchedulerControl, SchedulerStore, TargetResolver, TargetSpec,
+    TargetWriteSpec, TrackedTransition, TransitionTracker, Trigger, TriggerSelection, WriteSpec,
+    format_utc_ms,
 };
 use hue_tools::{
     BRIDGE_INFO_TOOL, BrightnessAdjustment, CREATE_BEHAVIOR_INSTANCE_TOOL, CREATE_GROUP_TOOL,
@@ -4914,6 +4915,58 @@ fn hue_list_scheduled_returns_compact_and_detail_views() {
         calls.last(),
         Some(RecordedCall::ListScheduled { detail: true })
     ));
+}
+
+#[test]
+fn scheduled_tool_output_omits_job_origin_metadata() {
+    let backend = scheduler_backend(1_000_000);
+    let created_from_tool = assert_success(&execute_tool(
+        &backend,
+        HUE_SET_AT_TOOL,
+        &json!({
+            "targets": [visual_target("light-1")],
+            "delay_ms": 1000,
+            "request_id": "req-tool-create"
+        }),
+    ));
+    let tool_text = created_from_tool.to_string();
+    assert!(!tool_text.contains("origin"));
+    assert!(!tool_text.contains("session_id"));
+
+    let state = LightState::new()
+        .with_on(true)
+        .with_dimming(DimmingState::new(50.0).expect("dimming state"));
+    let write_spec = WriteSpec::new(vec![
+        TargetWriteSpec::new(TargetSpec::from_id("light-1", None).expect("target"), state)
+            .expect("target write"),
+    ])
+    .expect("write spec");
+    let request = CreateScheduledRequest::new(
+        "req-direct-create",
+        TriggerSelection::new().delay(2000),
+        write_spec,
+    )
+    .with_origin(ScheduledJobOrigin::new("ses_hidden_origin").expect("origin"));
+    let created = backend
+        .scheduler
+        .as_ref()
+        .expect("scheduler configured")
+        .create(request)
+        .expect("create with origin");
+    assert!(!serde_json::to_string(&created).expect("created json").contains("ses_hidden_origin"));
+
+    let compact = assert_success(&execute_tool(&backend, HUE_LIST_SCHEDULED_TOOL, &json!({})));
+    let detail = assert_success(&execute_tool(
+        &backend,
+        HUE_LIST_SCHEDULED_TOOL,
+        &json!({"detail": true}),
+    ));
+    for outcome in [compact, detail] {
+        let text = outcome.to_string();
+        assert!(!text.contains("origin"));
+        assert!(!text.contains("session_id"));
+        assert!(!text.contains("ses_hidden_origin"));
+    }
 }
 
 #[test]

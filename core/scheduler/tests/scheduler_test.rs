@@ -12,16 +12,18 @@ use hue_scheduler::{
     HostError, JobOptions, JobStatus, ListScheduledRequest, MAX_DRIFT_MIREK, MAX_JOB_DELAY_MS,
     MAX_NOTIFICATIONS, MAX_NOTIFICATION_METADATA_BYTES, MAX_OBSERVED_MAX_AGE_MS,
     MAX_PENDING_JOBS, MAX_PENDING_NOTIFICATIONS, MAX_SCHEDULER_FILE_BYTES, MAX_TERMINAL_JOBS,
-    MAX_WRITE_ATTEMPTS, NewJob, ObservedState, ObservedStateReader, ObservedStateRequest, OnDrift,
+    MAX_SESSION_ID_LEN, MAX_WRITE_ATTEMPTS, NewJob, ObservedState, ObservedStateReader,
+    ObservedStateRequest, OnDrift,
     RETRY_WINDOW_MS, ResolvedTarget, ResolvedTargets, SCHEDULER_STORE_FILE, ScheduledJob,
-    ScheduledJobView, ScheduledWriteExecutor, ScheduledWriteOutcome, ScheduledWriteRequest,
+    ScheduledJobOrigin, ScheduledJobView, ScheduledWriteExecutor, ScheduledWriteOutcome,
+    ScheduledWriteRequest,
     SchedulerClock, SchedulerControl, SchedulerData, SchedulerEngine, SchedulerError,
     SchedulerNotification, SchedulerSleeper, SchedulerStore, TargetKind, TargetResolver,
     TargetResult, TargetResultStatus, TargetSpec, TargetWriteSpec, TerminalResult,
     TerminalStatus, TrackedTransition, TransitionTracker, Trigger, TriggerSelection, WriteSpec,
     WriteVerification, format_utc_ms, notification_id_for_job, parse_utc_timestamp,
     scheduler_owner_lock_path, scheduler_store_lock_path, validate_duration_ms,
-    validate_identifier, validate_pending_capacity,
+    validate_identifier, validate_pending_capacity, validate_session_id,
 };
 use libhue::state::{DimmingState, DynamicsState};
 use libhue::{LightState, MAX_TRANSITION_DURATION_MS};
@@ -1101,6 +1103,162 @@ fn encoded_and_decoded_json_shapes_are_stable() {
         "unknown": true
     }));
     assert!(unknown_field.is_err());
+}
+
+#[test]
+fn origin_metadata_loads_old_stores_and_round_trips_new_jobs() {
+    let old_store = json!({
+        "schema_version": 1,
+        "next_job_sequence": 2,
+        "jobs": [{
+            "job_id": "job-000000000001",
+            "request_id": "req-old",
+            "created_at_ms": 1000,
+            "trigger": {"type": "delay", "delay_ms": 5000},
+            "write_spec": serde_json::to_value(write_spec("light-1")).expect("write spec json"),
+            "baseline": serde_json::to_value(baseline("light-1")).expect("baseline json"),
+            "on_drift": "abort",
+            "include_off": false,
+            "status": "pending"
+        }],
+        "notifications": []
+    });
+    let old_data: SchedulerData =
+        serde_json::from_value(old_store).expect("old store without origin loads");
+    old_data.validate().expect("old store validates");
+    assert!(old_data.jobs()[0].origin().is_none());
+    assert!(old_data.jobs()[0].origin_session_id().is_none());
+    let old_value = serde_json::to_value(&old_data).expect("old store json");
+    assert!(old_value["jobs"][0].get("origin").is_none());
+
+    let origin = ScheduledJobOrigin::new("ses_round_trip-1").expect("origin");
+    assert_eq!(origin.session_id(), "ses_round_trip-1");
+    let mut data = SchedulerData::new();
+    let job = created_job(
+        data.add_job(
+            1000,
+            new_job("req-origin", Trigger::Delay { delay_ms: 5000 })
+                .with_options(JobOptions::new().with_origin(origin.clone())),
+        )
+        .expect("job with origin"),
+    );
+    assert_eq!(job.origin(), Some(&origin));
+    assert_eq!(job.origin_session_id(), Some("ses_round_trip-1"));
+    let value = serde_json::to_value(&data).expect("data json");
+    assert_eq!(
+        value["jobs"][0]["origin"],
+        json!({"session_id": "ses_round_trip-1"})
+    );
+    let encoded = serde_json::to_string(&data).expect("encode data");
+    let decoded: SchedulerData = serde_json::from_str(&encoded).expect("decode data");
+    assert_eq!(decoded, data);
+    decoded.validate().expect("decoded data validates");
+    assert_eq!(decoded.jobs()[0].origin_session_id(), Some("ses_round_trip-1"));
+
+    let harness_job = created_job(
+        data.add_job(
+            2000,
+            new_job("req-harness", Trigger::Delay { delay_ms: 1000 }),
+        )
+        .expect("harness job"),
+    );
+    assert!(harness_job.origin().is_none());
+    let value = serde_json::to_value(&data).expect("data with harness job json");
+    assert!(value["jobs"][1].get("origin").is_none());
+}
+
+#[test]
+fn origin_session_id_validation_rejects_bounds_without_echoing() {
+    assert!(ScheduledJobOrigin::new("ses_abc-123").is_ok());
+    expect_validation(
+        ScheduledJobOrigin::new(""),
+        "origin session_id must not be empty",
+    );
+    let oversized = format!("ses_{}", "a".repeat(MAX_SESSION_ID_LEN));
+    let oversized_error = ScheduledJobOrigin::new(oversized.clone()).expect_err("oversized");
+    assert!(matches!(oversized_error, SchedulerError::Validation(_)));
+    let oversized_message = oversized_error.to_string();
+    assert!(oversized_message.contains("at most 128 bytes"));
+    assert!(!oversized_message.contains(&oversized));
+
+    for rejected in ["ses_marker\nvalue", "ses_marker\u{0}value", "ses_marker\u{7f}value"] {
+        let error = ScheduledJobOrigin::new(rejected).expect_err("control character");
+        let message = error.to_string();
+        assert!(
+            matches!(error, SchedulerError::Validation(_)),
+            "expected validation error"
+        );
+        assert!(message.contains("control characters"));
+        assert!(!message.contains("ses_marker"));
+        assert!(!message.contains("value"));
+        expect_validation(validate_session_id(rejected), "control characters");
+    }
+    assert!(validate_session_id("ses_ok").is_ok());
+
+    let invalid_origin: ScheduledJobOrigin =
+        serde_json::from_value(json!({"session_id": "ses_marker\nvalue"}))
+            .expect("decode invalid origin for request");
+    let path = store_path("origin_validation");
+    let store = SchedulerStore::new(&path);
+    let host = Arc::new(FakeHost::new(1_000));
+    let control = control_for(&store, &host);
+    let request = create_request(
+        "req-invalid",
+        TriggerSelection::new().delay(1000),
+    )
+    .with_origin(invalid_origin);
+    expect_control_validation(control.create(request), "control characters");
+    assert_eq!(host.resolve_calls(), 0);
+    assert_eq!(host.baseline_calls(), 0);
+    let direct = create_request("req-direct", TriggerSelection::new().delay(1000))
+        .with_origin_session_id("ses_marker\u{7f}value")
+        .expect_err("control character in session id");
+    match direct {
+        SchedulerError::Validation(message) => {
+            assert!(message.contains("control characters"));
+            assert!(!message.contains("ses_marker"));
+        }
+        other => panic!("expected validation error, got {other:?}"),
+    }
+}
+
+#[test]
+fn origin_metadata_is_hidden_from_control_views_and_persisted() {
+    let path = store_path("origin_control_views");
+    let store = SchedulerStore::new(&path);
+    let host = Arc::new(FakeHost::new(1_000));
+    let control = control_for(&store, &host);
+    let origin = ScheduledJobOrigin::new("ses_control_view").expect("origin");
+    let created = control
+        .create(
+            create_request("req-view", TriggerSelection::new().delay(1000))
+                .with_origin(origin),
+        )
+        .expect("create with origin");
+    let created_value = serde_json::to_value(&created).expect("created json");
+    assert!(!created_value.to_string().contains("ses_control_view"));
+    assert!(!created_value.to_string().contains("origin"));
+
+    let stored = store.load().expect("load store");
+    assert_eq!(
+        stored.jobs()[0].origin_session_id(),
+        Some("ses_control_view")
+    );
+    let compact = control
+        .list(ListScheduledRequest::new(false))
+        .expect("compact list");
+    let detail = control
+        .list(ListScheduledRequest::new(true))
+        .expect("detail list");
+    for value in [
+        serde_json::to_value(&compact).expect("compact json"),
+        serde_json::to_value(&detail).expect("detail json"),
+    ] {
+        let text = value.to_string();
+        assert!(!text.contains("ses_control_view"));
+        assert!(!text.contains("origin"));
+        assert!(!text.contains("session_id"));
+    }
 }
 
 #[test]
@@ -2516,6 +2674,7 @@ fn engine_fires_due_time_job_once_and_persists_results() {
     assert_eq!(metadata["attempts"], json!(1));
     assert_eq!(metadata["target_count"], json!(1));
     assert_eq!(metadata["targets_truncated"], json!(false));
+    assert!(metadata.get("origin_session_id").is_none());
     let targets = metadata["targets"].as_array().expect("metadata targets");
     assert_eq!(targets.len(), 1);
     assert_eq!(targets[0]["light_id"], json!("light-1"));
@@ -2698,6 +2857,52 @@ fn engine_drift_aborts_by_default_and_skips_writes() {
     );
     assert_eq!(metadata["bridge_time_zone"], json!("unknown"));
     assert_eq!(metadata["anchor"], Value::Null);
+}
+
+#[test]
+fn engine_notification_metadata_carries_origin_session_id() {
+    let path = store_path("engine_origin_notification");
+    let store = SchedulerStore::new(&path);
+    let now = 20_000;
+    let observed = observed_map(&[("light-1", engine_observed_value(40.0))]);
+    let baseline = baseline_from_observed(&observed);
+    let host = Arc::new(EngineFakeHost::new(now, observed));
+    let origin = ScheduledJobOrigin::new("ses_engine_origin").expect("origin");
+    let job = seed_engine_job(
+        &store,
+        now,
+        "req-origin-fire",
+        Trigger::Delay { delay_ms: 1_000 },
+        &["light-1"],
+        &baseline,
+        JobOptions::new()
+            .with_bridge_time_zone("Europe/Amsterdam")
+            .with_origin(origin),
+    );
+    let engine = engine_for(&store, &host);
+    host.set_now_ms(now + 1_000);
+    let report = engine
+        .run_due_job()
+        .expect("run origin job")
+        .expect("origin report");
+    assert_eq!(report.status(), TerminalStatus::Fired);
+    let data = store.load().expect("load notifications");
+    assert_eq!(data.notifications().len(), 1);
+    let notification = &data.notifications()[0];
+    assert_eq!(
+        notification.metadata()["origin_session_id"],
+        json!("ses_engine_origin")
+    );
+    assert_eq!(
+        notification.metadata()["job_id"],
+        json!(job.job_id())
+    );
+    assert!(
+        serde_json::to_string(notification.metadata())
+            .expect("metadata JSON")
+            .len()
+            <= MAX_NOTIFICATION_METADATA_BYTES
+    );
 }
 
 #[test]

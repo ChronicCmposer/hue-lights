@@ -1,6 +1,6 @@
 ---
 status: planned
-phase: 3
+phase: 4
 updated: 2026-12-31
 ---
 
@@ -212,26 +212,26 @@ OpenCode 2.6.7 facts confirmed during grilling:
 
 ### Phase P4: scheduler origin metadata and notification provenance
 
-- [ ] P4.1 Add an optional serializable origin type to `core/scheduler` (for example
+- [x] P4.1 Add an optional serializable origin type to `core/scheduler` (for example
   `ScheduledJobOrigin { session_id: String }`) on the persisted job/creation request models,
   with backward-compatible serde defaults so existing `scheduler.json` files load unchanged.
   Validate session IDs as bounded non-empty strings and reject oversized/control-character
   values without echoing rejected values. Keep origin serialization optional and omitted for
   harness jobs.
-- [ ] P4.2 Include the optional origin session ID in terminal scheduler notification metadata
+- [x] P4.2 Include the optional origin session ID in terminal scheduler notification metadata
   (or the notification record if that is the cleaner existing seam), using bounded/redacted
   handling. Do not add origin to the public `hue_list_scheduled` tool result or compact/detail
   output; ensure detail serialization explicitly omits it. Preserve scheduler retention and
   notification ordering/caps.
-- [ ] P4.3 Add hermetic tests for old-store loading without origin, new-job round-trip, origin
+- [x] P4.3 Add hermetic tests for old-store loading without origin, new-job round-trip, origin
   rejection bounds, notification metadata presence/absence, harness job compatibility, and
   unchanged `core/tools` scheduled-tool output. Add a small test seam/helper on the scheduler
   create request if the MCP backend decorator needs it; do not change tool schemas.
-- [ ] P4.4 Verify:
+- [x] P4.4 Verify:
   `bazel build //core/scheduler/... //core/harness/... //core/tools/... --jobs=1`,
   `bazel test //core/scheduler/... //core/tools:read_tools_test //core/tools:mutation_tools_test //core/harness:backend_test //core/harness:store_test --jobs=1 --nocache_test_results --test_output=errors`
   (adjust to the actual Bazel target names).
-- [ ] P4.5 Review the diff, classify and log defects (`P4-NN` or `No defects found.`), update
+- [x] P4.5 Review the diff, classify and log defects (`P4-NN` or `No defects found.`), update
   the plan copies, and commit locally.
 
 ### Phase P5: core/mcp crate and MCP server runtime
@@ -483,3 +483,4 @@ OpenCode 2.6.7 facts confirmed during grilling:
 - 2026-12-31: Phase P1 complete (P1.1-P1.4). Added source-only per-crate pins for `mdns_sd`, `fastrand`, `flume`, `if_addrs`, `socket_pktinfo`, and `spin` under `third_party/`; wired their extensions into `MODULE.bazel`; documented the mDNS pin closure in `third_party/README.md`. Verification: `bazel build @mdns_sd//:mdns_sd @fastrand//:fastrand @flume//:flume @if_addrs//:if_addrs @socket_pktinfo//:socket_pktinfo @spin//:spin --jobs=1` passed (6 targets); `bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test --jobs=1 --nocache_test_results --test_output=errors` passed 96/96. Review found no defects; no open Critical or High defect; committed locally; Phase P2 may proceed.
 - 2026-12-31: Phase P2 complete (P2.1-P2.4). Added source-only per-crate pins for `rmcp`, `rmcp_macros`, and the schema/proc-macro support closure (`pastey`, `schemars`, `schemars_derive`, `dyn_clone`, `ref_cast`, `ref_cast_impl`, `serde_derive_internals`, `thiserror`, `thiserror_impl`, `unicode_general_category`, `darling`, `darling_core`, `darling_macro`, `ident_case`, `strsim`); `serde_path_to_error` stays unpinned because the client feature is disabled. Updated the shared `base64` pin for the server-side-http feature and the shared `syn` pin features for the macro crates. Rendered the `rmcp` BUILD target with the minimal server feature set plus the implicit `base64` and `uuid` features and full feature check-cfg values. Wired all new extensions into `MODULE.bazel`, added verifier inputs for the committed patches and overlays, and documented the closure in `third_party/README.md`. Verification: `bazel build @rmcp_macros//:rmcp_macros @schemars//:schemars @thiserror//:thiserror @pastey//:pastey @schemars_derive//:schemars_derive @dyn_clone//:dyn_clone @ref_cast//:ref_cast @ref_cast_impl//:ref_cast_impl @serde_derive_internals//:serde_derive_internals @thiserror_impl//:thiserror_impl @unicode_general_category//:unicode_general_category @darling//:darling @darling_core//:darling_core @darling_macro//:darling_macro @ident_case//:ident_case @strsim//:strsim @base64//:base64 --jobs=1` passed (17 targets); `bazel query @rmcp//:rmcp` passed; `bazel build @reqwest//:reqwest @hyper_util//:hyper_util --jobs=1` passed; `bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test --jobs=1 --nocache_test_results --test_output=errors` passed 113/113. Review fixed one Low verifier-input defect (`P2-01`); no open Critical or High defect; committed locally; Phase P3 may proceed.
 - 2026-12-31: Phase P3 complete (P3.1-P3.4). Added source-only per-crate pins for `async_trait`, `chacha20`, `futures`, `futures_executor`, `futures_io`, `futures_macro`, `getrandom_04`, `jiff`, `jiff_core`, `rand`, `rand_core`, `sse_stream`, `tokio_macros`, `tokio_stream`, `tracing_attributes`, and `uuid`; updated shared pin features for `futures_channel`, `futures_task`, `futures_util`, `indexmap`, `serde`, `serde_core`, `syn`, `tokio`, `tracing`, and `rmcp` dependencies; wired their module extensions into `MODULE.bazel` and documented the runtime closure in `third_party/README.md` without version numbers. Verification: `bazel build @rmcp//:rmcp @mdns_sd//:mdns_sd --jobs=1` passed; `bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test --jobs=1 --nocache_test_results --test_output=errors` passed 129/129; `bazel run //tools:verify --jobs=1` passed 167/167 after a serial rerun of two timing-sensitive harness tests (logged as P3-01, deferred). Review found no open Critical or High defect; committed locally; Phase P4 may proceed.
+- 2026-12-31: Phase P4 complete (P4.1-P4.5). Added optional `ScheduledJobOrigin { session_id }` with `MAX_SESSION_ID_LEN` and non-echoing validation to the scheduler model, creation request, job options, and persisted jobs; old `scheduler.json` stores load unchanged and absent origins serialize omitted. Added `origin_session_id` to terminal notification metadata when present, bounded by metadata fitting and preserved in the minimal fallback; public compact and detail job views and `hue_list_scheduled` tool output omit origin. Added hermetic scheduler, tools, and harness tests for old-store loading, round-trip, rejection bounds, presence/absence in notification metadata, harness compatibility, and unchanged tool output. Verification: `bazel build //core/scheduler/... //core/harness/... //core/tools/... --jobs=1` passed (19 targets); `bazel test //core/scheduler/... //core/tools:read_tools_test //core/tools:mutation_tools_test //core/harness:backend_test //core/harness:store_test --jobs=1 --nocache_test_results --test_output=errors` passed 5/5; `bazel test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 2/2. Review found no defects; no open Critical or High defect; committed locally; Phase P5 may proceed.

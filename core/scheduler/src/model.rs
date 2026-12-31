@@ -18,6 +18,7 @@ pub const MAX_PENDING_NOTIFICATIONS: usize = 100;
 pub const MAX_JOB_DELAY_MS: u64 = 24 * 60 * 60 * 1000;
 pub const MAX_SCHEDULER_FILE_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_IDENTIFIER_LEN: usize = 128;
+pub const MAX_SESSION_ID_LEN: usize = 128;
 pub const MAX_NOTIFICATION_ID_LEN: usize = 160;
 pub const MAX_TARGET_NAME_LEN: usize = 128;
 pub const MAX_NOTIFICATION_TEXT_BYTES: usize = 16 * 1024;
@@ -106,6 +107,45 @@ pub fn validate_identifier(field: &str, value: &str) -> Result<(), SchedulerErro
         return Err(validation(format!("{field} contains invalid characters")));
     }
     Ok(())
+}
+
+pub fn validate_session_id(value: &str) -> Result<(), SchedulerError> {
+    if value.is_empty() {
+        return Err(validation("origin session_id must not be empty"));
+    }
+    if value.len() > MAX_SESSION_ID_LEN {
+        return Err(validation(format!(
+            "origin session_id must be at most {MAX_SESSION_ID_LEN} bytes"
+        )));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(validation("origin session_id contains control characters"));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduledJobOrigin {
+    session_id: String,
+}
+
+impl ScheduledJobOrigin {
+    pub fn new(session_id: impl Into<String>) -> Result<Self, SchedulerError> {
+        let origin = Self {
+            session_id: session_id.into(),
+        };
+        origin.validate()?;
+        Ok(origin)
+    }
+
+    pub fn validate(&self) -> Result<(), SchedulerError> {
+        validate_session_id(&self.session_id)
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
 }
 
 pub fn validate_bridge_time_zone(field: &str, value: &str) -> Result<(), SchedulerError> {
@@ -1042,6 +1082,7 @@ pub struct JobOptions {
     anchor_expected_state: Option<Baseline>,
     anchor_expected_end_at_ms: Option<u64>,
     bridge_time_zone: Option<String>,
+    origin: Option<ScheduledJobOrigin>,
 }
 
 impl Default for JobOptions {
@@ -1053,6 +1094,7 @@ impl Default for JobOptions {
             anchor_expected_state: None,
             anchor_expected_end_at_ms: None,
             bridge_time_zone: None,
+            origin: None,
         }
     }
 }
@@ -1092,6 +1134,11 @@ impl JobOptions {
         self
     }
 
+    pub fn with_origin(mut self, origin: ScheduledJobOrigin) -> Self {
+        self.origin = Some(origin);
+        self
+    }
+
     pub fn validate(&self) -> Result<(), SchedulerError> {
         if let Some(tolerance) = &self.drift_tolerance {
             tolerance.validate()?;
@@ -1101,6 +1148,9 @@ impl JobOptions {
         }
         if let Some(bridge_time_zone) = &self.bridge_time_zone {
             validate_bridge_time_zone("bridge_time_zone", bridge_time_zone)?;
+        }
+        if let Some(origin) = &self.origin {
+            origin.validate()?;
         }
         Ok(())
     }
@@ -1123,6 +1173,10 @@ impl JobOptions {
 
     pub fn anchor_expected_end_at_ms(&self) -> Option<u64> {
         self.anchor_expected_end_at_ms
+    }
+
+    pub fn origin(&self) -> Option<&ScheduledJobOrigin> {
+        self.origin.as_ref()
     }
 }
 
@@ -1196,6 +1250,8 @@ pub struct ScheduledJob {
     anchor_expected_end_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bridge_time_zone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<ScheduledJobOrigin>,
     status: JobStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     terminal: Option<TerminalResult>,
@@ -1218,6 +1274,9 @@ impl ScheduledJob {
         )?;
         if let Some(bridge_time_zone) = &self.bridge_time_zone {
             validate_bridge_time_zone("bridge_time_zone", bridge_time_zone)?;
+        }
+        if let Some(origin) = &self.origin {
+            origin.validate()?;
         }
         match (&self.status, &self.terminal) {
             (JobStatus::Terminal(status), Some(result)) => {
@@ -1284,6 +1343,14 @@ impl ScheduledJob {
 
     pub fn bridge_time_zone(&self) -> Option<&str> {
         self.bridge_time_zone.as_deref()
+    }
+
+    pub fn origin(&self) -> Option<&ScheduledJobOrigin> {
+        self.origin.as_ref()
+    }
+
+    pub fn origin_session_id(&self) -> Option<&str> {
+        self.origin.as_ref().map(ScheduledJobOrigin::session_id)
     }
 
     pub fn status(&self) -> JobStatus {
@@ -1762,6 +1829,7 @@ impl SchedulerData {
             anchor_expected_state: new_job.options.anchor_expected_state,
             anchor_expected_end_at_ms: new_job.options.anchor_expected_end_at_ms,
             bridge_time_zone: new_job.options.bridge_time_zone,
+            origin: new_job.options.origin,
             status: JobStatus::Pending,
             terminal: None,
         };

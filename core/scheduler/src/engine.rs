@@ -1013,6 +1013,9 @@ fn notification_payload(job: &ScheduledJob, terminal: &TerminalResult) -> (Strin
         json!(diagnostics_truncated),
     );
     metadata.insert("result_ref".to_owned(), result_ref);
+    if let Some(session_id) = job.origin_session_id() {
+        metadata.insert("origin_session_id".to_owned(), json!(session_id));
+    }
     fit_notification_metadata(&mut metadata);
     (text, metadata)
 }
@@ -1118,6 +1121,7 @@ fn fit_notification_metadata(metadata: &mut Map<String, Value>) {
         "result_ref",
         "trigger",
         "anchor",
+        "origin_session_id",
     ] {
         if let Some(value) = metadata.get(key) {
             minimal.insert(key.to_owned(), compact_value(value, 256));

@@ -12,8 +12,8 @@ use crate::host::{
 };
 use crate::model::{
     Baseline, DriftTolerance, JobOptions, JobStatus, NewJob, OnDrift, ScheduledJob,
-    SchedulerData, SchedulerError, TargetSpec, TerminalResult, TerminalStatus, Trigger,
-    TriggerSelection, WriteSpec, validate_identifier,
+    ScheduledJobOrigin, SchedulerData, SchedulerError, TargetSpec, TerminalResult,
+    TerminalStatus, Trigger, TriggerSelection, WriteSpec, validate_identifier,
 };
 use crate::store::SchedulerStore;
 use crate::time::format_utc_ms;
@@ -74,6 +74,7 @@ pub struct CreateScheduledRequest {
     on_drift: OnDrift,
     include_off: bool,
     drift_tolerance: Option<DriftTolerance>,
+    origin: Option<ScheduledJobOrigin>,
 }
 
 impl CreateScheduledRequest {
@@ -89,6 +90,7 @@ impl CreateScheduledRequest {
             on_drift: OnDrift::Abort,
             include_off: false,
             drift_tolerance: None,
+            origin: None,
         }
     }
 
@@ -105,6 +107,19 @@ impl CreateScheduledRequest {
     pub fn with_drift_tolerance(mut self, drift_tolerance: DriftTolerance) -> Self {
         self.drift_tolerance = Some(drift_tolerance);
         self
+    }
+
+    pub fn with_origin(mut self, origin: ScheduledJobOrigin) -> Self {
+        self.origin = Some(origin);
+        self
+    }
+
+    pub fn with_origin_session_id(
+        mut self,
+        session_id: impl Into<String>,
+    ) -> Result<Self, SchedulerError> {
+        self.origin = Some(ScheduledJobOrigin::new(session_id)?);
+        Ok(self)
     }
 
     pub fn request_id(&self) -> &str {
@@ -129,6 +144,10 @@ impl CreateScheduledRequest {
 
     pub fn drift_tolerance(&self) -> Option<&DriftTolerance> {
         self.drift_tolerance.as_ref()
+    }
+
+    pub fn origin(&self) -> Option<&ScheduledJobOrigin> {
+        self.origin.as_ref()
     }
 }
 
@@ -484,11 +503,15 @@ impl SchedulerControl {
             on_drift,
             include_off,
             drift_tolerance,
+            origin,
         } = request;
         let trigger = trigger.into_trigger().map_err(map_scheduler_error)?;
         write_spec.validate().map_err(map_scheduler_error)?;
         if let Some(tolerance) = &drift_tolerance {
             tolerance.validate().map_err(map_scheduler_error)?;
+        }
+        if let Some(origin) = &origin {
+            origin.validate().map_err(map_scheduler_error)?;
         }
         let bridge = self.bridge_time.bridge_time().map_err(ControlError::Host)?;
         let now_ms = bridge.now_ms();
@@ -545,6 +568,9 @@ impl SchedulerControl {
             .with_bridge_time_zone(bridge.time_zone());
         if let Some(tolerance) = drift_tolerance {
             options = options.with_drift_tolerance(tolerance);
+        }
+        if let Some(origin) = origin {
+            options = options.with_origin(origin);
         }
         if let Trigger::AfterTransitionOf { lights } = &trigger {
             let mut expected_lights = BTreeMap::new();
