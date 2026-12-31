@@ -9,7 +9,13 @@ import {
   automationCreateRequest,
 } from "./automation.ts";
 import { MCP_PROTOCOL, SERVER_NAME } from "./index.ts";
-import { INSTANCE_NAME, SERVICE_TYPE } from "./resolver.ts";
+import {
+  EXPECTED_PATH,
+  EXPECTED_TXT,
+  EXPECTED_VERSION,
+  INSTANCE_NAME,
+  SERVICE_TYPE,
+} from "./discovery.ts";
 
 const SESSION_ID = "ses_e2e_contract_session";
 
@@ -130,6 +136,9 @@ test("plugin discovery identity and protocol match the server contract", () => {
   const fixture = loadFixture();
   assert.equal(SERVICE_TYPE, "_hue-lights-mcp._tcp.local.");
   assert.equal(INSTANCE_NAME, "Hue Lights MCP");
+  assert.equal(EXPECTED_PATH, "/mcp");
+  assert.equal(EXPECTED_VERSION, "1");
+  assert.deepEqual(EXPECTED_TXT, { path: "/mcp", v: "1" });
   assert.equal(SERVER_NAME, "hue-lights");
   assert.equal(MCP_PROTOCOL, "2026-07-28");
   assert.equal(fixture.event_type.name, SCHEDULED_JOB_EVENT);

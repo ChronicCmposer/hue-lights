@@ -5,16 +5,13 @@ import {
   type AutomationService,
 } from "./automation.ts";
 import {
-  DEFAULT_REFRESH_INTERVAL_MS,
-  DEFAULT_RETRY_DELAY_MS,
-  ServiceDiscovery,
-  type DiscoveryScheduler,
+  createHueLightsDiscoveryPlugin,
+  type HueDiscoveryOptions,
 } from "./discovery.ts";
-import { resolveHueLightsMcp } from "./resolver.ts";
 
+export { MCP_PROTOCOL } from "libmcp-opencode";
+export { SERVER_NAME } from "./discovery.ts";
 export const PLUGIN_ID = "hue-lights-mcp";
-export const SERVER_NAME = "hue-lights";
-export const MCP_PROTOCOL = "2026-07-28";
 
 export interface McpEditor {
   set(name: string, config: Record<string, unknown>): void;
@@ -74,12 +71,7 @@ export interface PluginContext {
   };
 }
 
-export interface PluginDependencies {
-  resolveUrl: (signal: AbortSignal) => Promise<string | null>;
-  retryDelayMs: number;
-  refreshIntervalMs: number;
-  scheduler: DiscoveryScheduler;
-}
+export type PluginDependencies = HueDiscoveryOptions;
 
 function deletedDirectory(
   event: SessionDeletedEvent,
@@ -94,42 +86,14 @@ function deletedDirectory(
 export function createHueLightsMcpPlugin(
   overrides: Partial<PluginDependencies> = {},
 ) {
-  const resolveUrl =
-    overrides.resolveUrl ??
-    ((signal: AbortSignal) => resolveHueLightsMcp({ signal }));
-  const retryDelayMs = overrides.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
-  const refreshIntervalMs =
-    overrides.refreshIntervalMs ?? DEFAULT_REFRESH_INTERVAL_MS;
-  const scheduler = overrides.scheduler;
+  const discoveryPlugin = createHueLightsDiscoveryPlugin(overrides);
   return {
     id: PLUGIN_ID,
     async setup(ctx: PluginContext): Promise<() => Promise<void>> {
       let disposed = false;
-      let registration: McpRegistration | void;
       let hookRegistration: SessionHookRegistration | void;
       let stopEvents: (() => Promise<void>) | undefined;
-      const discovery = new ServiceDiscovery({
-        resolve: resolveUrl,
-        onChange: async () => {
-          if (disposed) return;
-          await ctx.mcp.reload();
-        },
-        retryDelayMs,
-        refreshIntervalMs,
-        scheduler,
-      });
-      registration = await ctx.mcp.transform((editor) => {
-        const url = discovery.url;
-        if (url === null) {
-          editor.remove(SERVER_NAME);
-          return;
-        }
-        editor.set(SERVER_NAME, {
-          type: "remote",
-          url,
-          protocol: MCP_PROTOCOL,
-        });
-      });
+      const stopDiscovery = await discoveryPlugin.setup(ctx);
       try {
         hookRegistration = await ctx.session.hook("context", async (event) => {
           if (disposed) return;
@@ -194,11 +158,10 @@ export function createHueLightsMcpPlugin(
       } catch {
         stopEvents = undefined;
       }
-      discovery.start();
       return async () => {
         if (disposed) return;
         disposed = true;
-        discovery.stop();
+        await stopDiscovery();
         const currentHook = hookRegistration;
         hookRegistration = undefined;
         if (
@@ -211,11 +174,6 @@ export function createHueLightsMcpPlugin(
         const currentStopEvents = stopEvents;
         stopEvents = undefined;
         if (currentStopEvents) await currentStopEvents();
-        const current = registration;
-        registration = undefined;
-        if (current && typeof current === "object" && current.dispose) {
-          await current.dispose();
-        }
       };
     },
   };

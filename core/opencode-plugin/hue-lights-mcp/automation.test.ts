@@ -39,8 +39,8 @@ function matchingAutomation(sessionID: string, id: string) {
 async function setupPlugin(context: FakePluginContext) {
   const scheduler = new FakeScheduler();
   const plugin = createHueLightsMcpPlugin({
-    resolveUrl: async () => null,
-    retryDelayMs: 100,
+    resolveService: async () => null,
+    retryIntervalMs: 100,
     refreshIntervalMs: 300,
     scheduler,
   });
