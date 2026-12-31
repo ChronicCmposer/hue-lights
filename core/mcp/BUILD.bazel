@@ -8,7 +8,7 @@ load("//rules:build_info.bzl", "build_info")
 
 package(default_visibility = ["//visibility:public"])
 
-exports_files(["README.md"])
+exports_files(["README.md", "tests/fixtures/events_opencode_2_6_7.json"])
 
 build_info(
     name = "build_info_rs",
@@ -68,6 +68,30 @@ rust_binary(
         "-Clink-arg=-Wl,--allow-multiple-definition",
     ],
     deps = [":hue_mcp"],
+)
+
+rust_test(
+    name = "e2e_test",
+    srcs = ["tests/e2e_test.rs"],
+    compile_data = [
+        "tests/fixtures/events_opencode_2_6_7.json",
+        "tests/fixtures/tls/ca-cert.der",
+        "tests/fixtures/tls/localhost-cert.der",
+        "tests/fixtures/tls/localhost-key.pkcs8.der",
+    ],
+    crate_name = "e2e_test",
+    crate_root = "tests/e2e_test.rs",
+    edition = "2024",
+    deps = [
+        ":hue_mcp",
+        "//core/scheduler:scheduler",
+        "//core/tools:tools",
+        "//third_party/ring:ring",
+        "//third_party/rustls:rustls",
+        "//third_party/serde_json:serde_json",
+        "//third_party/tokio:tokio",
+        "//third_party/tokio_rustls:tokio_rustls",
+    ],
 )
 
 rust_test(

@@ -99,6 +99,10 @@ BUILD (`stable_arm_crc32_intrinsics`; `httparse_simd` and
 crate predates that rustc 1.92 lint. `fnv` compiles its root `lib.rs` directly.
 No overlay or patch files are needed for these crates.
 
+The `core/mcp` container image and deployment archive use Bazel module rules
+and the pinned closures above; no host archive, image, patch, or build tool runs
+from Bazel actions.
+
 `third_party/linters` pins the precompiled Starlark and C lint archives, and
 `third_party/workspace-tools` pins the build-provenance and publish binaries.
 `third_party/libharness` pins the stripped `libharness` `linux/aarch64` musl

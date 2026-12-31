@@ -45,12 +45,22 @@ failures are limited to the affected automation. The hook registration, event
 subscription, discovery timers, and transform registration are owned by the
 plugin setup scope and disposed on plugin reload.
 
-The live OpenCode automation flow is an opt-in manual check: with a running
-`hue-lights-mcp` server and this plugin loaded, a session should show the
-instruction, create the named Hue event watch after approval, and receive
-`hue.scheduled_job.finished` prompts only for its own scheduled jobs. The
-default test suite uses mocked plugin context, session, automation service, and
-event stream and needs no OpenCode runtime.
+### Live OpenCode check (opt-in)
+
+The live OpenCode automation flow is a manual check outside the default gate.
+Prerequisites:
+
+- a running `hue-lights-mcp` server with valid bridge trust inputs;
+- the bundled plugin staged under an OpenCode plugin directory;
+- an OpenCode session using protocol `2026-07-28`;
+- a local session permitted to create the `hue.scheduled_job.finished` event
+  watch.
+
+With those prerequisites, the session should show the instruction, create the
+named Hue event watch after approval, and receive `hue.scheduled_job.finished`
+prompts only for its own scheduled jobs. The default test suite uses mocked
+plugin context, session, automation service, and event stream and needs no
+OpenCode runtime.
 
 Modules:
 
@@ -77,7 +87,10 @@ bazel test //core/opencode-plugin/hue-lights-mcp:bun_test \
 ```
 
 `bun_test` runs the TypeScript tests under the pinned Bun runtime with mocked
-DNS sockets and plugin context; `bundle_test` checks the Bazel-produced
-`:index` bundle with `node:dgram` kept external. Test files are not loaded as
-plugins: OpenCode discovers the directory as one plugin whose entry is
-`index.js`.
+DNS sockets and plugin context, including `contract.test.ts`, which checks the
+automation trigger, event name, payload fields, protocol, and discovery
+identity against the committed server event fixture
+`core/mcp/tests/fixtures/events_opencode_2_6_7.json`; `bundle_test` checks the
+Bazel-produced `:index` bundle with `node:dgram` kept external. Test files are
+not loaded as plugins: OpenCode discovers the directory as one plugin whose
+entry is `index.js`.

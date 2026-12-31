@@ -42,15 +42,21 @@ go_test(
         "$(rootpath :discovery.test.ts)",
         "$(rootpath :plugin.test.ts)",
         "$(rootpath :automation.test.ts)",
+        "$(rootpath :contract.test.ts)",
     ],
     data = [
         ":automation.test.ts",
+        ":contract.test.ts",
         ":discovery.test.ts",
         ":plugin.test.ts",
         ":resolver.test.ts",
         ":sources",
+        "//core/mcp:tests/fixtures/events_opencode_2_6_7.json",
         "//third_party/bun:bun_bin",
     ],
+    env = {
+        "HUE_MCP_EVENTS_FIXTURE": "$(rootpath //core/mcp:tests/fixtures/events_opencode_2_6_7.json)",
+    },
     pure = "on",
 )
 

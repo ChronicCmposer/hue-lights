@@ -610,6 +610,21 @@ archive includes dependency objects that overlap Bazel rlibs. The binary is
 built with `-Cstrip=symbols` by default, so it has no `.debug_*`, `.symtab`, or
 `.strtab` sections while `--version` still reports stamped metadata.
 
+## Shared MCP server reuse
+
+`core/mcp` (`hue-lights-mcp`) reuses `hue_harness_core` without linking
+`libharness`: startup resolution through the shared bridge-resolution chain,
+`Harness` and `ToolExecutor`, the state-update log, the tool-call metrics log,
+and the scheduler store and owner lock. `ToolExecutor::execute_json_with_job_origin`
+stamps a validated scheduled-job origin on `hue_set_at` calls and logs metrics
+through the same executor path. The shared `notification_frame` module builds
+bounded, redacted scheduler notification frames with configurable limits so the
+harness keeps its defaults while MCP event payloads fit the event limits.
+
+The MCP server has its own state and data roots and its own scheduler owner
+lock, separate from `hue-harness`; see `core/mcp/README.md` for its CLI/env
+surface, state paths, protocol, events, discovery, and known limitations.
+
 ## Verification
 
 ```sh
