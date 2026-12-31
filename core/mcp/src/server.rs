@@ -36,6 +36,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tower_service::Service;
 
+use crate::advertisement::{Advertisement, Advertiser, MdnsAdvertiser, ServiceRecord};
 use crate::args::ServerOptions;
 use crate::state_path::resolve_paths;
 
@@ -242,12 +243,25 @@ pub struct Server {
     runtime: Option<tokio::runtime::Runtime>,
     accept_task: Option<JoinHandle<()>>,
     harness: Option<Harness>,
+    advertisement: Option<Box<dyn Advertisement>>,
 }
 
 impl Server {
     pub fn start<F>(options: &ServerOptions, env: &F) -> Result<Self, String>
     where
         F: Fn(&str) -> Option<String>,
+    {
+        Self::start_with_advertiser(options, env, &MdnsAdvertiser)
+    }
+
+    pub fn start_with_advertiser<F, A>(
+        options: &ServerOptions,
+        env: &F,
+        advertiser: &A,
+    ) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Option<String>,
+        A: Advertiser + ?Sized,
     {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -312,13 +326,23 @@ impl Server {
         );
         let accept_cancel = cancel.clone();
         let accept_task = runtime.spawn(accept_loop(listener, service, accept_cancel));
-        Ok(Self {
+        let mut server = Self {
             address,
             cancel,
             runtime: Some(runtime),
             accept_task: Some(accept_task),
             harness: Some(harness),
-        })
+            advertisement: None,
+        };
+        let record = ServiceRecord::new(address.port());
+        match advertiser.advertise(&record) {
+            Ok(advertisement) => server.advertisement = Some(advertisement),
+            Err(error) => {
+                let _ = server.shutdown();
+                return Err(format!("mDNS advertisement failed: {error}"));
+            }
+        }
+        Ok(server)
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -326,6 +350,7 @@ impl Server {
     }
 
     pub fn shutdown(mut self) -> Result<(), String> {
+        let advertisement_result = self.unregister_advertisement();
         self.stop_accept();
         let accept_result = self.join_accept();
         let harness_result = match self.harness.take() {
@@ -337,9 +362,17 @@ impl Server {
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_timeout(Duration::from_secs(2));
         }
+        advertisement_result?;
         accept_result?;
         harness_result?;
         Ok(())
+    }
+
+    fn unregister_advertisement(&mut self) -> Result<(), String> {
+        match self.advertisement.take() {
+            Some(mut advertisement) => advertisement.unregister(),
+            None => Ok(()),
+        }
     }
 
     fn stop_accept(&self) {
@@ -365,6 +398,7 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
+        let _ = self.unregister_advertisement();
         self.stop_accept();
         if let Some(harness) = self.harness.take() {
             let _ = harness.shutdown();

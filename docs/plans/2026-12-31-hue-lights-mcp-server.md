@@ -1,6 +1,6 @@
 ---
 status: planned
-phase: 5
+phase: 6
 updated: 2026-12-31
 ---
 
@@ -272,21 +272,21 @@ OpenCode 2.6.7 facts confirmed during grilling:
 
 ### Phase P6: mDNS service advertisement
 
-- [ ] P6.1 Add a small advertiser abstraction in `core/mcp` backed by pinned `mdns_sd`. After all
+- [x] P6.1 Add a small advertiser abstraction in `core/mcp` backed by pinned `mdns_sd`. After all
   P5 startup steps succeed and the HTTP listener has its final ephemeral port, register service
   type `_hue-lights-mcp._tcp.local.`, instance `Hue Lights MCP`, the bound loopback port, and
   TXT records `path=/mcp` and `v=1`. Do not include the bridge address, application key, or
   certificate digest in mDNS metadata. Fail startup if registration fails; unregister on
   graceful shutdown and drop.
-- [ ] P6.2 Add hermetic tests with a fake advertiser proving registration happens only after
+- [x] P6.2 Add hermetic tests with a fake advertiser proving registration happens only after
   bridge seed, SSE listener, scheduler worker, and HTTP bind success, uses the exact service
   identity/port/TXT, and unregisters on shutdown. Add an opt-in or bounded loopback mDNS
   integration test if the crate can be exercised without making the default gate flaky; do not
   put a live network/OpenCode dependency in the default gate.
-- [ ] P6.3 Verify:
+- [x] P6.3 Verify:
   `bazel build //core/mcp/... --jobs=1` and the `core/mcp` mDNS/runtime tests with
   `--jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P6.4 Review the diff, classify and log defects (`P6-NN` or `No defects found.`), update
+- [x] P6.4 Review the diff, classify and log defects (`P6-NN` or `No defects found.`), update
   the plan copies, and commit locally.
 
 ### Phase P7: MCP Events protocol surface and stream contract
@@ -480,6 +480,7 @@ OpenCode 2.6.7 facts confirmed during grilling:
 
 ## Notes
 
+- 2026-12-31: Phase P6 complete (P6.1-P6.4). Added the `hue_mcp` advertiser abstraction backed by the pinned `mdns_sd` crate with a fixed service record (`_hue-lights-mcp._tcp.local.`, instance `Hue Lights MCP`, TXT `path=/mcp` and `v=1`) carrying only the bound loopback port. The server now advertises only after owner lock, bridge seed, SSE listener, scheduler worker, and loopback HTTP bind all succeed, fails startup and cleans up resources when registration fails, unregisters on graceful shutdown and drop with bounded daemon unregister/shutdown waits, and never includes the bridge address, application key, or certificate fingerprint in advertisement metadata. Added a hermetic fake-advertiser test suite covering startup ordering, exact identity/port/TXT, shutdown and drop unregistration, registration-failure cleanup, and skipped registration on HTTP bind, bridge seed, scheduler lock, and scheduler recovery failures; added `advertisement_test` with exact-record assertions and an opt-in live mDNS integration test gated by `HUE_MCP_LIVE_MDNS=1`; documented discovery in `core/mcp/README.md`. Verification: `bazel build //core/mcp/... --jobs=1` passed (6 targets); `bazel test //core/mcp/... --jobs=1 --nocache_test_results --test_output=errors` passed 3/3; `bazel test //core/mcp:advertisement_test --jobs=1 --nocache_test_results --test_output=errors --test_env=HUE_MCP_LIVE_MDNS=1 --test_timeout=60` passed 1/1; `bazel test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 2/2. Review found no defects; no open Critical or High defect; committed locally; Phase P7 may proceed.
 - 2026-12-31: Phase P5 complete (P5.1-P5.7). Added `core/mcp` crate `hue_mcp` and `hue-lights-mcp` binary with CLI/env parsing, loopback ephemeral HTTP bind, state/data path resolution, shared harness startup reuse, and fail-fast nonzero exits. Added the `rmcp` stateless Streamable HTTP MCP server at `/mcp` on protocol 2026-07-28 with tools capability, unchanged `hue_tools` tool definitions, `ToolExecutor` execution with harness JSON envelope, `isError` from `ToolOutcome::is_error()`, application-key redaction, no `structuredContent`, serialized tool execution, and bounded graceful shutdown. Captured `_meta["ai.opencode/sessionID"]` per tool call, added harness `ToolExecutor::execute_json_with_job_origin` with an origin-decorating `HueBackend` wrapper so `hue_set_at` stamps valid origins while malformed or absent values are ignored, and kept session IDs out of tool results and logs. Added a source-only `httpdate` pin for the `hyper` server feature and `rt-multi-thread` to the shared `tokio` pin; updated `third_party/README.md`. Added hermetic raw JSON-RPC/MCP and mock-bridge tests plus CLI/binary tests covering CLI/env validation, startup success and fail-fast nonzero exits, ephemeral loopback bind, tool-list equality, outcome envelopes/`isError`/redaction/no `structuredContent`, absent and malformed session IDs, origin stamping, and SIGTERM graceful shutdown. Verification: `bazel build //core/mcp/... --jobs=1` passed (5 targets); `bazel test //core/mcp/... --jobs=1 --nocache_test_results --test_output=errors` passed 2/2; `bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test --jobs=1 --nocache_test_results --test_output=errors` passed 130/130; `bazel test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 2/2. Review fixed four Low defects (`P5-01` to `P5-04`); no open Critical or High defect; committed locally; Phase P6 may proceed.
 - 2026-12-31: Phase P1 complete (P1.1-P1.4). Added source-only per-crate pins for `mdns_sd`, `fastrand`, `flume`, `if_addrs`, `socket_pktinfo`, and `spin` under `third_party/`; wired their extensions into `MODULE.bazel`; documented the mDNS pin closure in `third_party/README.md`. Verification: `bazel build @mdns_sd//:mdns_sd @fastrand//:fastrand @flume//:flume @if_addrs//:if_addrs @socket_pktinfo//:socket_pktinfo @spin//:spin --jobs=1` passed (6 targets); `bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test --jobs=1 --nocache_test_results --test_output=errors` passed 96/96. Review found no defects; no open Critical or High defect; committed locally; Phase P2 may proceed.
 - 2026-12-31: Phase P2 complete (P2.1-P2.4). Added source-only per-crate pins for `rmcp`, `rmcp_macros`, and the schema/proc-macro support closure (`pastey`, `schemars`, `schemars_derive`, `dyn_clone`, `ref_cast`, `ref_cast_impl`, `serde_derive_internals`, `thiserror`, `thiserror_impl`, `unicode_general_category`, `darling`, `darling_core`, `darling_macro`, `ident_case`, `strsim`); `serde_path_to_error` stays unpinned because the client feature is disabled. Updated the shared `base64` pin for the server-side-http feature and the shared `syn` pin features for the macro crates. Rendered the `rmcp` BUILD target with the minimal server feature set plus the implicit `base64` and `uuid` features and full feature check-cfg values. Wired all new extensions into `MODULE.bazel`, added verifier inputs for the committed patches and overlays, and documented the closure in `third_party/README.md`. Verification: `bazel build @rmcp_macros//:rmcp_macros @schemars//:schemars @thiserror//:thiserror @pastey//:pastey @schemars_derive//:schemars_derive @dyn_clone//:dyn_clone @ref_cast//:ref_cast @ref_cast_impl//:ref_cast_impl @serde_derive_internals//:serde_derive_internals @thiserror_impl//:thiserror_impl @unicode_general_category//:unicode_general_category @darling//:darling @darling_core//:darling_core @darling_macro//:darling_macro @ident_case//:ident_case @strsim//:strsim @base64//:base64 --jobs=1` passed (17 targets); `bazel query @rmcp//:rmcp` passed; `bazel build @reqwest//:reqwest @hyper_util//:hyper_util --jobs=1` passed; `bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test --jobs=1 --nocache_test_results --test_output=errors` passed 113/113. Review fixed one Low verifier-input defect (`P2-01`); no open Critical or High defect; committed locally; Phase P3 may proceed.

@@ -7,7 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hue_mcp::{Server, ServerOptions};
+use hue_mcp::{
+    Advertisement, Advertiser, INSTANCE_NAME, PATH_TXT_KEY, PATH_TXT_VALUE, SERVICE_TYPE, Server,
+    ServerOptions, ServiceRecord, VERSION_TXT_KEY, VERSION_TXT_VALUE,
+};
 use hue_scheduler::{SchedulerData, SchedulerStore};
 use hue_tools::tool_definitions;
 use rustls::ServerConfig;
@@ -93,6 +96,7 @@ fn bridge_resources() -> Vec<Value> {
 
 struct MockBridge {
     endpoint: String,
+    requests: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
     join: Mutex<Option<thread::JoinHandle<()>>>,
 }
@@ -101,6 +105,8 @@ impl MockBridge {
     fn start() -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let thread_requests = Arc::clone(&requests);
         let (sender, receiver) = std::sync::mpsc::channel();
         let join = thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -123,8 +129,9 @@ impl MockBridge {
                     {
                         Ok(Ok((socket, _))) => {
                             let acceptor = acceptor.clone();
+                            let requests = Arc::clone(&thread_requests);
                             tokio::spawn(async move {
-                                let _ = serve_bridge_connection(socket, acceptor).await;
+                                let _ = serve_bridge_connection(socket, acceptor, requests).await;
                             });
                         }
                         Ok(Err(_)) => break,
@@ -136,6 +143,7 @@ impl MockBridge {
         let address = receiver.recv().expect("bridge address");
         Self {
             endpoint: address.to_string(),
+            requests,
             stop,
             join: Mutex::new(Some(join)),
         }
@@ -178,6 +186,7 @@ fn bridge_acceptor() -> TlsAcceptor {
 async fn serve_bridge_connection(
     socket: TokioTcpStream,
     acceptor: TlsAcceptor,
+    requests: Arc<Mutex<Vec<String>>>,
 ) -> std::io::Result<()> {
     let mut tls = acceptor.accept(socket).await?;
     let mut buffer = Vec::new();
@@ -192,6 +201,10 @@ async fn serve_bridge_connection(
             let mut parts = request_line.split_whitespace();
             let method = parts.next().unwrap_or_default().to_owned();
             let target = parts.next().unwrap_or_default().to_owned();
+            requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(format!("{method} {target}"));
             if method == "GET" && target == "/eventstream/clip/v2" {
                 let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
                 tls.write_all(header.as_bytes()).await?;
@@ -239,6 +252,98 @@ fn envelope(resources: &[Value]) -> String {
     json!({"errors": [], "data": resources}).to_string()
 }
 
+#[derive(Default)]
+struct AdvertisementState {
+    registrations: Vec<ServiceRecord>,
+    unregisters: usize,
+    live: usize,
+}
+
+struct FakeAdvertisement {
+    state: Arc<Mutex<AdvertisementState>>,
+}
+
+impl Advertisement for FakeAdvertisement {
+    fn unregister(&mut self) -> Result<(), String> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.unregisters += 1;
+        state.live = state.live.saturating_sub(1);
+        Ok(())
+    }
+}
+
+struct FakeAdvertiser {
+    state: Arc<Mutex<AdvertisementState>>,
+    failure: Option<String>,
+    hook: Option<Box<dyn Fn(&ServiceRecord) + Send + Sync>>,
+}
+
+impl FakeAdvertiser {
+    fn new() -> (Self, Arc<Mutex<AdvertisementState>>) {
+        let state = Arc::new(Mutex::new(AdvertisementState::default()));
+        (
+            Self {
+                state: Arc::clone(&state),
+                failure: None,
+                hook: None,
+            },
+            state,
+        )
+    }
+
+    fn failing(message: &str) -> (Self, Arc<Mutex<AdvertisementState>>) {
+        let (mut advertiser, state) = Self::new();
+        advertiser.failure = Some(message.to_owned());
+        (advertiser, state)
+    }
+
+    fn with_hook(
+        hook: impl Fn(&ServiceRecord) + Send + Sync + 'static,
+    ) -> (Self, Arc<Mutex<AdvertisementState>>) {
+        let (mut advertiser, state) = Self::new();
+        advertiser.hook = Some(Box::new(hook));
+        (advertiser, state)
+    }
+}
+
+impl Advertiser for FakeAdvertiser {
+    fn advertise(&self, record: &ServiceRecord) -> Result<Box<dyn Advertisement>, String> {
+        if let Some(hook) = &self.hook {
+            hook(record);
+        }
+        if let Some(error) = &self.failure {
+            return Err(error.clone());
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.registrations.push(record.clone());
+        state.live += 1;
+        drop(state);
+        Ok(Box::new(FakeAdvertisement {
+            state: Arc::clone(&self.state),
+        }))
+    }
+}
+
+fn server_env() -> impl Fn(&str) -> Option<String> {
+    let fingerprint = cert_fingerprint(SERVER_CERT_DER);
+    let env_values = [
+        ("HUE_BRIDGE_CERT_SHA256".to_owned(), fingerprint),
+        ("HUE_APPLICATION_KEY".to_owned(), APP_KEY.to_owned()),
+    ];
+    move |name: &str| {
+        env_values
+            .iter()
+            .find(|(key, _)| key.as_str() == name)
+            .map(|(_, value)| value.clone())
+    }
+}
+
 struct TestServer {
     server: Option<Server>,
     address: String,
@@ -246,19 +351,11 @@ struct TestServer {
 
 impl TestServer {
     fn start(temp: &TempDir, bridge: &MockBridge) -> Self {
-        let fingerprint = cert_fingerprint(SERVER_CERT_DER);
-        let env_values = [
-            ("HUE_BRIDGE_CERT_SHA256", fingerprint),
-            ("HUE_APPLICATION_KEY", APP_KEY.to_owned()),
-        ];
-        let env = |name: &str| -> Option<String> {
-            env_values
-                .iter()
-                .find(|(key, _)| *key == name)
-                .map(|(_, value)| value.clone())
-        };
+        let (advertiser, _) = FakeAdvertiser::new();
+        let env = server_env();
         let options = ServerOptions::new(Some(bridge.endpoint().to_owned()), 0, Some(temp.path().to_path_buf()));
-        let server = Server::start(&options, &env).expect("start MCP server");
+        let server = Server::start_with_advertiser(&options, &env, &advertiser)
+            .expect("start MCP server");
         let address = server.local_addr();
         assert_eq!(address.ip().to_string(), "127.0.0.1");
         assert_ne!(address.port(), 0);
@@ -602,4 +699,213 @@ fn binary_starts_on_loopback_ephemeral_port_and_shuts_down_on_sigterm() {
     let mut rest = String::new();
     let _ = reader.read_line(&mut rest);
     assert!(!rest.contains(APP_KEY), "{rest}");
+}
+
+fn start_recording_server(
+    temp: &TempDir,
+    bridge: &MockBridge,
+    advertiser: &FakeAdvertiser,
+) -> Result<Server, String> {
+    let env = server_env();
+    let options = ServerOptions::new(
+        Some(bridge.endpoint().to_owned()),
+        0,
+        Some(temp.path().to_path_buf()),
+    );
+    Server::start_with_advertiser(&options, &env, advertiser)
+}
+
+#[test]
+fn mdns_registration_waits_for_startup_and_unregisters_on_shutdown() {
+    let temp = TempDir::new("mdns-startup");
+    let bridge = MockBridge::start();
+    let bridge_requests = Arc::clone(&bridge.requests);
+    let (advertiser, state) = FakeAdvertiser::with_hook(move |record| {
+        let requests = bridge_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert!(
+            requests
+                .iter()
+                .any(|request| request == "GET /clip/v2/resource"),
+            "bridge seed did not complete: {requests:?}"
+        );
+        let address = format!("127.0.0.1:{}", record.port());
+        assert_ne!(record.port(), 0);
+        TcpStream::connect(address).expect("HTTP listener must be bound before advertisement");
+    });
+    let server = start_recording_server(&temp, &bridge, &advertiser).expect("start MCP server");
+    let address = server.local_addr();
+    let fingerprint = cert_fingerprint(SERVER_CERT_DER);
+    {
+        let snapshot = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(snapshot.registrations.len(), 1);
+        assert_eq!(snapshot.live, 1);
+        assert_eq!(snapshot.unregisters, 0);
+        let record = &snapshot.registrations[0];
+        assert_eq!(record.service_type(), SERVICE_TYPE);
+        assert_eq!(record.instance(), INSTANCE_NAME);
+        assert_eq!(record.port(), address.port());
+        assert_eq!(
+            record.txt(),
+            [
+                (PATH_TXT_KEY.to_owned(), PATH_TXT_VALUE.to_owned()),
+                (VERSION_TXT_KEY.to_owned(), VERSION_TXT_VALUE.to_owned()),
+            ]
+        );
+        let record_debug = format!("{record:?}");
+        assert!(!record_debug.contains(APP_KEY), "{record_debug}");
+        assert!(!record_debug.contains(bridge.endpoint()), "{record_debug}");
+        assert!(!record_debug.contains(&fingerprint), "{record_debug}");
+    }
+    server.shutdown().expect("shutdown MCP server");
+    let snapshot = state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert_eq!(snapshot.unregisters, 1);
+    assert_eq!(snapshot.live, 0);
+}
+
+#[test]
+fn mdns_unregisters_when_server_is_dropped() {
+    let temp = TempDir::new("mdns-drop");
+    let bridge = MockBridge::start();
+    let (advertiser, state) = FakeAdvertiser::new();
+    {
+        let server =
+            start_recording_server(&temp, &bridge, &advertiser).expect("start MCP server");
+        assert_eq!(
+            state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .live,
+            1
+        );
+        drop(server);
+    }
+    let snapshot = state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert_eq!(snapshot.unregisters, 1);
+    assert_eq!(snapshot.live, 0);
+}
+
+#[test]
+fn mdns_registration_failure_aborts_startup_and_releases_resources() {
+    let temp = TempDir::new("mdns-fail");
+    let bridge = MockBridge::start();
+    let captured_port = Arc::new(Mutex::new(None));
+    let port_view = Arc::clone(&captured_port);
+    let (mut advertiser, state) = FakeAdvertiser::failing("registration boom");
+    advertiser.hook = Some(Box::new(move |record| {
+        *port_view
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(record.port());
+    }));
+    let error = start_recording_server(&temp, &bridge, &advertiser)
+        .err()
+        .expect("registration failure must fail startup");
+    assert!(
+        error.contains("mDNS advertisement failed: registration boom"),
+        "{error}"
+    );
+    let snapshot = state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert!(snapshot.registrations.is_empty());
+    assert_eq!(snapshot.live, 0);
+    assert_eq!(snapshot.unregisters, 0);
+    let port = captured_port
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .expect("advertised port");
+    std::net::TcpListener::bind(("127.0.0.1", port))
+        .expect("HTTP listener must be released after failed startup");
+    let lock = SchedulerStore::new(temp.path().join("scheduler.json"))
+        .acquire_owner_lock()
+        .expect("scheduler owner lock must be released after failed startup");
+    drop(lock);
+}
+
+fn assert_no_registration(state: &Arc<Mutex<AdvertisementState>>) {
+    let snapshot = state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert!(snapshot.registrations.is_empty());
+    assert_eq!(snapshot.live, 0);
+    assert_eq!(snapshot.unregisters, 0);
+}
+
+#[test]
+fn mdns_registration_is_skipped_when_http_bind_fails() {
+    let temp = TempDir::new("mdns-bind");
+    let bridge = MockBridge::start();
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("occupy loopback port");
+    let port = occupied.local_addr().expect("occupied address").port();
+    let (advertiser, state) = FakeAdvertiser::new();
+    let env = server_env();
+    let options = ServerOptions::new(
+        Some(bridge.endpoint().to_owned()),
+        port,
+        Some(temp.path().to_path_buf()),
+    );
+    let error = Server::start_with_advertiser(&options, &env, &advertiser)
+        .err()
+        .expect("occupied port must fail startup");
+    assert!(
+        error.contains("failed to bind loopback HTTP listener"),
+        "{error}"
+    );
+    assert_no_registration(&state);
+    drop(occupied);
+}
+
+#[test]
+fn mdns_registration_is_skipped_when_bridge_seed_fails() {
+    let temp = TempDir::new("mdns-seed");
+    let (advertiser, state) = FakeAdvertiser::new();
+    let env = server_env();
+    let options = ServerOptions::new(
+        Some("127.0.0.1:1".to_owned()),
+        0,
+        Some(temp.path().to_path_buf()),
+    );
+    let error = Server::start_with_advertiser(&options, &env, &advertiser)
+        .err()
+        .expect("bridge seed failure must fail startup");
+    assert!(!error.is_empty());
+    assert_no_registration(&state);
+}
+
+#[test]
+fn mdns_registration_is_skipped_when_scheduler_lock_is_busy() {
+    let temp = TempDir::new("mdns-lock");
+    let bridge = MockBridge::start();
+    let lock = SchedulerStore::new(temp.path().join("scheduler.json"))
+        .acquire_owner_lock()
+        .expect("pre-acquire owner lock");
+    let (advertiser, state) = FakeAdvertiser::new();
+    let error = start_recording_server(&temp, &bridge, &advertiser)
+        .err()
+        .expect("busy owner lock must fail startup");
+    assert!(error.contains("scheduler owner lock failed"), "{error}");
+    assert_no_registration(&state);
+    drop(lock);
+}
+
+#[test]
+fn mdns_registration_is_skipped_when_scheduler_recovery_fails() {
+    let temp = TempDir::new("mdns-recover");
+    let bridge = MockBridge::start();
+    std::fs::write(temp.path().join("scheduler.json"), b"{not-json")
+        .expect("write invalid scheduler store");
+    let (advertiser, state) = FakeAdvertiser::new();
+    let error = start_recording_server(&temp, &bridge, &advertiser)
+        .err()
+        .expect("scheduler recovery failure must fail startup");
+    assert!(error.contains("scheduler recovery failed"), "{error}");
+    assert_no_registration(&state);
 }
