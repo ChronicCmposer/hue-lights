@@ -26,6 +26,12 @@ The server binds `127.0.0.1` only and prints the chosen `http://127.0.0.1:<port>
 - SSDP discovery runs only when neither the flag nor the environment sets a bridge endpoint.
 - `XDG_STATE_HOME` and `XDG_DATA_HOME` follow the harness layout when `--state-dir` is absent. `HUE_STATE_LOG` overrides the state log path.
 
+## Discovery
+
+After the owner lock, bridge seed, SSE listener, scheduler worker, and loopback HTTP bind all succeed, the server advertises the service type `_hue-lights-mcp._tcp.local.` with instance name `Hue Lights MCP`, the bound loopback port, and TXT records `path=/mcp` and `v=1`. Startup fails if registration fails. The advertisement contains no bridge address, application key, or certificate fingerprint, and it is unregistered on graceful shutdown and drop.
+
+Set `HUE_MCP_LIVE_MDNS=1` to run the opt-in live mDNS integration test.
+
 ## Protocol
 
 The server uses MCP protocol version `2026-07-28` in stateless JSON mode. Each request must include `_meta` protocol metadata and the `Mcp-Method` header; `tools/call` also needs `Mcp-Name`. Tool names, descriptions, and input schemas match the harness `hue_tools` definitions.
