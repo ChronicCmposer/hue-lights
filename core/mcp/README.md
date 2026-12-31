@@ -2,6 +2,14 @@
 
 `hue-lights-mcp` is a standalone MCP server that exposes the existing Hue tools over loopback HTTP at `/mcp`.
 
+The server links the pinned `libmcp` static library through small Rust FFI
+declarations. `core/mcp` owns the Hue-specific parts: CLI/env parsing, bridge
+resolution and seed, harness/scheduler/notifier startup, tool definitions and
+executor, scheduler event definitions and replay callback, service identity and
+TXT records, and the state and metrics paths. `libmcp` owns the loopback
+listener, `/mcp` transport, `/health`, bounded tool bridge, mDNS registration
+lifecycle, and Events capability, stream, framing, and replay validation.
+
 ## Run
 
 ```sh
@@ -44,9 +52,9 @@ deployment archive, systemd unit, credential flow, and release publish wiring.
 
 ## Discovery
 
-After the owner lock, bridge seed, SSE listener, scheduler worker, and loopback HTTP bind all succeed, the server advertises the service type `_hue-lights-mcp._tcp.local.` with instance name `Hue Lights MCP`, the bound loopback port, and TXT records `path=/mcp` and `v=1`. Startup fails if registration fails. The advertisement contains no bridge address, application key, or certificate fingerprint, and it is unregistered on graceful shutdown and drop.
+After the owner lock, bridge seed, SSE listener, scheduler worker, and loopback HTTP bind all succeed, `libmcp` starts the listener and advertises the service type `_hue-lights-mcp._tcp.local.` with instance name `Hue Lights MCP`, the bound loopback port, and TXT records `path=/mcp` and `v=1`. `libmcp` registers the advertisement only after the listener is ready; startup fails if registration fails. The advertisement contains no bridge address, application key, or certificate fingerprint, and it is unregistered on graceful shutdown and free.
 
-Set `HUE_MCP_LIVE_MDNS=1` to run the opt-in live mDNS integration test.
+The opt-in live mDNS integration check is a manual check outside the default gate; see Verification.
 
 ## Protocol
 
@@ -103,8 +111,13 @@ automation trigger, event name, payload fields, and identity constants against
 the same committed server fixture. Default tests use only committed fixtures
 and loopback mocks.
 
-Set `HUE_MCP_LIVE_MDNS=1` to run the opt-in live mDNS integration test. Live
-Hue bridge tests remain opt-in through `HUE_LIVE_BRIDGE=1` (and
+The opt-in live mDNS integration check is manual and outside the default gate:
+
+```sh
+bazel test //core/mcp:e2e_test --jobs=1 --nocache_test_results --test_output=errors --test_env=HUE_MCP_LIVE_MDNS=1 --test_timeout=60
+```
+
+Live Hue bridge tests remain opt-in through `HUE_LIVE_BRIDGE=1` (and
 `HUE_LIVE_MUTATE=1` for mutations) and are excluded from the default gate.
 
 ### Live OpenCode check (opt-in)
