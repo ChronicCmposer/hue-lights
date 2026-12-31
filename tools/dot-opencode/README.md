@@ -24,7 +24,9 @@ Committed project-local additions:
   release workflow.
 
 `bundle.bzl` provides `opencode_bundle` for bundling TypeScript plugin entries
-with the caller-provided Bun executable. Verify the staging tool and committed project-local assets with:
+with the caller-provided Bun executable. Its optional `aliases` map resolves
+module specifiers to single-file bundle labels through a generated
+deterministic tsconfig override. Verify the staging tool and committed project-local assets with:
 
 ```sh
 bazel test //tools/dot-opencode/...

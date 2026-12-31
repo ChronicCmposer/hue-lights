@@ -138,7 +138,11 @@ extension validates required fields, lowercase-hex checksums, https URLs,
 asset/basename matching, and relative member paths, downloads and extracts both
 archives with Bazel-native rules, checks each member checksum, and renders the
 `cc_import`/`cc_library` `libmcp` target and the `libmcp_opencode` file target;
-no host archive or hashing tool runs.
+no host archive or hashing tool runs. `core/mcp` links `//third_party/libmcp:libmcp`
+through small Rust FFI declarations and `core/opencode-plugin/hue-lights-mcp`
+consumes `//third_party/libmcp:libmcp_opencode` as its shared discovery bundle.
+The combined `pin.json` remains the single source of artifact versions and
+checksums.
 
 `third_party/bun` pins the Bun `1.4.4` `linux/aarch64` redistributable used
 to bundle the project-local OpenCode release plugin and run its TypeScript
@@ -156,6 +160,12 @@ declare them in the `overrides` map in `third_party/BUILD.bazel` so the
 verifier test receives those inputs. `//third_party:pin_overlay_test` covers the
 overlay token rules; `bazel run //tools:verify` runs the verifier suite and the
 Rust derive smoke test alongside the canonical build and test commands.
+
+Verify the combined `libmcp` pin with:
+
+```sh
+bazel test //third_party:third_party_verification //third_party:verifier_test --jobs=1 --nocache_test_results --test_output=errors
+```
 
 Verify the pinned shared-session `libharness` release and archive provenance
 with:
