@@ -1,3 +1,6 @@
+load("@rules_go//go:def.bzl", "go_test")
+load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load")
+load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
 load("@rules_rs//rs:rust_library.bzl", "rust_library")
 load("@rules_rs//rs:rust_test.bzl", "rust_test")
@@ -158,4 +161,57 @@ rust_test(
         "//third_party/serde_json:serde_json",
         "//third_party/tokio:tokio",
     ],
+)
+
+pkg_tar(
+    name = "hue_lights_mcp_rootfs",
+    empty_dirs = [
+        "data",
+        "state",
+    ],
+    extension = "tar.gz",
+    files = {
+        ":hue-lights-mcp": "bin/hue-lights-mcp",
+    },
+    mode = "0755",
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:aarch64",
+        "//platforms:musl_libc",
+    ],
+)
+
+oci_image(
+    name = "hue_lights_mcp_image",
+    architecture = "arm64",
+    entrypoint = ["/bin/hue-lights-mcp"],
+    env = {
+        "XDG_DATA_HOME": "/data",
+        "XDG_STATE_HOME": "/state",
+    },
+    os = "linux",
+    tars = [":hue_lights_mcp_rootfs"],
+)
+
+oci_load(
+    name = "hue_lights_mcp_tarball",
+    image = ":hue_lights_mcp_image",
+    repo_tags = ["hue-lights-mcp:latest"],
+)
+
+filegroup(
+    name = "hue-lights-mcp-container.tar",
+    srcs = [":hue_lights_mcp_tarball"],
+    output_group = "tarball",
+)
+
+go_test(
+    name = "image_test",
+    srcs = ["tests/image_test.go"],
+    data = [":hue-lights-mcp-container.tar"],
+    env = {
+        "MCP_IMAGE_TAR": "$(rootpath :hue-lights-mcp-container.tar)",
+    },
+    pure = "on",
+    size = "small",
 )

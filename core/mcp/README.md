@@ -55,3 +55,15 @@ Each stream has a bounded buffer; overflow or hub shutdown ends the stream with 
 Scheduler notifications are the durable event source and replay cursor store. A background notifier wakes on scheduler store changes, builds bounded, redacted `hue-scheduler` `scheduled_job_terminal` frames for `hue.scheduled_job.finished`, delivers matching-session events before acknowledging the scheduler notification, and acknowledges jobs without an origin session or with malformed origin metadata without emitting an event. Each event ID and cursor is the scheduler notification ID.
 
 The stream replays retained pending and delivered scheduler notifications for its session in stable order, from the requested cursor or from the earliest retained notification when no cursor is given; duplicate event IDs are safe for clients that deduplicate by `eventId`. A requested cursor that is no longer retained is reported with `active` `truncated: true` before the retained events are replayed. The scheduler store retention bounds remain the only replay bounds; no extra state file is written.
+
+## Container image
+
+`//core/mcp:hue_lights_mcp_image` is a Linux/arm64 scratch OCI image with entrypoint `/bin/hue-lights-mcp`. The image contains the static `hue-lights-mcp` binary at `/bin/hue-lights-mcp` with mode `0755`, plus empty `/state` and `/data` directories and `XDG_STATE_HOME=/state` and `XDG_DATA_HOME=/data` environment defaults.
+
+Build the Docker-archive tarball tagged `hue-lights-mcp:latest` with:
+
+```sh
+bazel build --config=release --jobs=1 //core/mcp:hue-lights-mcp-container.tar
+```
+
+`//core/mcp:image_test` verifies the archive tag, image entrypoint and environment, the binary path and mode, and that the binary is a static AArch64 executable suited to the scratch image.
