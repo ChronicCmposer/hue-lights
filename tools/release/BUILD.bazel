@@ -11,3 +11,16 @@ go_test(
     },
     pure = "on",
 )
+
+go_test(
+    name = "deployment_archive_test",
+    srcs = ["deployment_archive_test.go"],
+    data = [
+        "//:hue_lights_mcp_linux_aarch64_musl_deployment",
+        "//:publish",
+    ],
+    env = {
+        "DEPLOYMENT_ARCHIVE": "$(rootpath //:hue_lights_mcp_linux_aarch64_musl_deployment)",
+    },
+    pure = "on",
+)
