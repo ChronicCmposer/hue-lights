@@ -33,7 +33,6 @@ pkg_tar(
     extension = "tar.gz",
     files = {
         "//deploy:deploy": "deploy",
-        "//deploy:README.md": "README.md",
         "//core/opencode-plugin/hue-lights-mcp:index": "plugins/hue-lights-mcp/index.js",
         "//systemd:hue-lights-mcp.service": "systemd/hue-lights-mcp.service",
         "//core/mcp:hue-lights-mcp-container.tar": "hue-lights-mcp-container.tar",

@@ -103,16 +103,28 @@ func TestDeploymentArchiveLayout(t *testing.T) {
 	entries := readDeploymentArchive(t, archivePath)
 	required := []string{
 		"BUILD-INFO.txt",
-		"README.md",
 		"deploy",
 		"hue-lights-mcp-container.tar",
 		"plugins/hue-lights-mcp/index.js",
 		"systemd/hue-lights-mcp.service",
 	}
+	expectedFiles := map[string]bool{}
 	for _, name := range required {
+		expectedFiles[name] = true
 		if _, ok := entries[name]; !ok {
 			t.Fatalf("deployment archive missing %q", name)
 		}
+	}
+	for name, entry := range entries {
+		if entry.mode.IsDir() {
+			continue
+		}
+		if !expectedFiles[name] {
+			t.Fatalf("deployment archive contains unexpected file %q", name)
+		}
+	}
+	if _, ok := entries["README.md"]; ok {
+		t.Fatal("deployment archive must not contain README.md")
 	}
 	for _, directory := range []string{"plugins/", "plugins/hue-lights-mcp/", "systemd/"} {
 		found := false
@@ -131,7 +143,6 @@ func TestDeploymentArchiveLayout(t *testing.T) {
 	}
 	for _, name := range []string{
 		"BUILD-INFO.txt",
-		"README.md",
 		"hue-lights-mcp-container.tar",
 		"plugins/hue-lights-mcp/index.js",
 		"systemd/hue-lights-mcp.service",

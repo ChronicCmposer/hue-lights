@@ -15,8 +15,7 @@ The deployment archive contains:
 - `systemd/hue-lights-mcp.service` — the systemd unit for the server container;
 - `hue-lights-mcp-container.tar` — the container image archive tagged
   `hue-lights-mcp:latest`;
-- `BUILD-INFO.txt` — the build stamp;
-- `README.md` — this file.
+- `BUILD-INFO.txt` — the build stamp.
 
 ## What the deploy tool does
 
