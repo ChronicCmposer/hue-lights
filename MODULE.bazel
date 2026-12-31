@@ -134,9 +134,17 @@ equivalent = use_extension("//third_party/equivalent:equivalent-module-extension
 equivalent.archive(name = "equivalent")
 use_repo(equivalent, "equivalent")
 
+fastrand = use_extension("//third_party/fastrand:fastrand-module-extension.bzl", "fastrand")
+fastrand.archive(name = "fastrand")
+use_repo(fastrand, "fastrand")
+
 flate2 = use_extension("//third_party/flate2:flate2-module-extension.bzl", "flate2")
 flate2.archive(name = "flate2")
 use_repo(flate2, "flate2")
+
+flume = use_extension("//third_party/flume:flume-module-extension.bzl", "flume")
+flume.archive(name = "flume")
+use_repo(flume, "flume")
 
 fnv = use_extension("//third_party/fnv:fnv-module-extension.bzl", "fnv")
 fnv.archive(name = "fnv")
@@ -210,6 +218,10 @@ idna = use_extension("//third_party/idna:idna-module-extension.bzl", "idna")
 idna.archive(name = "idna")
 use_repo(idna, "idna")
 
+if_addrs = use_extension("//third_party/if_addrs:if_addrs-module-extension.bzl", "if_addrs")
+if_addrs.archive(name = "if_addrs")
+use_repo(if_addrs, "if_addrs")
+
 indexmap = use_extension("//third_party/indexmap:indexmap-module-extension.bzl", "indexmap")
 indexmap.archive(name = "indexmap")
 use_repo(indexmap, "indexmap")
@@ -225,6 +237,10 @@ use_repo(log, "log")
 miniz_oxide = use_extension("//third_party/miniz_oxide:miniz_oxide-module-extension.bzl", "miniz_oxide")
 miniz_oxide.archive(name = "miniz_oxide")
 use_repo(miniz_oxide, "miniz_oxide")
+
+mdns_sd = use_extension("//third_party/mdns_sd:mdns_sd-module-extension.bzl", "mdns_sd")
+mdns_sd.archive(name = "mdns_sd")
+use_repo(mdns_sd, "mdns_sd")
 
 mio = use_extension("//third_party/mio:mio-module-extension.bzl", "mio")
 mio.archive(name = "mio")
@@ -285,6 +301,14 @@ use_repo(smallvec, "smallvec")
 socket2 = use_extension("//third_party/socket2:socket2-module-extension.bzl", "socket2")
 socket2.archive(name = "socket2")
 use_repo(socket2, "socket2")
+
+socket_pktinfo = use_extension("//third_party/socket_pktinfo:socket_pktinfo-module-extension.bzl", "socket_pktinfo")
+socket_pktinfo.archive(name = "socket_pktinfo")
+use_repo(socket_pktinfo, "socket_pktinfo")
+
+spin = use_extension("//third_party/spin:spin-module-extension.bzl", "spin")
+spin.archive(name = "spin")
+use_repo(spin, "spin")
 
 subtle = use_extension("//third_party/subtle:subtle-module-extension.bzl", "subtle")
 subtle.archive(name = "subtle")
