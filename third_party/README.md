@@ -53,8 +53,9 @@ plus `http2`, `gzip`, `brotli`, and `deflate`. Its transitive crates include
 
 The mDNS closure pins `mdns-sd` with the `async` feature and its direct/transitive
 `fastrand`, `flume` (with `spin`), `if_addrs`, `socket_pktinfo`, `mio`, and `socket2`
-dependencies through the same source-only per-crate pin contract. `mdns_sd` is used only by
-the standalone `core/mcp` server; no build script runs for this closure.
+dependencies through the same source-only per-crate pin contract. `mdns_sd` is used by
+`core/libhue` bridge discovery and the standalone `core/mcp` server; no build script runs
+for this closure.
 
 The MCP protocol and schema support closure pins `rmcp` and `rmcp_macros` with only the
 minimal server feature set (`base64`, `macros`, `schemars`, `server`, `server-side-http`,

@@ -8,6 +8,7 @@ import {
   DNS_TYPE_TXT,
   INSTANCE_FULL_NAME,
   MDNS_ADDRESS,
+  MDNS_MULTICAST_INTERFACE,
   MDNS_PORT,
   SERVICE_TYPE,
   buildLoopbackMcpUrl,
@@ -94,7 +95,18 @@ class FakeSocket implements UdpSocket {
   }> = [];
   closed = 0;
   responder: Responder | undefined;
+  multicastInterfaces: string[] = [];
+  interfaceSetBeforeSend: boolean[] = [];
+  setMulticastInterface: ((address: string) => void) | undefined;
   private listeners = new Map<string, Set<(...args: any[]) => void>>();
+
+  constructor(withMulticastInterface = true) {
+    if (withMulticastInterface) {
+      this.setMulticastInterface = (address: string) => {
+        this.multicastInterfaces.push(address);
+      };
+    }
+  }
 
   on(event: string, listener: (...args: any[]) => void): this {
     const set = this.listeners.get(event) ?? new Set();
@@ -126,6 +138,7 @@ class FakeSocket implements UdpSocket {
   ): void {
     const packet = msg.slice(offset, offset + length);
     const parsed = parseDnsMessage(packet);
+    this.interfaceSetBeforeSend.push(this.multicastInterfaces.length > 0);
     this.sent.push({ questions: parsed.questions, port, address });
     const response = this.responder?.(parsed.questions);
     if (Array.isArray(response)) {
@@ -242,6 +255,20 @@ test("resolves PTR SRV TXT and A records and builds the loopback MCP URL", async
   );
   assert.ok(socket.sent.every((packet) => packet.port === MDNS_PORT));
   assert.ok(socket.sent.every((packet) => packet.address === MDNS_ADDRESS));
+  assert.deepEqual(socket.multicastInterfaces, [MDNS_MULTICAST_INTERFACE]);
+  assert.equal(MDNS_MULTICAST_INTERFACE, "127.0.0.1");
+  assert.ok(socket.interfaceSetBeforeSend.every((ready) => ready));
+});
+
+test("works with sockets that do not implement setMulticastInterface", async () => {
+  const socket = new FakeSocket(false);
+  socket.responder = standardResponder();
+
+  const url = await resolveWith(socket);
+
+  assert.equal(url, "http://127.0.0.1:41234/mcp");
+  assert.equal(socket.multicastInterfaces.length, 0);
+  assert.equal(socket.closed, 1);
 });
 
 test("accepts compressed DNS names and parses typed records", () => {

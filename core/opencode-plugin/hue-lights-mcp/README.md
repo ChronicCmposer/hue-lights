@@ -5,7 +5,9 @@ over multicast DNS and registers it as the remote MCP server named
 `hue-lights`.
 
 The plugin resolves `_hue-lights-mcp._tcp.local.` with `node:dgram`, using
-PTR, SRV, TXT, and A queries with a bounded timeout and retry budget. It
+PTR, SRV, TXT, and A queries with a bounded timeout and retry budget. The
+default UDP socket sets the multicast interface to `127.0.0.1` before sending
+each query so it discovers the loopback-only server advertisement. It
 accepts only the instance `Hue Lights MCP` with TXT records `path=/mcp` and
 `v=1`, ignores the resolved interface address, and registers the server at
 `http://127.0.0.1:<SRV-port>/mcp` with protocol `2026-07-28`.

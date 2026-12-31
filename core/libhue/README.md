@@ -1,8 +1,8 @@
 # core/libhue
 
 `libhue` is an async Rust client for the Philips Hue bridge local CLIP v2 HTTPS
-API. It covers certificate-fingerprint trust inputs, bridge resolution and SSDP
-discovery, typed read models, writable light and grouped-light state, scene
+API. It covers certificate-fingerprint trust inputs, bridge resolution and mDNS
+discovery with SSDP helpers, typed read models, writable light and grouped-light state, scene
 recall, scheduling resources (`smart_scene`, `behavior_instance`,
 `behavior_script`) and scene create/delete, read-only diagnostic resources,
 and the SSE event stream.
@@ -33,7 +33,7 @@ it are redacted; `Debug` and `Display` show `[REDACTED]`.
 
 1. The explicit value passed to it, such as the host CLI `--bridge` flag.
 2. `HUE_BRIDGE_HOST`, when set and non-empty.
-3. `None`, which tells the caller to run SSDP discovery.
+3. `None`, which tells the caller to run mDNS discovery.
 
 `BridgeEndpoint::parse` accepts `host`, `host:port`, and bracketed IPv6 forms
 such as `[fe80::1]:4430`. The default port is 443. It rejects whitespace,
@@ -41,11 +41,26 @@ control characters, paths, queries, fragments, user info, unbracketed IPv6
 with multiple colons, invalid IPv4-looking values, invalid hostname labels, and
 port `0` or values above `65535`.
 
-`discover_bridge` sends an SSDP `M-SEARCH` to `239.255.255.250:1900` and waits
-up to `DEFAULT_SSDP_TIMEOUT` (2 seconds). It accepts at most 64 response
-datagrams and 64 headers per datagram. Exactly one unique bridge endpoint must
-be advertised; zero matches return a `discovery` or `timeout` error, and
-multiple distinct bridges return a `discovery` error that lists the candidates.
+`discover_bridge` browses `_hue._tcp.local.` with the pinned `mdns_sd`
+`ServiceDaemon` and waits up to `DEFAULT_MDNS_TIMEOUT` (2 seconds) for resolved
+service events. For each resolved service it takes the IPv4 address from the
+resolved A records (`ScopedIp::V4`), not the UDP packet source address; IPv6
+addresses are ignored for the endpoint and IPv4 addresses are selected
+deterministically. The endpoint uses that IPv4 address and the SRV port. The
+TXT `bridgeid`, when present, is validated and recorded for identity and
+deduplication with case-insensitive comparison; missing `bridgeid` falls back
+to endpoint identity. Repeated resolved events for one bridge are
+deduplicated. Exactly one unique bridge must be advertised; zero matches return
+a `discovery` or `timeout` error, malformed or incomplete resolved events
+return a `discovery` error, and multiple distinct bridges return a `discovery`
+error that lists the candidates. The SSDP helpers remain available as
+`ssdp::discover_bridge`, `ssdp::discover_bridge_with_timeout`,
+`discover_bridge_at`, `parse_ssdp_response`, and `select_bridge`.
+
+The hermetic tests cover advertisement validation, IPv4 and IPv6 address
+selection, bridge deduplication and selection, zero-timeout validation, and
+override precedence. The `mdns_sd` browse path still needs live verification on
+the host through the Parallels VM network.
 
 ## Public API
 
@@ -63,7 +78,9 @@ multiple distinct bridges return a `discovery` error that lists the candidates.
 | `MutationResult` | Result of a light, grouped-light, or scene mutation |
 | `GroupView`, `GroupKind`, `build_group_views` | Unified room and zone views |
 | `EventStream`, `EventBatch`, `EventMessage`, `EventResource`, `EventOperation` | SSE event stream |
-| `discover_bridge`, `discover_bridge_with_timeout`, `discover_bridge_at`, `parse_ssdp_response`, `select_bridge` | SSDP discovery |
+| `discover_bridge`, `discover_bridge_with_timeout` | Default mDNS bridge discovery |
+| `discover_bridge_mdns`, `discover_bridge_mdns_with_timeout`, `build_mdns_advertisement`, `select_mdns_bridge`, `HUE_SERVICE_TYPE`, `DEFAULT_MDNS_TIMEOUT` | mDNS discovery |
+| `discover_bridge_at`, `parse_ssdp_response`, `select_bridge`, `BridgeAdvertisement`, `SSDP_M_SEARCH_REQUEST`, `DEFAULT_SSDP_TIMEOUT` | SSDP discovery helpers |
 | `bridge_tls_config` | Rustls client configuration pinned to a fingerprint |
 
 `HueClient::new` uses `HueClientOptions::default()`. `HueClient::with_options`
@@ -251,7 +268,7 @@ bazel test //core/libhue/... --nocache_test_results --test_output=errors --jobs=
 
 Live-bridge tests are marked `#[ignore]` and are not part of the default gate.
 Run them with `--test_arg=--ignored` after setting `HUE_LIVE_BRIDGE=1` and the
-trust variables, plus either `HUE_BRIDGE_HOST` or a reachable SSDP bridge.
+trust variables, plus either `HUE_BRIDGE_HOST` or a reachable mDNS bridge.
 Mutation roundtrip tests additionally require `HUE_LIVE_MUTATE=1`; each captures
 the original state, applies a scoped change, and restores the original state.
 Room and zone lifecycle mutation coverage also restores the first room's original

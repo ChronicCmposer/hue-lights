@@ -7,6 +7,7 @@ export const EXPECTED_PATH = "/mcp";
 export const EXPECTED_VERSION = "1";
 export const MDNS_ADDRESS = "224.0.0.251";
 export const MDNS_PORT = 5353;
+export const MDNS_MULTICAST_INTERFACE = "127.0.0.1";
 export const DEFAULT_QUERY_TIMEOUT_MS = 750;
 export const DEFAULT_QUERY_ATTEMPTS = 2;
 export const DEFAULT_RETRY_DELAY_MS = 100;
@@ -54,6 +55,7 @@ export interface UdpSocket {
   off?(event: string, listener: (...args: any[]) => void): unknown;
   removeListener?(event: string, listener: (...args: any[]) => void): unknown;
   bind(port: number, address: string, callback: () => void): void;
+  setMulticastInterface?(interfaceAddress: string): void;
   send(
     msg: Uint8Array,
     offset: number,
@@ -531,6 +533,9 @@ export async function resolveHueLightsMcp(
   try {
     const bound = await bindSocket(socket, queryOptions.timeoutMs, signal);
     if (!bound) return null;
+    if (typeof socket.setMulticastInterface === "function") {
+      socket.setMulticastInterface(MDNS_MULTICAST_INTERFACE);
+    }
     const ptrRecords = await queryRecords(
       socket,
       [{ name: SERVICE_TYPE, type: DNS_TYPE_PTR }],

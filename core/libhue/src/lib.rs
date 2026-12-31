@@ -3,6 +3,7 @@ pub mod endpoint;
 pub mod error;
 pub mod events;
 pub mod groups;
+pub mod mdns;
 pub mod models;
 pub mod mutations;
 pub mod resources;
@@ -49,10 +50,15 @@ pub use scheduling::{
 pub use state::{
     GroupedLightState, LightState, MAX_TRANSITION_DURATION_MS, SceneRecall,
 };
+pub use mdns::{
+    DEFAULT_MDNS_TIMEOUT, HUE_SERVICE_TYPE, build_mdns_advertisement, discover_bridge_mdns,
+    discover_bridge_mdns_with_timeout, select_mdns_bridge,
+};
+pub use mdns::discover_bridge_mdns as discover_bridge;
+pub use mdns::discover_bridge_mdns_with_timeout as discover_bridge_with_timeout;
 pub use ssdp::{
     BridgeAdvertisement, DEFAULT_SSDP_TIMEOUT, MAX_SSDP_DATAGRAM_BYTES, SSDP_M_SEARCH_REQUEST,
-    discover_bridge, discover_bridge_at, discover_bridge_with_timeout, parse_ssdp_response,
-    select_bridge,
+    discover_bridge_at, parse_ssdp_response, select_bridge,
 };
 pub use tls::bridge_tls_config;
 pub use trust::{

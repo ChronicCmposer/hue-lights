@@ -22,6 +22,13 @@ pub struct BridgeAdvertisement {
 }
 
 impl BridgeAdvertisement {
+    pub fn new(endpoint: BridgeEndpoint, bridge_id: Option<String>) -> Self {
+        Self {
+            endpoint,
+            bridge_id,
+        }
+    }
+
     pub fn endpoint(&self) -> &BridgeEndpoint {
         &self.endpoint
     }

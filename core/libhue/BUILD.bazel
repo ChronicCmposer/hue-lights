@@ -12,6 +12,7 @@ rust_library(
         "src/events.rs",
         "src/groups.rs",
         "src/lib.rs",
+        "src/mdns.rs",
         "src/models.rs",
         "src/mutations.rs",
         "src/resources.rs",
@@ -25,6 +26,7 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     deps = [
+        "//third_party/mdns_sd:mdns_sd",
         "//third_party/reqwest:reqwest",
         "//third_party/ring:ring",
         "//third_party/rustls:rustls",
@@ -57,6 +59,18 @@ rust_test(
     srcs = ["tests/ssdp_test.rs"],
     crate_name = "ssdp_test",
     crate_root = "tests/ssdp_test.rs",
+    edition = "2024",
+    deps = [
+        ":libhue",
+        "//third_party/tokio:tokio",
+    ],
+)
+
+rust_test(
+    name = "mdns_test",
+    srcs = ["tests/mdns_test.rs"],
+    crate_name = "mdns_test",
+    crate_root = "tests/mdns_test.rs",
     edition = "2024",
     deps = [
         ":libhue",
