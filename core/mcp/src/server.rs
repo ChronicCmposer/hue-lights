@@ -1,53 +1,32 @@
-use std::borrow::Cow;
-use std::collections::BTreeMap;
-use std::convert::Infallible;
-use std::future::Future;
+use std::cell::RefCell;
+use std::ffi::{CStr, CString};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::os::raw::{c_char, c_int, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr;
+use std::sync::{Arc, OnceLock};
+use std::thread;
 use std::time::Duration;
 
-use bytes::Bytes;
-use http::{Request, Response, StatusCode};
-use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt, Full, Limited};
 use hue_harness_core::{
     FileStateLogger, FileToolMetricsLogger, Harness, HarnessOptions, StateUpdateLogger,
     ToolExecutor, ToolMetricsLogger, ToolMetricsWarning, resolve_startup_with_discovery,
 };
 use hue_scheduler::{ScheduledJobOrigin, SchedulerStore};
-use hue_tools::{ToolDefinition, tool_definitions};
-use hyper::body::Incoming;
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hue_tools::tool_definitions;
 use libhue::{APPLICATION_KEY_ENV, BridgeTrustConfig, discover_bridge};
-use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, CustomNotification,
-    CustomRequest, CustomResult, ErrorCode, ErrorData, Implementation, JsonObject, ListToolsResult,
-    PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig, ServerNotification,
-    Tool,
-};
-use rmcp::service::RequestContext;
-use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
-use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
-use rmcp::{RoleServer, ServerHandler};
-use serde_json::Value;
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
-use tokio::task::{JoinHandle, JoinSet};
-use tokio_util::sync::CancellationToken;
-use tower_service::Service;
+use serde_json::{Value, json};
 
-use crate::advertisement::{Advertisement, Advertiser, MdnsAdvertiser, ServiceRecord};
 use crate::args::ServerOptions;
-use crate::notifier::{NotificationSource, Notifier};
 use crate::events::{
-    EVENTS_ACTIVE_METHOD, EVENTS_EVENT_METHOD, EVENTS_EXTENSION, EVENTS_HEARTBEAT_METHOD,
-    EVENTS_LIST_METHOD, EVENTS_STREAM_METHOD, EVENTS_TERMINATED_METHOD, EventSubscription,
-    EventsHub, HEARTBEAT_INTERVAL_MS, StreamRequest, SubscriptionTermination, active_params,
-    cancellation_request_id, event_params, events_extension_value, heartbeat_interval,
-    heartbeat_params, parse_events_stream_params, request_key_from_request_id,
-    terminated_params,
+    EventRecord, SCHEDULED_JOB_FINISHED_EVENT, event_type_definition, parse_event_stream_request,
+};
+use crate::libmcp::{
+    EventReplayCallback, LibmcpInstance, LibmcpServerOptions, ToolExecutorCallback,
+};
+use crate::notifier::{EventSink, NotificationSource, Notifier};
+use crate::service::{
+    INSTANCE_NAME, SERVICE_HOST_NAME, SERVICE_TYPE, mdns_txt_json,
 };
 use crate::state_path::resolve_paths;
 
@@ -56,464 +35,235 @@ mod build_info {
 }
 
 const SESSION_ID_META_KEY: &str = "ai.opencode/sessionID";
-const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_REQUEST_BODY_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_CONCURRENT_TOOL_CALLS: u32 = 1;
+const SHUTDOWN_TIMEOUT_MS: u32 = 5000;
 
-type McpService = StreamableHttpService<McpHandler, NeverSessionManager>;
+thread_local! {
+    static TOOL_RESULT: RefCell<Option<CString>> = const { RefCell::new(None) };
+    static REPLAY_RESULT: RefCell<Option<CString>> = const { RefCell::new(None) };
+}
 
-#[derive(Clone)]
-struct McpHandler {
-    executor: ToolExecutor,
+struct CallbackState {
+    executor: OnceLock<ToolExecutor>,
     trust: BridgeTrustConfig,
-    version: String,
-    tool_slots: Arc<Semaphore>,
-    events: EventsHub,
     source: NotificationSource,
-    heartbeat_interval: Duration,
 }
 
-impl McpHandler {
-    fn new(
-        executor: ToolExecutor,
-        trust: BridgeTrustConfig,
-        events: EventsHub,
-        source: NotificationSource,
-        heartbeat_interval: Duration,
-    ) -> Self {
-        Self {
-            executor,
-            trust,
-            version: build_info::VERSION.to_owned(),
-            tool_slots: Arc::new(Semaphore::new(1)),
-            events,
-            source,
-            heartbeat_interval,
-        }
+fn c_string_or_fallback(text: String) -> CString {
+    CString::new(text).unwrap_or_default()
+}
+
+fn set_tool_result(text: String) -> *const c_char {
+    TOOL_RESULT.with(|slot| {
+        let value = c_string_or_fallback(text);
+        let pointer = value.as_ptr();
+        *slot.borrow_mut() = Some(value);
+        pointer
+    })
+}
+
+fn set_replay_result(text: String) -> *const c_char {
+    REPLAY_RESULT.with(|slot| {
+        let value = c_string_or_fallback(text);
+        let pointer = value.as_ptr();
+        *slot.borrow_mut() = Some(value);
+        pointer
+    })
+}
+
+fn read_c_string(pointer: *const c_char, field: &str) -> Result<String, String> {
+    if pointer.is_null() {
+        return Err(format!("{field} must not be null"));
     }
+    unsafe { CStr::from_ptr(pointer) }
+        .to_str()
+        .map(str::to_owned)
+        .map_err(|_| format!("{field} must be valid UTF-8"))
 }
 
-fn mcp_tools() -> Vec<Tool> {
-    tool_definitions().into_iter().map(tool_from_definition).collect()
+fn internal_error_content(message: &str) -> String {
+    json!({
+        "ok": false,
+        "error": {
+            "category": "internal",
+            "message": message,
+        }
+    })
+    .to_string()
 }
 
-fn tool_from_definition(definition: ToolDefinition) -> Tool {
-    let schema = match definition.parameters() {
-        Value::Object(map) => map.clone(),
-        _ => JsonObject::new(),
-    };
-    Tool::new(
-        definition.name().to_owned(),
-        definition.description().to_owned(),
-        schema,
-    )
-}
-
-fn session_origin(context: &RequestContext<RoleServer>) -> Option<ScheduledJobOrigin> {
-    let value = context.meta.get(SESSION_ID_META_KEY)?;
-    let session_id = value.as_str()?;
+fn origin_from_metadata(metadata_json: &str) -> Option<ScheduledJobOrigin> {
+    let value: Value = serde_json::from_str(metadata_json).ok()?;
+    let session_id = value.get(SESSION_ID_META_KEY)?.as_str()?;
     ScheduledJobOrigin::new(session_id.to_owned()).ok()
 }
 
-fn call_tool_blocking(
-    executor: ToolExecutor,
-    trust: BridgeTrustConfig,
-    origin: Option<ScheduledJobOrigin>,
-    name: String,
-    arguments_json: String,
-) -> CallToolResult {
-    let outcome = executor.execute_json_with_job_origin(&name, &arguments_json, origin);
-    let content = trust.redact(outcome.content());
-    let block = ContentBlock::text(content);
-    if outcome.is_error() {
-        CallToolResult::error(vec![block])
-    } else {
-        CallToolResult::success(vec![block])
-    }
-}
-
-impl ServerHandler for McpHandler {
-    fn get_info(&self) -> ServerConfig {
-        let mut extensions = BTreeMap::new();
-        let extension = events_extension_value();
-        extensions.insert(
-            EVENTS_EXTENSION.to_owned(),
-            extension.as_object().cloned().unwrap_or_default(),
-        );
-        let capabilities = ServerCapabilities::builder()
-            .enable_tools()
-            .enable_extensions_with(extensions)
-            .build();
-        ServerConfig::new(capabilities)
-            .with_server_info(Implementation::new(
-                "hue-lights-mcp",
-                self.version.clone(),
-            ))
-            .with_protocol_version(ProtocolVersion::V_2026_07_28)
-    }
-
-    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
-        Cow::Owned(vec![ProtocolVersion::V_2026_07_28])
-    }
-
-    fn list_tools(
-        &self,
-        _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
-        std::future::ready(Ok(ListToolsResult::with_all_items(mcp_tools())))
-    }
-
-    fn on_custom_request(
-        &self,
-        request: CustomRequest,
-        context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<CustomResult, ErrorData>> + Send + '_ {
-        let events = self.events.clone();
-        let source = self.source.clone();
-        let heartbeat = self.heartbeat_interval;
-        async move {
-            match request.method.as_str() {
-                EVENTS_LIST_METHOD => events.evaluate_events_list(request.params.as_ref()),
-                EVENTS_STREAM_METHOD => {
-                    let request = parse_events_stream_params(request.params.as_ref())?;
-                    stream_events(events, source, request, context, heartbeat).await
-                }
-                _ => Err(ErrorData::new(
-                    ErrorCode::METHOD_NOT_FOUND,
-                    "Method not found",
-                    None,
-                )),
-            }
-        }
-    }
-
-    fn call_tool(
-        &self,
-        request: CallToolRequestParams,
-        context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> + Send + '_ {
-        let origin = session_origin(&context);
-        let executor = self.executor.clone();
-        let trust = self.trust.clone();
-        let tool_slots = self.tool_slots.clone();
-        let name = request.name.to_string();
-        let arguments_json = Value::Object(request.arguments.unwrap_or_default()).to_string();
-        async move {
-            let permit = tool_slots
-                .acquire_owned()
-                .await
-                .map_err(|_| ErrorData::internal_error("tool execution gate closed", None))?;
-            match tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                call_tool_blocking(executor, trust, origin, name, arguments_json)
-            })
-            .await
-            {
-                Ok(result) => Ok(result.into()),
-                Err(error) => Err(ErrorData::internal_error(
-                    format!("tool execution task failed: {error}"),
-                    None,
-                )),
-            }
-        }
-    }
-}
-
-async fn send_event_notification(
-    peer: &rmcp::service::Peer<RoleServer>,
-    method: &str,
-    params: Value,
-) -> Result<(), ErrorData> {
-    let notification =
-        ServerNotification::CustomNotification(CustomNotification::new(method, Some(params)));
-    peer.send_notification(notification)
-        .await
-        .map_err(|error| ErrorData::internal_error(format!("event notification failed: {error}"), None))
-}
-
-async fn stream_events(
-    events: EventsHub,
-    source: NotificationSource,
-    request: StreamRequest,
-    context: RequestContext<RoleServer>,
-    heartbeat: Duration,
-) -> Result<CustomResult, ErrorData> {
-    let subscription_id = context.id.clone().into_json_value();
-    let request_key = request_key_from_request_id(&subscription_id);
-    let session_id = request.session_id().to_owned();
-    let requested_cursor = request.cursor().map(str::to_owned);
-    let mut subscription: EventSubscription = events.subscribe(request, request_key).map_err(|_| {
-        ErrorData::new(
-            ErrorCode(-32024),
-            "too many event streams",
-            None,
-        )
-    })?;
-    let plan = {
-        let source = source.clone();
-        tokio::task::spawn_blocking(move || {
-            source.replay_plan(&session_id, requested_cursor.as_deref())
-        })
-        .await
-        .map_err(|error| {
-            ErrorData::internal_error(format!("event replay task failed: {error}"), None)
-        })?
-        .map_err(|error| {
-            ErrorData::internal_error(format!("event replay failed: {error}"), None)
-        })?
-    };
-    let cursor = plan.cursor().map(str::to_owned);
-    let truncated = plan.truncated();
-    events.replay(subscription.id(), truncated, plan.records());
-    let pending_ids = plan.pending_ids().to_vec();
-    if !pending_ids.is_empty()
-        && matches!(
-            subscription.termination(),
-            SubscriptionTermination::Live
-        )
-    {
-        let source = source.clone();
-        tokio::task::spawn_blocking(move || source.acknowledge(&pending_ids))
-            .await
-            .map_err(|error| {
-                ErrorData::internal_error(
-                    format!("event replay acknowledgement task failed: {error}"),
-                    None,
-                )
-            })?
-            .map_err(|error| {
-                ErrorData::internal_error(
-                    format!("event replay acknowledgement failed: {error}"),
-                    None,
-                )
-            })?;
-    }
-    let interval = heartbeat_interval(heartbeat);
-    let heartbeat_ms = interval.as_millis() as u64;
-    let active = active_params(
-        cursor.as_deref(),
-        truncated,
-        heartbeat_ms,
-        &subscription_id,
-    );
-    send_event_notification(&context.peer, EVENTS_ACTIVE_METHOD, active).await?;
-    let mut receiver = subscription
-        .take_receiver()
-        .ok_or_else(|| ErrorData::internal_error("event stream receiver unavailable", None))?;
-    let mut heartbeat_tick = tokio::time::interval(interval);
-    heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    heartbeat_tick.tick().await;
-    let mut last_cursor = cursor;
-    let cancel = subscription.cancel_token();
-    loop {
-        tokio::select! {
-            biased;
-            _ = context.ct.cancelled() => {
-                return Err(ErrorData::new(
-                    ErrorCode(-32800),
-                    "Request cancelled",
-                    None,
-                ));
-            }
-            _ = cancel.cancelled() => {
-                match subscription.termination() {
-                    SubscriptionTermination::Cancelled => {
-                        return Err(ErrorData::new(
-                            ErrorCode(-32800),
-                            "Request cancelled",
-                            None,
-                        ));
-                    }
-                    _ => {
-                        let terminated = terminated_params(&subscription_id);
-                        let _ = send_event_notification(
-                            &context.peer,
-                            EVENTS_TERMINATED_METHOD,
-                            terminated,
-                        )
-                        .await;
-                        return Err(ErrorData::internal_error("event stream terminated", None));
-                    }
-                }
-            }
-            maybe = receiver.recv() => {
-                match maybe {
-                    Some(record) => {
-                        last_cursor = Some(record.cursor().to_owned());
-                        let params = event_params(&record, &subscription_id);
-                        send_event_notification(&context.peer, EVENTS_EVENT_METHOD, params).await?;
-                    }
-                    None => {
-                        let terminated = terminated_params(&subscription_id);
-                        let _ = send_event_notification(
-                            &context.peer,
-                            EVENTS_TERMINATED_METHOD,
-                            terminated,
-                        )
-                        .await;
-                        return Err(ErrorData::internal_error("event stream terminated", None));
-                    }
-                }
-            }
-            _ = heartbeat_tick.tick() => {
-                let params = heartbeat_params(last_cursor.as_deref(), &subscription_id);
-                send_event_notification(&context.peer, EVENTS_HEARTBEAT_METHOD, params).await?;
-            }
-        }
-    }
-}
-
-fn error_response(
-    status: StatusCode,
-    message: &'static str,
-) -> Response<BoxBody<Bytes, Infallible>> {
-    let body: BoxBody<Bytes, Infallible> = Full::new(Bytes::from_static(message.as_bytes())).boxed();
-    Response::builder()
-        .status(status)
-        .header("content-type", "text/plain")
-        .body(body)
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()).boxed()))
-}
-
-async fn handle_request(
-    request: Request<Incoming>,
-    mut service: McpService,
-    events: EventsHub,
-) -> Result<Response<BoxBody<Bytes, Infallible>>, Infallible> {
-    if request.uri().path() != "/mcp" {
-        return Ok(error_response(StatusCode::NOT_FOUND, "not found"));
-    }
-    if request.method() != http::Method::POST {
-        return service.call(request).await;
-    }
-    let (parts, body) = request.into_parts();
-    let collected = match Limited::new(body, MAX_REQUEST_BODY_BYTES).collect().await {
-        Ok(collected) => collected.to_bytes(),
-        Err(_) => return Ok(error_response(StatusCode::PAYLOAD_TOO_LARGE, "payload too large")),
-    };
-    if let Some(request_key) = cancellation_request_id(&collected) {
-        events.cancel_request(&request_key);
-        let response = Response::builder()
-            .status(StatusCode::ACCEPTED)
-            .body(Full::new(Bytes::new()).boxed())
-            .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()).boxed()));
-        return Ok(response);
-    }
-    let rebuilt = Request::from_parts(parts, Full::new(collected));
-    service.call(rebuilt).await
-}
-
-async fn handle_connection(
-    stream: TcpStream,
-    service: McpService,
-    events: EventsHub,
-    cancel: CancellationToken,
-) {
-    let io = TokioIo::new(stream);
-    let connection = http1::Builder::new().serve_connection(
-        io,
-        service_fn(move |request| {
-            let service = service.clone();
-            let events = events.clone();
-            async move { handle_request(request, service, events).await }
-        }),
-    );
-    tokio::pin!(connection);
-    tokio::select! {
-        _ = connection.as_mut() => {}
-        _ = cancel.cancelled() => {
-            connection.as_mut().graceful_shutdown();
-            let _ = connection.await;
-        }
-    }
-}
-
-async fn accept_loop(
-    listener: TcpListener,
-    service: McpService,
-    events: EventsHub,
-    cancel: CancellationToken,
-) {
-    let mut connections = JoinSet::new();
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => break,
-            accepted = listener.accept() => {
-                match accepted {
-                    Ok((stream, _)) => {
-                        let service = service.clone();
-                        let events = events.clone();
-                        let cancel = cancel.clone();
-                        connections.spawn(handle_connection(stream, service, events, cancel));
-                    }
-                    Err(_) => {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                }
-            }
-            Some(_) = connections.join_next(), if !connections.is_empty() => {}
-        }
-    }
-    let _ = tokio::time::timeout(Duration::from_secs(2), async {
-        while connections.join_next().await.is_some() {}
+fn event_record_json(record: &EventRecord) -> String {
+    json!({
+        "eventId": record.event_id(),
+        "name": SCHEDULED_JOB_FINISHED_EVENT,
+        "timestamp": record.timestamp(),
+        "data": record.data(),
+        "cursor": record.cursor(),
     })
-    .await;
-    connections.abort_all();
-    while connections.join_next().await.is_some() {}
+    .to_string()
 }
 
-fn redact_secret(secret: &str, text: &str) -> String {
-    if secret.is_empty() {
-        text.to_owned()
-    } else {
-        text.replace(secret, "[REDACTED]")
+unsafe extern "C" fn tool_executor_callback(
+    user_data: *mut c_void,
+    tool_name: *const c_char,
+    arguments_json: *const c_char,
+    request_metadata_json: *const c_char,
+    out_is_error: *mut c_int,
+) -> *const c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if user_data.is_null() {
+            return Err("tool callback state is unavailable".to_owned());
+        }
+        let state = unsafe { &*(user_data as *const CallbackState) };
+        let tool_name = read_c_string(tool_name, "tool_name")?;
+        let arguments_json = read_c_string(arguments_json, "arguments_json")?;
+        let metadata_json = read_c_string(request_metadata_json, "request_metadata_json")?;
+        let origin = origin_from_metadata(&metadata_json);
+        let executor = state
+            .executor
+            .get()
+            .ok_or_else(|| "tool executor is not ready".to_owned())?;
+        let outcome = executor.execute_json_with_job_origin(&tool_name, &arguments_json, origin);
+        let content = state.trust.redact(outcome.content());
+        Ok::<_, String>((content, outcome.is_error()))
+    }));
+    let (content, is_error) = match outcome {
+        Ok(Ok(value)) => value,
+        Ok(Err(message)) => (internal_error_content(&message), true),
+        Err(_) => (internal_error_content("tool execution panicked"), true),
+    };
+    if !out_is_error.is_null() {
+        unsafe { *out_is_error = if is_error { 1 } else { 0 } };
+    }
+    set_tool_result(content)
+}
+
+unsafe extern "C" fn event_replay_callback(
+    user_data: *mut c_void,
+    request_json: *const c_char,
+    out_result_json: *mut *const c_char,
+    out_error_message: *mut *const c_char,
+) -> c_int {
+    if !out_result_json.is_null() {
+        unsafe { *out_result_json = ptr::null() };
+    }
+    if !out_error_message.is_null() {
+        unsafe { *out_error_message = ptr::null() };
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if user_data.is_null() {
+            return Err("event replay callback state is unavailable".to_owned());
+        }
+        let state = unsafe { &*(user_data as *const CallbackState) };
+        let request_json = read_c_string(request_json, "request_json")?;
+        let value: Value = serde_json::from_str(&request_json)
+            .map_err(|error| format!("invalid event replay request: {error}"))?;
+        let request = parse_event_stream_request(&value)?;
+        let plan = state
+            .source
+            .replay_plan(request.session_id(), request.cursor())
+            .map_err(|error| error.to_string())?;
+        let events: Vec<Value> = plan
+            .records()
+            .iter()
+            .map(|record| {
+                json!({
+                    "eventId": record.event_id(),
+                    "name": SCHEDULED_JOB_FINISHED_EVENT,
+                    "timestamp": record.timestamp(),
+                    "data": record.data(),
+                    "cursor": record.cursor(),
+                })
+            })
+            .collect();
+        let response = json!({
+            "events": events,
+            "status": {
+                "cursor": plan.cursor(),
+                "truncated": plan.truncated(),
+                "hasMore": false,
+            },
+        })
+        .to_string();
+        if !plan.pending_ids().is_empty() {
+            state
+                .source
+                .acknowledge(plan.pending_ids())
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(response)
+    }));
+    match result {
+        Ok(Ok(response)) => {
+            let pointer = set_replay_result(response);
+            if !out_result_json.is_null() {
+                unsafe { *out_result_json = pointer };
+            }
+            0
+        }
+        Ok(Err(message)) => {
+            let pointer = set_replay_result(message);
+            if !out_error_message.is_null() {
+                unsafe { *out_error_message = pointer };
+            }
+            1
+        }
+        Err(_) => {
+            let pointer = set_replay_result("event replay callback panicked".to_owned());
+            if !out_error_message.is_null() {
+                unsafe { *out_error_message = pointer };
+            }
+            1
+        }
+    }
+}
+
+fn normalize_libmcp_error(message: String) -> String {
+    match message.strip_prefix("failed to bind HTTP listener on ") {
+        Some(rest) => format!("failed to bind loopback HTTP listener on {rest}"),
+        None => message,
+    }
+}
+
+struct LibmcpEventSink {
+    server: Arc<OnceLock<Arc<LibmcpInstance>>>,
+}
+
+impl EventSink for LibmcpEventSink {
+    fn active_for_session(&self, _session_id: &str) -> bool {
+        true
+    }
+
+    fn publish(&self, record: EventRecord) -> usize {
+        let Some(server) = self.server.get() else {
+            return 0;
+        };
+        match server.publish_event(&event_record_json(&record)) {
+            Ok(()) => 1,
+            Err(_) => 0,
+        }
     }
 }
 
 pub struct Server {
     address: SocketAddr,
-    cancel: CancellationToken,
-    runtime: Option<tokio::runtime::Runtime>,
-    accept_task: Option<JoinHandle<()>>,
     harness: Option<Harness>,
-    advertisement: Option<Box<dyn Advertisement>>,
-    events: EventsHub,
+    libmcp: Option<Arc<LibmcpInstance>>,
     notifier: Option<Notifier>,
+    callback_state: Arc<CallbackState>,
 }
 
 impl Server {
     pub fn start<F>(options: &ServerOptions, env: &F) -> Result<Self, String>
     where
         F: Fn(&str) -> Option<String>,
-    {
-        Self::start_with_advertiser(options, env, &MdnsAdvertiser)
-    }
-
-    pub fn start_with_advertiser<F, A>(
-        options: &ServerOptions,
-        env: &F,
-        advertiser: &A,
-    ) -> Result<Self, String>
-    where
-        F: Fn(&str) -> Option<String>,
-        A: Advertiser + ?Sized,
-    {
-        Self::start_with_advertiser_and_heartbeat(
-            options,
-            env,
-            advertiser,
-            Duration::from_millis(HEARTBEAT_INTERVAL_MS),
-        )
-    }
-
-    pub fn start_with_advertiser_and_heartbeat<F, A>(
-        options: &ServerOptions,
-        env: &F,
-        advertiser: &A,
-        heartbeat: Duration,
-    ) -> Result<Self, String>
-    where
-        F: Fn(&str) -> Option<String>,
-        A: Advertiser + ?Sized,
     {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -527,19 +277,21 @@ impl Server {
                 discover_bridge,
             ))
             .map_err(|error| error.to_string())?;
+        drop(runtime);
         let (endpoint, trust) = resolution.into_parts();
         let paths = resolve_paths(options.state_dir(), env)?;
-        let listener = runtime
-            .block_on(TcpListener::bind(("127.0.0.1", options.port())))
-            .map_err(|error| {
-                format!(
-                    "failed to bind loopback HTTP listener on 127.0.0.1:{}: {error}",
-                    options.port()
-                )
-            })?;
-        let address = listener
-            .local_addr()
-            .map_err(|error| format!("failed to read loopback HTTP address: {error}"))?;
+        let preflight = if options.port() == 0 {
+            None
+        } else {
+            Some(
+                std::net::TcpListener::bind(("127.0.0.1", options.port())).map_err(|error| {
+                    format!(
+                        "failed to bind loopback HTTP listener on 127.0.0.1:{}: {error}",
+                        options.port()
+                    )
+                })?,
+            )
+        };
         let app_key = env(APPLICATION_KEY_ENV).unwrap_or_default();
         let secrets = [app_key.as_str()];
         let logger: Arc<dyn StateUpdateLogger> =
@@ -564,83 +316,173 @@ impl Server {
             .with_logger(logger)
             .with_scheduler_store(scheduler_store.clone())
             .with_tool_metrics(metrics_logger, warning);
-        let harness = Harness::start(harness_options).map_err(|error| error.to_string())?;
-        let events = EventsHub::new();
+        let harness = match Harness::start(harness_options) {
+            Ok(harness) => harness,
+            Err(error) => return Err(error.to_string()),
+        };
         let source = NotificationSource::new(scheduler_store, vec![app_key.clone()]);
-        let notifier = match Notifier::start(source.clone(), events.clone()) {
+        let state = Arc::new(CallbackState {
+            executor: OnceLock::new(),
+            trust: trust.clone(),
+            source: source.clone(),
+        });
+        let _ = state.executor.set(harness.tool_executor());
+        let tools_json = match serde_json::to_string(
+            &tool_definitions()
+                .iter()
+                .map(|definition| definition.to_json())
+                .collect::<Vec<_>>(),
+        ) {
+            Ok(text) => text,
+            Err(error) => {
+                let _ = harness.shutdown();
+                return Err(format!("failed to encode Hue tool definitions: {error}"));
+            }
+        };
+        let events_json = match serde_json::to_string(&vec![event_type_definition()]) {
+            Ok(text) => text,
+            Err(error) => {
+                let _ = harness.shutdown();
+                return Err(format!("failed to encode Hue event definitions: {error}"));
+            }
+        };
+        let bind_address = match CString::new("127.0.0.1") {
+            Ok(value) => value,
+            Err(_) => {
+                let _ = harness.shutdown();
+                return Err("loopback bind address is invalid".to_owned());
+            }
+        };
+        let tools_c = match CString::new(tools_json) {
+            Ok(value) => value,
+            Err(_) => {
+                let _ = harness.shutdown();
+                return Err("Hue tool definitions contain a NUL byte".to_owned());
+            }
+        };
+        let events_c = match CString::new(events_json) {
+            Ok(value) => value,
+            Err(_) => {
+                let _ = harness.shutdown();
+                return Err("Hue event definitions contain a NUL byte".to_owned());
+            }
+        };
+        let service_type = match CString::new(SERVICE_TYPE) {
+            Ok(value) => value,
+            Err(_) => {
+                let _ = harness.shutdown();
+                return Err("mDNS service type is invalid".to_owned());
+            }
+        };
+        let instance_name = match CString::new(INSTANCE_NAME) {
+            Ok(value) => value,
+            Err(_) => {
+                let _ = harness.shutdown();
+                return Err("mDNS instance name is invalid".to_owned());
+            }
+        };
+        let host_name = match CString::new(SERVICE_HOST_NAME) {
+            Ok(value) => value,
+            Err(_) => {
+                let _ = harness.shutdown();
+                return Err("mDNS host name is invalid".to_owned());
+            }
+        };
+        let txt_json = match CString::new(mdns_txt_json()) {
+            Ok(value) => value,
+            Err(_) => {
+                let _ = harness.shutdown();
+                return Err("mDNS TXT records contain a NUL byte".to_owned());
+            }
+        };
+        let server_slot = Arc::new(OnceLock::new());
+        let sink = LibmcpEventSink {
+            server: Arc::clone(&server_slot),
+        };
+        let mut notifier = match Notifier::start(source, sink) {
             Ok(notifier) => notifier,
             Err(error) => {
                 let _ = harness.shutdown();
                 return Err(error);
             }
         };
-        let handler = McpHandler::new(
-            harness.tool_executor(),
-            trust,
-            events.clone(),
-            source,
-            heartbeat,
-        );
-        let cancel = CancellationToken::new();
-        let config = StreamableHttpServerConfig::default()
-            .with_legacy_session_mode(false)
-            .with_json_response(true)
-            .with_stateless_protocol_metadata_required(true)
-            .with_cancellation_token(cancel.clone());
-        let service = StreamableHttpService::new(
-            move || Ok(handler.clone()),
-            Arc::new(NeverSessionManager::default()),
-            config,
-        );
-        let accept_cancel = cancel.clone();
-        let accept_task = runtime.spawn(accept_loop(listener, service, events.clone(), accept_cancel));
-        let mut server = Self {
-            address,
-            cancel,
-            runtime: Some(runtime),
-            accept_task: Some(accept_task),
-            harness: Some(harness),
-            advertisement: None,
-            events,
-            notifier: Some(notifier),
+        drop(preflight);
+        let callback_user_data = Arc::as_ptr(&state).cast_mut().cast::<c_void>();
+        let tool_executor: ToolExecutorCallback = tool_executor_callback;
+        let event_replay: EventReplayCallback = event_replay_callback;
+        let raw_options = LibmcpServerOptions {
+            bind_address: bind_address.as_ptr(),
+            port: options.port(),
+            tools_json: tools_c.as_ptr(),
+            tool_executor: Some(tool_executor),
+            events_json: events_c.as_ptr(),
+            event_replay: Some(event_replay),
+            mdns_service_type: service_type.as_ptr(),
+            mdns_instance_name: instance_name.as_ptr(),
+            mdns_host_name: host_name.as_ptr(),
+            mdns_txt_json: txt_json.as_ptr(),
+            user_data: callback_user_data,
+            max_concurrent_tool_calls: MAX_CONCURRENT_TOOL_CALLS,
+            shutdown_timeout_ms: SHUTDOWN_TIMEOUT_MS,
+            max_request_body_bytes: MAX_REQUEST_BODY_BYTES,
         };
-        let record = ServiceRecord::new(address.port());
-        match advertiser.advertise(&record) {
-            Ok(advertisement) => server.advertisement = Some(advertisement),
+        let libmcp = match LibmcpInstance::new(&raw_options)
+            .map_err(normalize_libmcp_error)
+            .and_then(|instance| {
+                let instance = Arc::new(instance);
+                instance.start().map_err(normalize_libmcp_error)?;
+                Ok(instance)
+            }) {
+            Ok(instance) => instance,
             Err(error) => {
-                let _ = server.shutdown();
-                return Err(format!("mDNS advertisement failed: {error}"));
+                let _ = notifier.shutdown();
+                let _ = harness.shutdown();
+                return Err(error);
             }
-        }
-        Ok(server)
+        };
+        let port = match libmcp.port() {
+            Ok(port) => port,
+            Err(error) => {
+                let _ = notifier.shutdown();
+                let _ = libmcp.stop();
+                let _ = harness.shutdown();
+                return Err(normalize_libmcp_error(error));
+            }
+        };
+        let _ = server_slot.set(Arc::clone(&libmcp));
+        let address = SocketAddr::from(([127, 0, 0, 1], port));
+        Ok(Self {
+            address,
+            harness: Some(harness),
+            libmcp: Some(libmcp),
+            notifier: Some(notifier),
+            callback_state: state,
+        })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
         self.address
     }
 
-    pub fn events(&self) -> EventsHub {
-        self.events.clone()
+    pub fn publish_event(&self, record: &EventRecord) -> Result<(), String> {
+        let server = self
+            .libmcp
+            .as_ref()
+            .ok_or_else(|| "server is not running".to_owned())?;
+        server.publish_event(&event_record_json(record))
     }
 
     pub fn shutdown(mut self) -> Result<(), String> {
-        let advertisement_result = self.unregister_advertisement();
         let notifier_result = self.stop_notifier();
-        self.events.shutdown();
-        self.stop_accept();
-        let accept_result = self.join_accept();
+        let libmcp_result = self.stop_libmcp();
         let harness_result = match self.harness.take() {
             Some(harness) => harness
                 .shutdown()
                 .map_err(|error| format!("harness shutdown failed: {error}")),
             None => Ok(()),
         };
-        if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_timeout(Duration::from_secs(2));
-        }
         notifier_result?;
-        advertisement_result?;
-        accept_result?;
+        libmcp_result?;
         harness_result?;
         Ok(())
     }
@@ -652,46 +494,32 @@ impl Server {
         }
     }
 
-    fn unregister_advertisement(&mut self) -> Result<(), String> {
-        match self.advertisement.take() {
-            Some(mut advertisement) => advertisement.unregister(),
-            None => Ok(()),
-        }
-    }
-
-    fn stop_accept(&self) {
-        self.cancel.cancel();
-    }
-
-    fn join_accept(&mut self) -> Result<(), String> {
-        let Some(task) = self.accept_task.take() else {
+    fn stop_libmcp(&mut self) -> Result<(), String> {
+        let Some(server) = self.libmcp.take() else {
             return Ok(());
         };
-        let Some(runtime) = self.runtime.as_ref() else {
-            return Ok(());
-        };
-        runtime.block_on(async {
-            match tokio::time::timeout(Duration::from_secs(5), task).await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(error)) => Err(format!("MCP accept task failed: {error}")),
-                Err(_) => Err("MCP accept task did not stop in time".to_owned()),
-            }
-        })
+        let result = server.stop();
+        drop(server);
+        result
     }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.unregister_advertisement();
         let _ = self.stop_notifier();
-        self.events.shutdown();
-        self.stop_accept();
+        let _ = self.stop_libmcp();
         if let Some(harness) = self.harness.take() {
             let _ = harness.shutdown();
         }
-        if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_timeout(Duration::from_secs(2));
-        }
+        let _ = &self.callback_state;
+    }
+}
+
+fn redact_secret(secret: &str, text: &str) -> String {
+    if secret.is_empty() {
+        text.to_owned()
+    } else {
+        text.replace(secret, "[REDACTED]")
     }
 }
 
@@ -738,7 +566,7 @@ where
     };
     eprintln!("hue-lights-mcp: listening on http://{}/mcp", server.local_addr());
     while !shutdown_signal_received() {
-        std::thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(20));
     }
     match server.shutdown() {
         Ok(()) => 0,

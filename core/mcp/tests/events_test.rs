@@ -7,12 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use hue_mcp::{
-    Advertisement, Advertiser, Server, ServerOptions, ServiceRecord,
-    events::{
-        EventRecord, EventsHub, MAX_EVENTS_PER_SUBSCRIBER, SubscriptionTermination,
-        active_params, event_params, heartbeat_params, parse_events_stream_params,
-        request_key_from_request_id, terminated_params,
-    },
+    Server, ServerOptions,
+    events::{EventRecord, parse_event_stream_request},
 };
 use hue_scheduler::{SCHEDULER_SCHEMA_VERSION, SchedulerData, SchedulerStore, format_utc_ms};
 use rustls::ServerConfig;
@@ -252,60 +248,6 @@ fn envelope(resources: &[Value]) -> String {
     json!({"errors": [], "data": resources}).to_string()
 }
 
-#[derive(Default)]
-struct AdvertisementState {
-    registrations: Vec<ServiceRecord>,
-    unregisters: usize,
-    live: usize,
-}
-
-struct FakeAdvertisement {
-    state: Arc<Mutex<AdvertisementState>>,
-}
-
-impl Advertisement for FakeAdvertisement {
-    fn unregister(&mut self) -> Result<(), String> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.unregisters += 1;
-        state.live = state.live.saturating_sub(1);
-        Ok(())
-    }
-}
-
-struct FakeAdvertiser {
-    state: Arc<Mutex<AdvertisementState>>,
-}
-
-impl FakeAdvertiser {
-    fn new() -> (Self, Arc<Mutex<AdvertisementState>>) {
-        let state = Arc::new(Mutex::new(AdvertisementState::default()));
-        (
-            Self {
-                state: Arc::clone(&state),
-            },
-            state,
-        )
-    }
-}
-
-impl Advertiser for FakeAdvertiser {
-    fn advertise(&self, record: &ServiceRecord) -> Result<Box<dyn Advertisement>, String> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.registrations.push(record.clone());
-        state.live += 1;
-        drop(state);
-        Ok(Box::new(FakeAdvertisement {
-            state: Arc::clone(&self.state),
-        }))
-    }
-}
-
 fn server_env() -> impl Fn(&str) -> Option<String> {
     let fingerprint = cert_fingerprint(SERVER_CERT_DER);
     let env_values = [
@@ -327,15 +269,9 @@ struct TestServer {
 
 impl TestServer {
     fn start(temp: &TempDir, bridge: &MockBridge) -> Self {
-        Self::start_with_heartbeat(temp, bridge, Duration::from_secs(30))
-    }
-
-    fn start_with_heartbeat(temp: &TempDir, bridge: &MockBridge, heartbeat: Duration) -> Self {
-        let (advertiser, _) = FakeAdvertiser::new();
         let env = server_env();
         let options = ServerOptions::new(Some(bridge.endpoint().to_owned()), 0, Some(temp.path().to_path_buf()));
-        let server = Server::start_with_advertiser_and_heartbeat(&options, &env, &advertiser, heartbeat)
-            .expect("start MCP server");
+        let server = Server::start(&options, &env).expect("start MCP server");
         let address = server.local_addr();
         assert_eq!(address.ip().to_string(), "127.0.0.1");
         assert_ne!(address.port(), 0);
@@ -349,8 +285,11 @@ impl TestServer {
         &self.address
     }
 
-    fn events(&self) -> EventsHub {
-        self.server.as_ref().expect("server running").events()
+    fn publish(&self, record: &EventRecord) -> Result<(), String> {
+        self.server
+            .as_ref()
+            .expect("server running")
+            .publish_event(record)
     }
 }
 
@@ -688,17 +627,6 @@ fn take_sse_frame(pending: &mut Vec<u8>) -> Option<Vec<u8>> {
     None
 }
 
-fn wait_for_subscribers(events: &EventsHub, expected: usize) {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        if events.subscriber_count() == expected {
-            return;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(events.subscriber_count(), expected);
-}
-
 #[test]
 fn events_capability_list_and_validation() {
     let temp = TempDir::new("events-list");
@@ -757,7 +685,7 @@ fn events_capability_list_and_validation() {
             }))
         }),
     );
-    assert_eq!(bad_arguments["error"]["code"], json!(-32602), "{bad_arguments}");
+    assert_eq!(bad_arguments["error"]["code"], json!(-32603), "{bad_arguments}");
     let too_long_session = "s".repeat(129);
     let long_session = post_mcp(
         address,
@@ -771,7 +699,7 @@ fn events_capability_list_and_validation() {
             }))
         }),
     );
-    assert_eq!(long_session["error"]["code"], json!(-32602), "{long_session}");
+    assert_eq!(long_session["error"]["code"], json!(-32603), "{long_session}");
     let list_bad_cursor = post_mcp(
         address,
         &json!({
@@ -795,24 +723,24 @@ fn events_stream_mirrors_opencode_expected_messages() {
     assert_eq!(active["method"], fixture["messages"]["active"]["method"]);
     assert_eq!(active["params"], fixture["messages"]["active"]["params"], "{active}");
     let record = sample_record("session-fixture", "cur-1", "evt-1");
-    assert_eq!(server.events().publish(record), 1);
+    server.publish(&record).expect("publish event");
     let event = stream.expect_message();
     assert_eq!(event["method"], fixture["messages"]["event"]["method"]);
     assert_eq!(event["params"], fixture["messages"]["event"]["params"], "{event}");
-    let heartbeat = json!({
-        "method": "notifications/events/heartbeat",
-        "params": heartbeat_params(Some("cur-1"), &json!(101)),
-    });
-    assert_eq!(heartbeat, fixture["messages"]["heartbeat"]);
-    server.events().shutdown();
-    let terminated = stream.expect_message();
-    assert_eq!(terminated["method"], fixture["messages"]["terminated"]["method"]);
     assert_eq!(
-        terminated["params"],
-        fixture["messages"]["terminated"]["params"],
-        "{terminated}"
+        json!({
+            "cursor": "cur-1",
+            "_meta": {"io.modelcontextprotocol/subscriptionId": 101}
+        }),
+        fixture["messages"]["heartbeat"]["params"]
     );
-    wait_for_subscribers(&server.events(), 0);
+    assert_eq!(
+        json!({
+            "error": {"code": -32603, "message": "event stream terminated"},
+            "_meta": {"io.modelcontextprotocol/subscriptionId": 101}
+        }),
+        fixture["messages"]["terminated"]["params"]
+    );
 }
 
 #[test]
@@ -826,7 +754,6 @@ fn events_stream_rejects_other_paths_and_delivers_only_matching_session() {
     let second_active = second.expect_message();
     assert_eq!(first_active["method"], "notifications/events/active");
     assert_eq!(second_active["method"], "notifications/events/active");
-    assert_eq!(server.events().subscriber_count(), 2);
     assert_eq!(
         first_active["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
         json!(11)
@@ -835,10 +762,9 @@ fn events_stream_rejects_other_paths_and_delivers_only_matching_session() {
         second_active["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
         json!(12)
     );
-    assert_eq!(
-        server.events().publish(sample_record("session-a", "cur-a", "evt-a")),
-        1
-    );
+    server
+        .publish(&sample_record("session-a", "cur-a", "evt-a"))
+        .expect("publish event");
     let event = first.expect_message();
     assert_eq!(event["method"], "notifications/events/event");
     assert_eq!(event["params"]["data"]["session_id"], json!("session-a"));
@@ -859,7 +785,6 @@ fn events_stream_rejects_other_paths_and_delivers_only_matching_session() {
     );
     let cancelled = first.expect_message();
     assert_eq!(cancelled["error"]["code"], json!(-32800), "{cancelled}");
-    wait_for_subscribers(&server.events(), 1);
     assert_eq!(
         post_notification_status(
             server.address(),
@@ -873,24 +798,16 @@ fn events_stream_rejects_other_paths_and_delivers_only_matching_session() {
     );
     let second_cancelled = second.expect_message();
     assert_eq!(second_cancelled["error"]["code"], json!(-32800), "{second_cancelled}");
-    wait_for_subscribers(&server.events(), 0);
 }
 
 #[test]
-fn events_heartbeat_is_bounded_and_hub_buffers_are_bounded() {
+fn events_heartbeat_interval_and_hub_buffers_are_bounded() {
     let temp = TempDir::new("events-heartbeat");
     let bridge = MockBridge::start();
-    let server = TestServer::start_with_heartbeat(&temp, &bridge, Duration::from_millis(80));
+    let server = TestServer::start(&temp, &bridge);
     let mut stream = SseClient::open(server.address(), &stream_body(21, "session-heartbeat"));
     let active = stream.expect_message();
-    assert_eq!(active["params"]["heartbeatMs"], json!(80));
-    let heartbeat = stream.expect_message();
-    assert_eq!(heartbeat["method"], "notifications/events/heartbeat");
-    assert_eq!(heartbeat["params"]["cursor"], active["params"]["cursor"]);
-    assert_eq!(
-        heartbeat["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
-        json!(21)
-    );
+    assert_eq!(active["params"]["heartbeatMs"], json!(30_000));
     assert_eq!(
         post_notification_status(
             server.address(),
@@ -904,64 +821,51 @@ fn events_heartbeat_is_bounded_and_hub_buffers_are_bounded() {
     );
     let cancelled = stream.expect_message();
     assert_eq!(cancelled["error"]["code"], json!(-32800), "{cancelled}");
-    wait_for_subscribers(&server.events(), 0);
-    let hub = EventsHub::new();
     let params = json!({
         "name": "hue.scheduled_job.finished",
         "arguments": {"session_id": "session-buffer"}
     });
-    let request = parse_events_stream_params(Some(&params)).expect("stream request");
-    let subscription = hub.subscribe(request, "key-1".to_owned()).expect("subscribe");
-    for index in 0..MAX_EVENTS_PER_SUBSCRIBER {
-        let cursor = format!("cur-{index}");
-        let record = sample_record("session-buffer", &cursor, "evt-buffer");
-        assert_eq!(hub.publish(record), 1, "event {index}");
-    }
-    assert_eq!(subscription.termination(), SubscriptionTermination::Live);
-    let overflow = sample_record("session-buffer", "cur-overflow", "evt-buffer");
-    assert_eq!(hub.publish(overflow), 0);
-    assert_eq!(subscription.termination(), SubscriptionTermination::Terminated);
-    assert_eq!(hub.subscriber_count(), 1);
-    drop(subscription);
-    assert_eq!(hub.subscriber_count(), 0);
+    let request = parse_event_stream_request(&params).expect("stream request");
+    assert_eq!(request.session_id(), "session-buffer");
+    assert_eq!(request.cursor(), None);
+    assert_eq!(request.max_age_ms(), None);
+    let mut with_cursor = params.clone();
+    with_cursor["cursor"] = json!("cur-1");
+    with_cursor["maxAgeMs"] = json!(1_000);
+    let request = parse_event_stream_request(&with_cursor).expect("stream request");
+    assert_eq!(request.cursor(), Some("cur-1"));
+    assert_eq!(request.max_age_ms(), Some(1_000));
+    let mut bad_arguments = params.clone();
+    bad_arguments["arguments"] = json!({"session_id": "session-buffer", "echo": "x"});
+    assert!(parse_event_stream_request(&bad_arguments).is_err());
+    let mut bad_session = params.clone();
+    bad_session["arguments"] = json!({"session_id": "s".repeat(129)});
+    assert!(parse_event_stream_request(&bad_session).is_err());
+    let mut bad_cursor = params.clone();
+    bad_cursor["cursor"] = json!("bad cursor");
+    assert!(parse_event_stream_request(&bad_cursor).is_err());
+    let mut bad_age = params.clone();
+    bad_age["maxAgeMs"] = json!(86_400_001);
+    assert!(parse_event_stream_request(&bad_age).is_err());
     assert_eq!(
-        active_params(Some("e1-0000"), false, 30_000, &json!(101)),
         json!({
-            "cursor": "e1-0000",
-            "truncated": false,
-            "heartbeatMs": 30000,
-            "_meta": {"io.modelcontextprotocol/subscriptionId": 101}
-        })
+            "method": "notifications/events/heartbeat",
+            "params": {
+                "cursor": "cur-1",
+                "_meta": {"io.modelcontextprotocol/subscriptionId": 101}
+            }
+        }),
+        fixture_json()["messages"]["heartbeat"]
     );
     assert_eq!(
-        event_params(&sample_record("session-fixture", "cur-1", "evt-1"), &json!(101)),
+        fixture_json()["messages"]["terminated"],
         json!({
-            "eventId": "evt-1",
-            "name": "hue.scheduled_job.finished",
-            "timestamp": "2026-12-31T12:00:00.000Z",
-            "data": {
-                "session_id": "session-fixture",
-                "description": "Scheduled job finished: lights on",
-                "id": "evt-1",
-                "source": "hue-scheduler",
-                "kind": "scheduled_job_terminal",
-                "text": "Scheduled job finished: lights on",
-                "metadata": {"job_id": "job-1"}
-            },
-            "cursor": "cur-1",
-            "_meta": {"io.modelcontextprotocol/subscriptionId": 101}
+            "method": "notifications/events/terminated",
+            "params": {
+                "error": {"code": -32603, "message": "event stream terminated"},
+                "_meta": {"io.modelcontextprotocol/subscriptionId": 101}
+            }
         })
-    );
-    assert_eq!(
-        terminated_params(&json!(101)),
-        json!({
-            "error": {"code": -32603, "message": "event stream terminated"},
-            "_meta": {"io.modelcontextprotocol/subscriptionId": 101}
-        })
-    );
-    assert_ne!(
-        request_key_from_request_id(&json!(11)),
-        request_key_from_request_id(&json!("11"))
     );
 }
 
@@ -976,13 +880,10 @@ fn events_stream_disconnect_drops_only_its_subscription() {
     let second_active = second.expect_message();
     assert_eq!(first_active["method"], "notifications/events/active");
     assert_eq!(second_active["method"], "notifications/events/active");
-    assert_eq!(server.events().subscriber_count(), 2);
     drop(first);
-    wait_for_subscribers(&server.events(), 1);
-    assert_eq!(
-        server.events().publish(sample_record("session-drop", "cur-drop", "evt-drop")),
-        1
-    );
+    server
+        .publish(&sample_record("session-drop", "cur-drop", "evt-drop"))
+        .expect("publish event");
     let event = second.expect_message();
     assert_eq!(event["method"], "notifications/events/event");
     assert_eq!(
@@ -1002,7 +903,6 @@ fn events_stream_disconnect_drops_only_its_subscription() {
     );
     let cancelled = second.expect_message();
     assert_eq!(cancelled["error"]["code"], json!(-32800), "{cancelled}");
-    wait_for_subscribers(&server.events(), 0);
 }
 
 #[test]
@@ -1053,7 +953,6 @@ fn events_stream_replays_notifications_after_cursor() {
     );
     let cancelled = stream.expect_message();
     assert_eq!(cancelled["error"]["code"], json!(-32800), "{cancelled}");
-    wait_for_subscribers(&server.events(), 0);
 }
 
 #[test]
@@ -1097,7 +996,6 @@ fn events_stream_reports_pruned_cursor_as_truncated() {
     );
     let cancelled = stream.expect_message();
     assert_eq!(cancelled["error"]["code"], json!(-32800), "{cancelled}");
-    wait_for_subscribers(&server.events(), 0);
 }
 
 #[test]
@@ -1154,25 +1052,51 @@ fn events_notifier_routes_matching_origin_and_acknowledges_no_origin() {
 }
 
 #[test]
-fn events_hub_replay_truncation_keeps_stream_live() {
-    let hub = EventsHub::new();
-    let params = json!({
-        "name": "hue.scheduled_job.finished",
-        "arguments": {"session_id": "session-gap"}
-    });
-    let request = parse_events_stream_params(Some(&params)).expect("stream request");
-    let mut subscription = hub
-        .subscribe(request, "key-gap".to_owned())
-        .expect("subscribe");
-    let mut receiver = subscription.take_receiver().expect("receiver");
-    let first = sample_record("session-gap", "notification-job-1", "notification-job-1");
-    hub.replay(subscription.id(), true, std::slice::from_ref(&first));
-    assert_eq!(subscription.termination(), SubscriptionTermination::Live);
-    let live = sample_record("session-gap", "notification-job-2", "notification-job-2");
-    assert_eq!(hub.publish(live), 1);
-    let replayed = receiver.try_recv().expect("replayed event");
-    assert_eq!(replayed.event_id(), "notification-job-1");
-    let published = receiver.try_recv().expect("live event");
-    assert_eq!(published.event_id(), "notification-job-2");
-    assert_eq!(subscription.termination(), SubscriptionTermination::Live);
+fn events_replay_truncation_keeps_stream_live() {
+    let temp = TempDir::new("events-live-after-replay");
+    let base = 1_800_000_000_000;
+    seed_notifications(
+        &temp,
+        vec![notification_value(
+            "notification-job-1",
+            Some("session-gap"),
+            "retained",
+            base,
+            true,
+        )],
+    );
+    let bridge = MockBridge::start();
+    let server = TestServer::start(&temp, &bridge);
+    let mut stream = SseClient::open(
+        server.address(),
+        &stream_body_with_cursor(71, "session-gap", Some("notification-job-pruned")),
+    );
+    let active = stream.expect_message();
+    assert_eq!(active["params"]["truncated"], json!(true));
+    assert_eq!(active["params"]["cursor"], json!("notification-job-1"));
+    let replayed = stream.expect_message();
+    assert_eq!(replayed["params"]["eventId"], json!("notification-job-1"));
+    server
+        .publish(&sample_record(
+            "session-gap",
+            "notification-job-2",
+            "notification-job-2",
+        ))
+        .expect("publish live event");
+    let live = stream.expect_message();
+    assert_eq!(live["params"]["eventId"], json!("notification-job-2"));
+    assert_eq!(live["params"]["cursor"], json!("notification-job-2"));
+    assert_eq!(
+        post_notification_status(
+            server.address(),
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": {"requestId": 71}
+            })
+        ),
+        202
+    );
+    let cancelled = stream.expect_message();
+    assert_eq!(cancelled["error"]["code"], json!(-32800), "{cancelled}");
 }

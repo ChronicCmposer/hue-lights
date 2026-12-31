@@ -7,3 +7,4 @@ build --platforms=//platforms:linux_aarch64_musl
 build --extra_execution_platforms=//platforms:linux_aarch64_gnu,//platforms:linux_aarch64_musl
 build --workspace_status_command=./bazel-bin/third_party/workspace-tools/workspace_status
 build:release --workspace_status_command="./bazel-bin/third_party/workspace-tools/workspace_status --stamped --branch main"
+build --@rules_rust//rust/settings:extra_rustc_flag=-Cmetadata=huemcp

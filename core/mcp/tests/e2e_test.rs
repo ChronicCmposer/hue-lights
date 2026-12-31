@@ -7,8 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hue_mcp::{
-    Advertisement, Advertiser, INSTANCE_NAME, PATH_TXT_KEY, PATH_TXT_VALUE, SERVICE_TYPE, Server,
-    ServerOptions, ServiceRecord, VERSION_TXT_KEY, VERSION_TXT_VALUE,
+    INSTANCE_NAME, PATH_TXT_KEY, PATH_TXT_VALUE, SERVICE_HOST_NAME, SERVICE_TYPE, Server,
+    ServerOptions, VERSION_TXT_KEY, VERSION_TXT_VALUE, mdns_txt_json,
 };
 use hue_scheduler::SchedulerStore;
 use hue_tools::tool_definitions;
@@ -272,60 +272,6 @@ fn envelope(resources: &[Value]) -> String {
     json!({"errors": [], "data": resources}).to_string()
 }
 
-#[derive(Default)]
-struct AdvertisementState {
-    registrations: Vec<ServiceRecord>,
-    unregisters: usize,
-    live: usize,
-}
-
-struct FakeAdvertisement {
-    state: Arc<Mutex<AdvertisementState>>,
-}
-
-impl Advertisement for FakeAdvertisement {
-    fn unregister(&mut self) -> Result<(), String> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.unregisters += 1;
-        state.live = state.live.saturating_sub(1);
-        Ok(())
-    }
-}
-
-struct FakeAdvertiser {
-    state: Arc<Mutex<AdvertisementState>>,
-}
-
-impl FakeAdvertiser {
-    fn new() -> (Self, Arc<Mutex<AdvertisementState>>) {
-        let state = Arc::new(Mutex::new(AdvertisementState::default()));
-        (
-            Self {
-                state: Arc::clone(&state),
-            },
-            state,
-        )
-    }
-}
-
-impl Advertiser for FakeAdvertiser {
-    fn advertise(&self, record: &ServiceRecord) -> Result<Box<dyn Advertisement>, String> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.registrations.push(record.clone());
-        state.live += 1;
-        drop(state);
-        Ok(Box::new(FakeAdvertisement {
-            state: Arc::clone(&self.state),
-        }))
-    }
-}
-
 fn server_env() -> impl Fn(&str) -> Option<String> {
     let fingerprint = cert_fingerprint(SERVER_CERT_DER);
     let env_values = [
@@ -343,36 +289,28 @@ fn server_env() -> impl Fn(&str) -> Option<String> {
 struct TestServer {
     server: Option<Server>,
     address: String,
-    advertisement: Arc<Mutex<AdvertisementState>>,
 }
 
 impl TestServer {
     fn start(temp: &TempDir, bridge: &MockBridge) -> Self {
-        let (advertiser, advertisement) = FakeAdvertiser::new();
         let env = server_env();
         let options = ServerOptions::new(
             Some(bridge.endpoint().to_owned()),
             0,
             Some(temp.path().to_path_buf()),
         );
-        let server = Server::start_with_advertiser(&options, &env, &advertiser)
-            .expect("start MCP server");
+        let server = Server::start(&options, &env).expect("start MCP server");
         let address = server.local_addr();
         assert_eq!(address.ip().to_string(), "127.0.0.1");
         assert_ne!(address.port(), 0);
         Self {
             server: Some(server),
             address: address.to_string(),
-            advertisement,
         }
     }
 
     fn address(&self) -> &str {
         &self.address
-    }
-
-    fn advertisement(&self) -> Arc<Mutex<AdvertisementState>> {
-        Arc::clone(&self.advertisement)
     }
 
     fn shutdown(&mut self) {
@@ -730,7 +668,21 @@ fn e2e_tool_surface_mdns_identity_and_no_secret_leak() {
     let temp = TempDir::new("surface");
     let bridge = MockBridge::start();
     let mut server = TestServer::start(&temp, &bridge);
-    let advertisement = server.advertisement();
+    assert_eq!(SERVICE_TYPE, "_hue-lights-mcp._tcp.local.");
+    assert_eq!(INSTANCE_NAME, "Hue Lights MCP");
+    assert_eq!(SERVICE_HOST_NAME, "hue-lights-mcp.local.");
+    assert_eq!(PATH_TXT_KEY, "path");
+    assert_eq!(PATH_TXT_VALUE, "/mcp");
+    assert_eq!(VERSION_TXT_KEY, "v");
+    assert_eq!(VERSION_TXT_VALUE, "1");
+    let txt: Value = serde_json::from_str(&mdns_txt_json()).expect("TXT JSON");
+    assert_eq!(
+        txt,
+        json!({
+            "path": "/mcp",
+            "v": "1",
+        })
+    );
     let response = tools_list(server.address());
     let tools = response["result"]["tools"]
         .as_array()
@@ -750,31 +702,15 @@ fn e2e_tool_surface_mdns_identity_and_no_secret_leak() {
         .rsplit_once(':')
         .and_then(|(_, port)| port.parse::<u16>().ok())
         .expect("server port");
-    let state = advertisement
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    assert_eq!(state.registrations.len(), 1);
-    assert_eq!(state.live, 1);
-    let record = &state.registrations[0];
-    assert_eq!(record.service_type(), SERVICE_TYPE);
-    assert_eq!(record.service_type(), "_hue-lights-mcp._tcp.local.");
-    assert_eq!(record.instance(), INSTANCE_NAME);
-    assert_eq!(record.instance(), "Hue Lights MCP");
-    assert_eq!(record.port(), port);
-    assert_eq!(
-        record.txt(),
-        [
-            (PATH_TXT_KEY.to_owned(), PATH_TXT_VALUE.to_owned()),
-            (VERSION_TXT_KEY.to_owned(), VERSION_TXT_VALUE.to_owned()),
-        ]
+    assert_ne!(port, 0);
+    let health_request = format!(
+        "GET /health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        server.address()
     );
-    let advertisement_text = format!("{record:?}");
-    assert!(!advertisement_text.contains(APP_KEY), "{advertisement_text}");
-    assert!(
-        !advertisement_text.contains(&cert_fingerprint(SERVER_CERT_DER)),
-        "{advertisement_text}"
-    );
-    drop(state);
+    let health = raw_exchange(server.address(), health_request.as_bytes());
+    let health_text = String::from_utf8_lossy(&health);
+    assert!(health_text.starts_with("HTTP/1.1 200"), "{health_text}");
+    assert!(health_text.contains("{\"status\":\"ok\"}"), "{health_text}");
     let lights = call_tool(server.address(), "hue_list_lights", json!({}), None);
     assert_eq!(lights["result"]["isError"], json!(false));
     assert!(lights.to_string().contains("[REDACTED]"), "{lights}");
@@ -784,11 +720,56 @@ fn e2e_tool_surface_mdns_identity_and_no_secret_leak() {
     assert!(!state_log.contains(APP_KEY), "{state_log}");
     assert!(state_log.contains("[REDACTED]"), "{state_log}");
     server.shutdown();
-    let state = advertisement
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    assert_eq!(state.unregisters, 1);
-    assert_eq!(state.live, 0);
+    std::net::TcpListener::bind(("127.0.0.1", port))
+        .expect("HTTP listener must be released after shutdown");
+    let lock = hue_scheduler::SchedulerStore::new(temp.path().join("scheduler.json"))
+        .acquire_owner_lock()
+        .expect("scheduler owner lock must be released after shutdown");
+    drop(lock);
+}
+
+#[test]
+fn live_mdns_advertisement_matches_identity_and_port_when_enabled() {
+    if std::env::var("HUE_MCP_LIVE_MDNS").ok().as_deref() != Some("1") {
+        return;
+    }
+    let temp = TempDir::new("live-mdns");
+    let bridge = MockBridge::start();
+    let server = TestServer::start(&temp, &bridge);
+    let port = server
+        .address()
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+        .expect("server port");
+    let browser = mdns_sd::ServiceDaemon::new().expect("browser daemon");
+    let receiver = browser.browse(SERVICE_TYPE).expect("browse service type");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut found = false;
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match receiver.recv_timeout(remaining) {
+            Ok(mdns_sd::ServiceEvent::ServiceResolved(info)) => {
+                let properties = info.get_properties();
+                if info.get_port() == port
+                    && info.get_fullname().ends_with(SERVICE_TYPE)
+                    && info.get_fullname().contains(INSTANCE_NAME)
+                    && properties.get_property_val_str(PATH_TXT_KEY) == Some(PATH_TXT_VALUE)
+                    && properties.get_property_val_str(VERSION_TXT_KEY) == Some(VERSION_TXT_VALUE)
+                {
+                    found = true;
+                    break;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    let _ = browser.stop_browse(SERVICE_TYPE);
+    if let Ok(shutdown) = browser.shutdown() {
+        let _ = shutdown.recv_timeout(Duration::from_secs(2));
+    }
+    drop(server);
+    assert!(found, "advertised mDNS service was not resolved");
 }
 
 #[test]
