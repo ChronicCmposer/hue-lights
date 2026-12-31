@@ -23,6 +23,9 @@ func TestPluginBundleKeepsNodeDgramExternal(t *testing.T) {
 		[]byte("Hue Lights MCP"),
 		[]byte("2026-07-28"),
 		[]byte("http://127.0.0.1:"),
+		[]byte("hue-lights scheduled jobs "),
+		[]byte("automation_create"),
+		[]byte("hue.scheduled_job.finished"),
 	} {
 		if !bytes.Contains(bundled, needle) {
 			t.Fatalf("bundle missing %q", needle)
