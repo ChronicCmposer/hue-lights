@@ -17,10 +17,47 @@ changes. When no URL is discovered, no `hue-lights` server is registered. All
 timers, in-flight queries, and the transform registration are owned by the
 plugin setup scope and stopped or disposed on plugin reload and cancellation.
 
+## Per-session scheduled-job wakeup
+
+The plugin registers a `ctx.session.hook("context")` hook. On each model
+request it lists automations for the session and, while no matching Hue event
+watch exists, appends a system part with a concise instruction containing the
+exact session ID and the exact `automation_create` request to create:
+
+- automation name `hue-lights scheduled jobs <sessionID>`;
+- event trigger `{ "type": "event", "server": "hue-lights", "event":
+  "hue.scheduled_job.finished", "args": { "session_id": "<sessionID>" } }`;
+- prompt action with the owning session as its default target and the prompt
+  `A scheduled Hue job finished. Use the event JSON below to report the result
+  and take any follow-up action the user asked for.`
+
+The model creates the watch from its local session, which satisfies
+OpenCode's `opencode_watch_mcp_event` permission; the plugin cannot create the
+watch itself. The instruction is not injected again once a matching Hue event
+watch exists. Listing failures, malformed listings, permission denial, and
+service errors leave the plugin running without injecting a duplicate
+instruction.
+
+The plugin subscribes to `session.deleted` and, for the deleted session's
+directory, removes only automations named for that session with the matching
+Hue event trigger. Unrelated automations are never removed, and delete or list
+failures are limited to the affected automation. The hook registration, event
+subscription, discovery timers, and transform registration are owned by the
+plugin setup scope and disposed on plugin reload.
+
+The live OpenCode automation flow is an opt-in manual check: with a running
+`hue-lights-mcp` server and this plugin loaded, a session should show the
+instruction, create the named Hue event watch after approval, and receive
+`hue.scheduled_job.finished` prompts only for its own scheduled jobs. The
+default test suite uses mocked plugin context, session, automation service, and
+event stream and needs no OpenCode runtime.
+
 Modules:
 
-- `index.ts` registers the transform, starts discovery, and returns the scope
-  cleanup function.
+- `index.ts` registers the transform, context hook, and `session.deleted`
+  subscription, starts discovery, and returns the scope cleanup function.
+- `automation.ts` defines the per-session automation name, create request,
+  instruction text, matching rules, and `session.deleted` cleanup.
 - `resolver.ts` encodes and parses DNS-SD messages, validates the service
   identity and TXT records, and builds the loopback URL.
 - `discovery.ts` owns the retry, periodic refresh, change notification, and

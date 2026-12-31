@@ -41,8 +41,10 @@ go_test(
         "$(rootpath :resolver.test.ts)",
         "$(rootpath :discovery.test.ts)",
         "$(rootpath :plugin.test.ts)",
+        "$(rootpath :automation.test.ts)",
     ],
     data = [
+        ":automation.test.ts",
         ":discovery.test.ts",
         ":plugin.test.ts",
         ":resolver.test.ts",

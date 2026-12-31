@@ -1,6 +1,6 @@
 ---
 status: planned
-phase: 9
+phase: 10
 updated: 2026-12-31
 ---
 
@@ -370,7 +370,7 @@ OpenCode 2.6.7 facts confirmed during grilling:
 
 ### Phase P10: per-session automation instruction and cleanup
 
-- [ ] P10.1 Confirm the exact OpenCode 2.6.7 model-facing automation creation tool name/request
+- [x] P10.1 Confirm the exact OpenCode 2.6.7 model-facing automation creation tool name/request
   shape and plugin API (`ctx.session.hook("context")`, `ctx.experimental.automation.list/delete`,
   event subscription for `session.deleted`). Implement the context hook so that when a session
   has no existing matching automation, it appends a system part with a concise instruction that
@@ -379,20 +379,20 @@ OpenCode 2.6.7 facts confirmed during grilling:
   "hue.scheduled_job.finished", args: { session_id: <sessionID> } }`, action prompt using the
   owning session default target, with the agreed safe prompt text. Do not inject a duplicate
   instruction once a matching automation exists; avoid exposing unrelated session data.
-- [ ] P10.2 Use the naming convention `hue-lights scheduled jobs <sessionID>` for plugin-created
+- [x] P10.2 Use the naming convention `hue-lights scheduled jobs <sessionID>` for plugin-created
   automations. Handle model permission denial, malformed listings, duplicate automations, and
   automation-service errors without crashing the plugin. On `session.deleted`, list and remove
   only matching Hue-named automations for that session/directory; never remove unrelated
   automations. Ensure all event subscriptions and timers are scope-owned and cleaned up.
-- [ ] P10.3 Add Bun tests with mocked plugin context/session/automation service covering first
+- [x] P10.3 Add Bun tests with mocked plugin context/session/automation service covering first
   context injection with exact session ID, no injection when a matching automation exists,
   prompt/trigger request shape, repeated requests/idempotence, tool/permission failure handling,
   naming, deletion cleanup scope, and reload/disposal cleanup. Keep the live automation check
   documented as an opt-in manual verification (no default OpenCode runtime dependency).
-- [ ] P10.4 Verify the plugin build/tests with
+- [x] P10.4 Verify the plugin build/tests with
   `bazel build //core/opencode-plugin/hue-lights-mcp/... --jobs=1` and
   `bazel test //core/opencode-plugin/hue-lights-mcp/... //tools/dot-opencode/... --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P10.5 Review the diff, classify and log defects (`P10-NN` or `No defects found.`), update
+- [x] P10.5 Review the diff, classify and log defects (`P10-NN` or `No defects found.`), update
   the plan copies, and commit locally.
 
 ### Phase P11: container image and release binary
@@ -481,6 +481,7 @@ OpenCode 2.6.7 facts confirmed during grilling:
 
 ## Notes
 
+- 2026-12-31: Phase P10 complete (P10.1-P10.5). Implemented the per-session automation wakeup in the `hue-lights-mcp` OpenCode plugin: `automation.ts` defines the settled session instruction, `automation_create` request name `hue-lights scheduled jobs <sessionID>`, event trigger `{ server: "hue-lights", event: "hue.scheduled_job.finished", args: { session_id } }`, prompt action with the agreed prompt text and default owning-session target, matching rules, and `session.deleted` cleanup; `index.ts` registers a `ctx.session.hook("context")` that lists session automations and appends the instruction system part only while no matching Hue watch exists, subscribes to `session.deleted` to delete only Hue-named watches for the deleted session's directory with per-entry error isolation, tolerates listing, permission, delete, and service failures without crashing, and owns the hook registration, event subscription, timer, and transform cleanup in the setup scope. Added Bun tests with mocked plugin context, session, automation service, and event stream covering first injection with the exact session ID, request shape, no injection when a matching watch exists, repeated-request behavior, malformed and failed listing handling, matching helpers, deletion scope and directory preference, delete/list failure continuation, and disposal cleanup; documented the opt-in live OpenCode check and updated the bundle assertions and README. Verification: `bazel build //core/opencode-plugin/hue-lights-mcp/... --jobs=1` passed (13 targets); `bazel test //core/opencode-plugin/hue-lights-mcp/... //tools/dot-opencode/... --jobs=1 --nocache_test_results --test_output=errors` passed 5/5; `bazel test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 2/2. Review found no defects; no open Critical or High defect; committed locally; Phase P11 may proceed.
 - 2026-12-31: Phase P9 review rework. Moved the deployable `hue-lights-mcp` OpenCode plugin source from `tools/dot-opencode/plugins/hue-lights-mcp/` to the product location `core/opencode-plugin/hue-lights-mcp/`, removed its `tools/dot-opencode` stage entry and README bullet so this repository's sessions no longer stage it, and kept the bundle/test targets at `//core/opencode-plugin/hue-lights-mcp/...`. Phase P12 deployment still bundles `plugins/hue-lights-mcp/index.js` from `//core/opencode-plugin/hue-lights-mcp:index`. Verification: `bazel build //core/opencode-plugin/hue-lights-mcp/... //tools/dot-opencode/... --jobs=1` passed (13 targets); `bazel test //core/opencode-plugin/hue-lights-mcp/... //tools/dot-opencode/... --jobs=1 --nocache_test_results --test_output=errors` passed 5/5; `bazel test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 2/2.
 - 2026-12-31: Phase P9 complete (P9.1-P9.5). Added the project-local `hue-lights-mcp` OpenCode plugin under `tools/dot-opencode/plugins/hue-lights-mcp/` with a `node:dgram` DNS-SD resolver, a scope-owned discovery lifecycle, and the `ctx.mcp.transform` registration that supplies the remote `hue-lights` server (protocol 2026-07-28) using the current discovered URL and removes it when no service is found. The resolver encodes DNS queries and parses PTR/SRV/TXT/A responses with compression, loop and size bounds, bounded timeout/retry, exact instance `Hue Lights MCP` validation, exact TXT `path=/mcp` and `v=1` validation, and loopback `http://127.0.0.1:<SRV-port>/mcp` construction ignoring the resolved interface address; discovery retries until found, refreshes about every 30 seconds, reports only URL changes, aborts in-flight queries, and stops timers on cleanup. Added Bun tests with mocked UDP sockets, scheduler, and plugin context for record parsing, malformed/missing TXT rejection, wrong-instance rejection, bounded timeout/retry, abort, retry-until-found, periodic re-resolution, URL-change reload, unchanged URL no reload, and scope disposal; added the release-plugin-style bundle and Go test targets plus stage entry and README updates. Verification: `bazel build //tools/dot-opencode/plugins/hue-lights-mcp/... --jobs=1` passed (4 targets); `bazel test //tools/dot-opencode/plugins/hue-lights-mcp/... //tools/dot-opencode/... --jobs=1 --nocache_test_results --test_output=errors` passed 5/5; `bazel test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 2/2. Review found no defects; no open Critical or High defect; committed locally; Phase P10 may proceed.
 - 2026-12-31: Phase P8 complete (P8.1-P8.6). Added the `core/mcp` scheduler notifier background thread that waits on the scheduler store wake generation with a bounded poll fallback, processes pending notifications oldest-first, acknowledges no-origin and malformed-origin notifications without events, builds harness-compatible bounded redacted `hue-scheduler`/`scheduled_job_terminal` frames for valid origins, publishes events only to active matching `session_id` streams before acknowledging, and stops cleanly before harness shutdown. Moved the harness notification frame builder into `hue_harness_core` as a shared `notification_frame` module with configurable `NotificationFrameLimits` so harness defaults stay unchanged and event frames fit event text/metadata/data bounds. Used the scheduler notification store as the replay source with notification IDs as event IDs and cursors, stable ordering, retained pending plus delivered replay, `active` `truncated: true` for pruned cursors, bounded replay queues, and no new state file; replay acknowledges pending notifications only after enqueueing and leaves the stream live after gap truncation. Added hermetic notifier tests with a temporary scheduler store and raw MCP event stream tests covering origin routing, no-origin/malformed acknowledgement, redaction, frame size bounds, cursor/pruned replay, duplicate event IDs, notifier wake/shutdown, concurrent store reads, and gap-truncated live delivery; documented the notifier, replay contract, and cursor semantics in `core/mcp/README.md`. Verification: `bazel build //core/mcp/... --jobs=1` passed (8 targets); `bazel test //core/mcp/... --jobs=1 --nocache_test_results --test_output=errors` passed 5/5; `bazel test //core/mcp:events_test //core/mcp:notifier_test --jobs=1 --nocache_test_results --test_output=errors` passed 2/2; `bazel test //core/harness:notifications_test //core/harness:host_test //core/harness:host_binary_test //core/harness:e2e_test --jobs=1 --nocache_test_results --test_output=errors` passed 4/4; `bazel test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 2/2. Review fixed two Medium defects (`P8-01` gap truncation terminating live event delivery and `P8-02` harness frame defaults exceeding event bounds); no open Critical or High defect; committed locally; Phase P9 may proceed.
