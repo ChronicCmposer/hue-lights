@@ -65,7 +65,7 @@ package(default_visibility = ["//visibility:public"])
 rust_library(
     name = "indexmap",
     srcs = glob(["src/**/*.rs"]),
-    crate_features = ["default", "std"],
+    crate_features = ["default", "serde", "std"],
     crate_name = "indexmap",
     crate_root = "src/lib.rs",
     edition = "2024",
@@ -80,6 +80,7 @@ rust_library(
     deps = [
         "@equivalent//:equivalent",
         "@hashbrown//:hashbrown",
+        "@serde_core//:serde_core",
     ],
 )
 """ % (version,)

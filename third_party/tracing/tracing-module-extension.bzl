@@ -65,7 +65,12 @@ package(default_visibility = ["//visibility:public"])
 rust_library(
     name = "tracing",
     srcs = glob(["src/**/*.rs"]),
-    crate_features = ["std"],
+    crate_features = [
+        "attributes",
+        "default",
+        "std",
+        "tracing-attributes",
+    ],
     crate_name = "tracing",
     crate_root = "src/lib.rs",
     edition = "2018",
@@ -80,6 +85,7 @@ rust_library(
     version = "%s",
     deps = [
         "@pin_project_lite//:pin_project_lite",
+        "@tracing_attributes//:tracing_attributes",
         "@tracing_core//:tracing_core",
     ],
 )

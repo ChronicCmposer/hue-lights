@@ -1,6 +1,6 @@
 ---
 status: planned
-phase: 2
+phase: 3
 updated: 2026-12-31
 ---
 
@@ -193,21 +193,21 @@ OpenCode 2.6.7 facts confirmed during grilling:
 
 ### Phase P3: complete rmcp runtime closure and verify pinned builds
 
-- [ ] P3.1 Add the remaining crates required by the minimal `rmcp` server/transport feature set:
+- [x] P3.1 Add the remaining crates required by the minimal `rmcp` server/transport feature set:
   `async_trait`, `futures`, `jiff` and `jiff_core` as needed, `rand` and `rand_core`, `sse_stream`,
   `tokio_stream`, `uuid`, and any closure member discovered by the generated dependency graph.
   Add or update only the existing pin features needed by `rmcp` (for example `tokio` `macros`,
   `tokio_util` `codec`, `serde` `rc`, and `indexmap` serde support) while preserving existing
   consumers' behavior. No crate build scripts or host tools are allowed.
-- [ ] P3.2 Complete the `rmcp` rendered `BUILD.bazel` dependency list and feature flags from
+- [x] P3.2 Complete the `rmcp` rendered `BUILD.bazel` dependency list and feature flags from
   P2/P3, wire all remaining module extensions into `MODULE.bazel`, and update
   `third_party/README.md`. If a crate requires a committed patch or overlay, declare it in
   `third_party/BUILD.bazel` and add verifier inputs.
-- [ ] P3.3 Verify the complete pinned stack builds:
+- [x] P3.3 Verify the complete pinned stack builds:
   `bazel build @rmcp//:rmcp @mdns_sd//:mdns_sd --jobs=1`,
   `bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test --jobs=1 --nocache_test_results --test_output=errors`,
   and `bazel run //tools:verify --jobs=1` after the affected targets build.
-- [ ] P3.4 Review the diff, classify and log defects (`P3-NN` or `No defects found.`), update
+- [x] P3.4 Review the diff, classify and log defects (`P3-NN` or `No defects found.`), update
   the plan copies, and commit locally.
 
 ### Phase P4: scheduler origin metadata and notification provenance
@@ -482,3 +482,4 @@ OpenCode 2.6.7 facts confirmed during grilling:
 
 - 2026-12-31: Phase P1 complete (P1.1-P1.4). Added source-only per-crate pins for `mdns_sd`, `fastrand`, `flume`, `if_addrs`, `socket_pktinfo`, and `spin` under `third_party/`; wired their extensions into `MODULE.bazel`; documented the mDNS pin closure in `third_party/README.md`. Verification: `bazel build @mdns_sd//:mdns_sd @fastrand//:fastrand @flume//:flume @if_addrs//:if_addrs @socket_pktinfo//:socket_pktinfo @spin//:spin --jobs=1` passed (6 targets); `bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test --jobs=1 --nocache_test_results --test_output=errors` passed 96/96. Review found no defects; no open Critical or High defect; committed locally; Phase P2 may proceed.
 - 2026-12-31: Phase P2 complete (P2.1-P2.4). Added source-only per-crate pins for `rmcp`, `rmcp_macros`, and the schema/proc-macro support closure (`pastey`, `schemars`, `schemars_derive`, `dyn_clone`, `ref_cast`, `ref_cast_impl`, `serde_derive_internals`, `thiserror`, `thiserror_impl`, `unicode_general_category`, `darling`, `darling_core`, `darling_macro`, `ident_case`, `strsim`); `serde_path_to_error` stays unpinned because the client feature is disabled. Updated the shared `base64` pin for the server-side-http feature and the shared `syn` pin features for the macro crates. Rendered the `rmcp` BUILD target with the minimal server feature set plus the implicit `base64` and `uuid` features and full feature check-cfg values. Wired all new extensions into `MODULE.bazel`, added verifier inputs for the committed patches and overlays, and documented the closure in `third_party/README.md`. Verification: `bazel build @rmcp_macros//:rmcp_macros @schemars//:schemars @thiserror//:thiserror @pastey//:pastey @schemars_derive//:schemars_derive @dyn_clone//:dyn_clone @ref_cast//:ref_cast @ref_cast_impl//:ref_cast_impl @serde_derive_internals//:serde_derive_internals @thiserror_impl//:thiserror_impl @unicode_general_category//:unicode_general_category @darling//:darling @darling_core//:darling_core @darling_macro//:darling_macro @ident_case//:ident_case @strsim//:strsim @base64//:base64 --jobs=1` passed (17 targets); `bazel query @rmcp//:rmcp` passed; `bazel build @reqwest//:reqwest @hyper_util//:hyper_util --jobs=1` passed; `bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test --jobs=1 --nocache_test_results --test_output=errors` passed 113/113. Review fixed one Low verifier-input defect (`P2-01`); no open Critical or High defect; committed locally; Phase P3 may proceed.
+- 2026-12-31: Phase P3 complete (P3.1-P3.4). Added source-only per-crate pins for `async_trait`, `chacha20`, `futures`, `futures_executor`, `futures_io`, `futures_macro`, `getrandom_04`, `jiff`, `jiff_core`, `rand`, `rand_core`, `sse_stream`, `tokio_macros`, `tokio_stream`, `tracing_attributes`, and `uuid`; updated shared pin features for `futures_channel`, `futures_task`, `futures_util`, `indexmap`, `serde`, `serde_core`, `syn`, `tokio`, `tracing`, and `rmcp` dependencies; wired their module extensions into `MODULE.bazel` and documented the runtime closure in `third_party/README.md` without version numbers. Verification: `bazel build @rmcp//:rmcp @mdns_sd//:mdns_sd --jobs=1` passed; `bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test --jobs=1 --nocache_test_results --test_output=errors` passed 129/129; `bazel run //tools:verify --jobs=1` passed 167/167 after a serial rerun of two timing-sensitive harness tests (logged as P3-01, deferred). Review found no open Critical or High defect; committed locally; Phase P4 may proceed.

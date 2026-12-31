@@ -65,7 +65,7 @@ package(default_visibility = ["//visibility:public"])
 rust_library(
     name = "futures_channel",
     srcs = glob(["src/**/*.rs"]),
-    crate_features = ["alloc", "default", "std"],
+    crate_features = ["alloc", "default", "futures-sink", "sink", "std"],
     crate_name = "futures_channel",
     crate_root = "src/lib.rs",
     edition = "2018",
@@ -77,6 +77,7 @@ rust_library(
     version = "%s",
     deps = [
         "@futures_core//:futures_core",
+        "@futures_sink//:futures_sink",
     ],
 )
 """ % (version,)

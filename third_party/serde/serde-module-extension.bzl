@@ -71,6 +71,7 @@ rust_library(
     crate_features = [
         "std",
         "derive",
+        "rc",
         "serde_derive",
     ],
     crate_name = "serde",
