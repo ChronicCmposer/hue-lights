@@ -1,21 +1,26 @@
 # Hue Lights MCP deployment
 
 `deploy` installs an extracted Hue Lights MCP deployment archive on a Linux
-host that runs containerd and systemd. Run it as root from the directory where
-the archive was extracted:
+aarch64 host that runs containerd and systemd. Prerequisites are root access,
+`ctr` and containerd, systemd with `systemd-creds` host-key encryption, and the
+extracted deployment archive. Run it as root from the directory where the
+archive was extracted:
 
 ```sh
 sudo ./deploy --root .
 ```
 
-The deployment archive contains:
+The deployment archive contains exactly:
 
-- `deploy` — the deployment executable;
-- `plugins/hue-lights-mcp/index.js` — the bundled OpenCode plugin;
-- `systemd/hue-lights-mcp.service` — the systemd unit for the server container;
+- `deploy` — the deployment executable, mode `0755`;
+- `plugins/hue-lights-mcp/index.js` — the bundled OpenCode plugin, mode `0644`;
+- `systemd/hue-lights-mcp.service` — the systemd unit for the server container,
+  mode `0644`;
 - `hue-lights-mcp-container.tar` — the container image archive tagged
-  `hue-lights-mcp:latest`;
-- `BUILD-INFO.txt` — the build stamp.
+  `hue-lights-mcp:latest`, mode `0644`;
+- `BUILD-INFO.txt` — the build stamp, mode `0644`.
+
+Repository documentation such as this file is not an archive member.
 
 ## What the deploy tool does
 
@@ -66,6 +71,24 @@ symlinked, or directory credential fails closed with remediation text. Setting
 only one of the two variables also fails closed so the credential cannot be
 partially updated. `HUE_BRIDGE_CERT_SHA256` must be 64 lowercase hex characters
 and `HUE_APPLICATION_KEY` must be 1 to 256 visible ASCII characters.
+
+## Release archive
+
+Build the release archive with:
+
+```sh
+bazel build --config=release --jobs=1 //:hue_lights_mcp_linux_aarch64_musl_deployment
+```
+
+The shared `//:publish` target publishes
+`hue-lights-mcp-linux-aarch64-musl-deployment.tar.gz` to `~/Downloads` as
+`hue-lights-mcp-linux-aarch64-musl-deployment-vX.Y.Z.tar.gz` without changing
+the publish tool. The release configuration expects a clean, tagged `main`
+commit synced to both remotes. The server itself binds `127.0.0.1` only,
+advertises `_hue-lights-mcp._tcp.local.` as instance `Hue Lights MCP` with TXT
+`path=/mcp` and `v=1`, and reads its state from the mounted `/state` and
+`/data` directories; see `core/mcp/README.md` for the full CLI/env,
+discovery, protocol, event, and credential behavior.
 
 ## Options
 

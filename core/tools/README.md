@@ -314,7 +314,11 @@ identifier.
 `hue_list_scheduled` returns all jobs oldest-first as compact summaries
 (`job_id`, `request_id`, `status`, `trigger`, timestamps, drift options,
 `include_off`, and `target_count`) or, with `detail: true`, full job detail
-views. `hue_cancel_scheduled` cancels one pending job by `job_id` and cascades
+views. Scheduled jobs may carry an internal optional origin session used for
+terminal notification metadata; it is never serialized in compact or detailed
+job views or tool output. The MCP server exposes these same 34 tools with the
+same names, descriptions, input schemas, and execution results, without
+changing the scheduled tool surface. `hue_cancel_scheduled` cancels one pending job by `job_id` and cascades
 cancellation to its pending `after_job` dependents; terminal jobs fail with
 `not_pending`, and unknown IDs fail with `not_found`. Its result lists
 `cancelled_job_ids`, `cascade_cancelled_ids`, and `cancelled_jobs` with status

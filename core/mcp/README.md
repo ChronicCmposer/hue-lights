@@ -19,12 +19,28 @@ The server binds `127.0.0.1` only and prints the chosen `http://127.0.0.1:<port>
 - `--state-dir <path>` selects the directory for `state-updates.jsonl`, `tool-metrics.jsonl`, and `scheduler.json`.
 - `--help` and `--version` print usage or version information.
 
-## Environment
+## Environment and state paths
 
-- `HUE_BRIDGE_CERT_SHA256` and `HUE_APPLICATION_KEY` are required.
+- `HUE_BRIDGE_CERT_SHA256` and `HUE_APPLICATION_KEY` are required trust inputs.
 - `HUE_BRIDGE_HOST` supplies the bridge endpoint when `--bridge` is absent.
 - SSDP discovery runs only when neither the flag nor the environment sets a bridge endpoint.
-- `XDG_STATE_HOME` and `XDG_DATA_HOME` follow the harness layout when `--state-dir` is absent. `HUE_STATE_LOG` overrides the state log path.
+- `--state-dir <path>` places `state-updates.jsonl`, `tool-metrics.jsonl`, and
+  `scheduler.json` in that directory.
+- Without `--state-dir`, the state log is `HUE_STATE_LOG` when set, otherwise
+  `$XDG_STATE_HOME/hue-lights/state-updates.jsonl`, otherwise
+  `$HOME/.local/state/hue-lights/state-updates.jsonl`; the metrics log is
+  `tool-metrics.jsonl` in the same directory.
+- Without `--state-dir`, the scheduler store is
+  `$XDG_DATA_HOME/hue-lights/scheduler.json`, otherwise
+  `$HOME/.local/share/hue-lights/scheduler.json`.
+- The server keeps its own state and scheduler owner lock, separate from
+  `hue-harness`. The container mounts host state at `/state` and host data at
+  `/data` with `XDG_STATE_HOME=/state` and `XDG_DATA_HOME=/data`.
+
+The server reuses the shared harness startup resolution, `ToolExecutor`,
+state-update log, tool-call metrics log, and scheduler store. See
+`core/harness/README.md` for the shared runtime and `deploy/README.md` for the
+deployment archive, systemd unit, credential flow, and release publish wiring.
 
 ## Discovery
 
@@ -67,3 +83,50 @@ bazel build --config=release --jobs=1 //core/mcp:hue-lights-mcp-container.tar
 ```
 
 `//core/mcp:image_test` verifies the archive tag, image entrypoint and environment, the binary path and mode, and that the binary is a static AArch64 executable suited to the scratch image.
+
+## Verification
+
+```sh
+bazel build //core/mcp/... --jobs=1
+bazel test //core/mcp/... --jobs=1 --nocache_test_results --test_output=errors
+bazel test //core/opencode-plugin/hue-lights-mcp/... --jobs=1 --nocache_test_results --test_output=errors
+```
+
+`//core/mcp:e2e_test` is the consolidated hermetic end-to-end coverage. It
+drives the live server through a raw MCP client against a committed loopback
+TLS bridge mock and covers tool-surface equality, mDNS identity, no secret
+leaks, session origin stamping, scheduled-job firing, `hue.scheduled_job.finished`
+delivery, replay from retained notifications, pruned-cursor truncation, and
+no-origin acknowledgement. `//core/mcp:events_test` checks the committed
+OpenCode event fixture, and the plugin `contract.test.ts` checks the plugin
+automation trigger, event name, payload fields, and identity constants against
+the same committed server fixture. Default tests use only committed fixtures
+and loopback mocks.
+
+Set `HUE_MCP_LIVE_MDNS=1` to run the opt-in live mDNS integration test. Live
+Hue bridge tests remain opt-in through `HUE_LIVE_BRIDGE=1` (and
+`HUE_LIVE_MUTATE=1` for mutations) and are excluded from the default gate.
+
+### Live OpenCode check (opt-in)
+
+The live OpenCode automation flow is a manual check outside the default gate.
+Prerequisites: a running `hue-lights-mcp` server with valid bridge trust
+inputs, the bundled plugin staged under an OpenCode plugin directory, an
+OpenCode session using the `2026-07-28` protocol, and a local session allowed
+to create the `hue.scheduled_job.finished` event watch. In that session the
+context hook should inject the Hue automation instruction, the model creates
+the named Hue event watch after approval, and only that session should receive
+`hue.scheduled_job.finished` prompts for its own scheduled jobs.
+
+## Known limitations
+
+- The server is loopback-only (`127.0.0.1`) with no authentication; the
+  loopback bind is the trust boundary.
+- The release artifacts target Linux aarch64 musl only, and the container image
+  is a scratch image with the static server binary.
+- One Hue bridge is expected; bridge trust requires the certificate fingerprint
+  and application key, with no pairing command or trust-on-first-use.
+- Live bridge, live mDNS, and live OpenCode checks are opt-in and never run in
+  the default gate.
+- Events are delivered through the experimental MCP Events extension, and
+  replay is bounded by the scheduler store retention limits.

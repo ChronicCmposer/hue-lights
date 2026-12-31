@@ -97,7 +97,10 @@ persisted job model and omitted when absent, so existing `scheduler.json`
 files without origin metadata load unchanged and harness-created jobs carry no
 origin. Public compact and detailed job views never serialize origin metadata;
 the origin stays in the durable store and is surfaced only in terminal
-notification metadata.
+notification metadata. The `hue-lights-mcp` notifier reads `origin_session_id`
+from terminal notification metadata to route `hue.scheduled_job.finished`
+events to the matching session stream; jobs without an origin stay unchanged
+and are acknowledged without an event.
 
 Job status is `pending`, internal `dispatching`, or a terminal `fired`,
 `failed`, `aborted_state_drift`, `cancelled`, or `missed`. A job that fires
@@ -166,7 +169,9 @@ anchor, created, scheduled, and completed UTC instants, captured bridge time
 zone, per-target result summaries, skipped and drift details, diagnostics,
 an optional `origin_session_id` when the job carried origin metadata, and a
 persisted `result_ref` for the scheduler store file, job ID, and notification
-ID. Admission is idempotent, so recovery and restarts do not
+ID. MCP event replay uses the retained pending and delivered notifications in
+this store, with notification IDs as event IDs and cursors and pruned cursors
+reported as truncated. Admission is idempotent, so recovery and restarts do not
 duplicate notifications. `deliver_notification` records `delivered_at_ms`
 once, and notification retention prunes delivered history separately from the
 bounded pending set. The harness drains pending notifications oldest-first in
