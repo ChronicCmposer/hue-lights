@@ -4,20 +4,23 @@ Project-local OpenCode plugin that discovers the local Hue Lights MCP server
 over multicast DNS and registers it as the remote MCP server named
 `hue-lights`.
 
-The plugin resolves `_hue-lights-mcp._tcp.local.` with `node:dgram`, using
-PTR, SRV, TXT, and A queries with a bounded timeout and retry budget. The
-default UDP socket sets the multicast interface to `127.0.0.1` before sending
-each query so it discovers the loopback-only server advertisement. It
-accepts only the instance `Hue Lights MCP` with TXT records `path=/mcp` and
-`v=1`, ignores the resolved interface address, and registers the server at
-`http://127.0.0.1:<SRV-port>/mcp` with protocol `2026-07-28`.
+The plugin is thin Hue configuration around the pinned shared `libmcp-opencode`
+plugin factory bundle. It supplies the Hue service identity
+(`_hue-lights-mcp._tcp.local.`, instance `Hue Lights MCP`), expected TXT
+records `path=/mcp` and `v=1`, and the loopback URL
+`http://127.0.0.1:<SRV-port>/mcp`. The shared bundle owns DNS-SD resolution
+and the discovery lifecycle: it queries PTR, SRV, TXT, and A records with
+`node:dgram`, applies a bounded timeout and retry budget, and keeps the
+default multicast interface on `127.0.0.1` so it finds the loopback-only server
+advertisement.
 
-Discovery runs in the background: it retries until the service is found and
-then re-resolves about every 30 seconds. The synchronous transform reads the
-latest discovered URL, so the plugin calls `ctx.mcp.reload()` only when the URL
-changes. When no URL is discovered, no `hue-lights` server is registered. All
-timers, in-flight queries, and the transform registration are owned by the
-plugin setup scope and stopped or disposed on plugin reload and cancellation.
+Discovery runs in the background through the shared factory: it retries until
+the service is found and then re-resolves about every 30 seconds. The
+synchronous transform reads the latest discovered URL, so the plugin calls
+`ctx.mcp.reload()` only when the URL changes. When no URL is discovered, no
+`hue-lights` server is registered. All timers, in-flight queries, and the
+transform registration are owned by the plugin setup scope and stopped or
+disposed on plugin reload and cancellation.
 
 ## Per-session scheduled-job wakeup
 
@@ -54,7 +57,7 @@ Prerequisites:
 
 - a running `hue-lights-mcp` server with valid bridge trust inputs;
 - the bundled plugin staged under an OpenCode plugin directory;
-- an OpenCode session using protocol `2026-07-28`;
+- an OpenCode session using the shared plugin protocol;
 - a local session permitted to create the `hue.scheduled_job.finished` event
   watch.
 
@@ -66,18 +69,17 @@ OpenCode runtime.
 
 Modules:
 
-- `index.ts` registers the transform, context hook, and `session.deleted`
-  subscription, starts discovery, and returns the scope cleanup function.
+- `index.ts` composes the shared discovery plugin, registers the context hook
+  and `session.deleted` subscription, and returns the scope cleanup function.
 - `automation.ts` defines the per-session automation name, create request,
   instruction text, matching rules, and `session.deleted` cleanup.
-- `resolver.ts` encodes and parses DNS-SD messages, validates the service
-  identity and TXT records, and builds the loopback URL.
-- `discovery.ts` owns the retry, periodic refresh, change notification, and
-  cancellation lifecycle.
+- `discovery.ts` defines the Hue service identity, expected TXT records, and
+  loopback URL policy, and constructs the shared discovery plugin.
 
-The plugin adds no npm dependency or helper binary. The committed source lives
-in this source tree. It is not staged for this repository's OpenCode
-sessions; the deploy tool installs the bundled `index.js` as
+The plugin adds no npm dependency or helper binary. It consumes the pinned
+shared `libmcp-opencode` bundle at build time and keeps its Hue-specific source
+in this source tree. It is not staged for this repository's OpenCode sessions;
+the deploy tool installs the bundled `index.js` as
 `/var/lib/opencode/plugins/hue-lights-mcp/index.js` and the deployment archive
 packs it at `plugins/hue-lights-mcp/index.js`.
 
@@ -88,11 +90,13 @@ bazel test //core/opencode-plugin/hue-lights-mcp:bun_test \
            //core/opencode-plugin/hue-lights-mcp:bundle_test
 ```
 
-`bun_test` runs the TypeScript tests under the pinned Bun runtime with mocked
-DNS sockets and plugin context, including `contract.test.ts`, which checks the
-automation trigger, event name, payload fields, protocol, and discovery
-identity against the committed server event fixture
-`core/mcp/tests/fixtures/events_opencode_2_6_7.json`; `bundle_test` checks the
-Bazel-produced `:index` bundle with `node:dgram` kept external. Test files are
-not loaded as plugins: OpenCode discovers the directory as one plugin whose
-entry is `index.js`.
+`bun_test` runs the TypeScript plugin, automation, and contract tests under the
+pinned Bun runtime with mocked plugin context and shared-library resolver seams,
+including `contract.test.ts`, which checks the automation trigger, event name,
+payload fields, protocol, and discovery identity against the committed server
+event fixture `core/mcp/tests/fixtures/events_opencode_2_6_7.json`;
+`bundle_test` checks the Bazel-produced `:index` bundle keeps `node:dgram`
+external and includes the shared discovery implementation plus the Hue
+identity and automation constants. Shared resolver and discovery unit tests
+live with the shared library. Test files are not loaded as plugins: OpenCode
+discovers the directory as one plugin whose entry is `index.js`.

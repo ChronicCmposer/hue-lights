@@ -7,6 +7,9 @@ exports_files(glob(["*.ts"]))
 
 opencode_bundle(
     name = "index",
+    aliases = {
+        "//third_party/libmcp:libmcp_opencode": "libmcp-opencode",
+    },
     entry = "index.ts",
     bun = "//third_party/bun:bun_bin",
     externals = [
@@ -38,8 +41,7 @@ go_test(
     ],
     args = [
         "$(rootpath //third_party/bun:bun_bin)",
-        "$(rootpath :resolver.test.ts)",
-        "$(rootpath :discovery.test.ts)",
+        "$(rootpath //third_party/libmcp:libmcp_opencode)",
         "$(rootpath :plugin.test.ts)",
         "$(rootpath :automation.test.ts)",
         "$(rootpath :contract.test.ts)",
@@ -47,12 +49,11 @@ go_test(
     data = [
         ":automation.test.ts",
         ":contract.test.ts",
-        ":discovery.test.ts",
         ":plugin.test.ts",
-        ":resolver.test.ts",
         ":sources",
         "//core/mcp:tests/fixtures/events_opencode_2_6_7.json",
         "//third_party/bun:bun_bin",
+        "//third_party/libmcp:libmcp_opencode",
     ],
     env = {
         "HUE_MCP_EVENTS_FIXTURE": "$(rootpath //core/mcp:tests/fixtures/events_opencode_2_6_7.json)",

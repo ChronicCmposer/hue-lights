@@ -16,6 +16,8 @@ func TestPluginBundleKeepsNodeDgramExternal(t *testing.T) {
 		t.Fatalf("read bundle: %v", err)
 	}
 	for _, needle := range [][]byte{
+		[]byte("createMcpDiscoveryPlugin"),
+		[]byte("resolveMdnsService"),
 		[]byte("node:dgram"),
 		[]byte("hue-lights-mcp"),
 		[]byte("hue-lights"),
@@ -33,5 +35,8 @@ func TestPluginBundleKeepsNodeDgramExternal(t *testing.T) {
 	}
 	if bytes.Contains(bundled, []byte("node_modules/@opencode/plugin")) {
 		t.Fatalf("bundle inlined @opencode/plugin")
+	}
+	if bytes.Contains(bundled, []byte("node_modules")) {
+		t.Fatalf("bundle inlined node_modules")
 	}
 }
