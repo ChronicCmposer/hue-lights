@@ -54,6 +54,10 @@ serde_core = use_extension("//third_party/serde_core:serde_core-module-extension
 serde_core.archive(name = "serde_core")
 use_repo(serde_core, "serde_core")
 
+serde_derive_internals = use_extension("//third_party/serde_derive_internals:serde_derive_internals-module-extension.bzl", "serde_derive_internals")
+serde_derive_internals.archive(name = "serde_derive_internals")
+use_repo(serde_derive_internals, "serde_derive_internals")
+
 serde_derive = use_extension("//third_party/serde_derive:serde_derive-module-extension.bzl", "serde_derive")
 serde_derive.archive(name = "serde_derive")
 use_repo(serde_derive, "serde_derive")
@@ -129,6 +133,22 @@ use_repo(compression_core, "compression_core")
 crc32fast = use_extension("//third_party/crc32fast:crc32fast-module-extension.bzl", "crc32fast")
 crc32fast.archive(name = "crc32fast")
 use_repo(crc32fast, "crc32fast")
+
+darling = use_extension("//third_party/darling:darling-module-extension.bzl", "darling")
+darling.archive(name = "darling")
+use_repo(darling, "darling")
+
+darling_core = use_extension("//third_party/darling_core:darling_core-module-extension.bzl", "darling_core")
+darling_core.archive(name = "darling_core")
+use_repo(darling_core, "darling_core")
+
+darling_macro = use_extension("//third_party/darling_macro:darling_macro-module-extension.bzl", "darling_macro")
+darling_macro.archive(name = "darling_macro")
+use_repo(darling_macro, "darling_macro")
+
+dyn_clone = use_extension("//third_party/dyn_clone:dyn_clone-module-extension.bzl", "dyn_clone")
+dyn_clone.archive(name = "dyn_clone")
+use_repo(dyn_clone, "dyn_clone")
 
 equivalent = use_extension("//third_party/equivalent:equivalent-module-extension.bzl", "equivalent")
 equivalent.archive(name = "equivalent")
@@ -206,6 +226,14 @@ hyper = use_extension("//third_party/hyper:hyper-module-extension.bzl", "hyper")
 hyper.archive(name = "hyper")
 use_repo(hyper, "hyper")
 
+rmcp = use_extension("//third_party/rmcp:rmcp-module-extension.bzl", "rmcp")
+rmcp.archive(name = "rmcp")
+use_repo(rmcp, "rmcp")
+
+rmcp_macros = use_extension("//third_party/rmcp_macros:rmcp_macros-module-extension.bzl", "rmcp_macros")
+rmcp_macros.archive(name = "rmcp_macros")
+use_repo(rmcp_macros, "rmcp_macros")
+
 hyper_rustls = use_extension("//third_party/hyper_rustls:hyper_rustls-module-extension.bzl", "hyper_rustls")
 hyper_rustls.archive(name = "hyper_rustls")
 use_repo(hyper_rustls, "hyper_rustls")
@@ -213,6 +241,10 @@ use_repo(hyper_rustls, "hyper_rustls")
 hyper_util = use_extension("//third_party/hyper_util:hyper_util-module-extension.bzl", "hyper_util")
 hyper_util.archive(name = "hyper_util")
 use_repo(hyper_util, "hyper_util")
+
+ident_case = use_extension("//third_party/ident_case:ident_case-module-extension.bzl", "ident_case")
+ident_case.archive(name = "ident_case")
+use_repo(ident_case, "ident_case")
 
 idna = use_extension("//third_party/idna:idna-module-extension.bzl", "idna")
 idna.archive(name = "idna")
@@ -250,6 +282,10 @@ once_cell = use_extension("//third_party/once_cell:once_cell-module-extension.bz
 once_cell.archive(name = "once_cell")
 use_repo(once_cell, "once_cell")
 
+pastey = use_extension("//third_party/pastey:pastey-module-extension.bzl", "pastey")
+pastey.archive(name = "pastey")
+use_repo(pastey, "pastey")
+
 percent_encoding = use_extension("//third_party/percent_encoding:percent_encoding-module-extension.bzl", "percent_encoding")
 percent_encoding.archive(name = "percent_encoding")
 use_repo(percent_encoding, "percent_encoding")
@@ -257,6 +293,14 @@ use_repo(percent_encoding, "percent_encoding")
 pin_project_lite = use_extension("//third_party/pin_project_lite:pin_project_lite-module-extension.bzl", "pin_project_lite")
 pin_project_lite.archive(name = "pin_project_lite")
 use_repo(pin_project_lite, "pin_project_lite")
+
+ref_cast = use_extension("//third_party/ref_cast:ref_cast-module-extension.bzl", "ref_cast")
+ref_cast.archive(name = "ref_cast")
+use_repo(ref_cast, "ref_cast")
+
+ref_cast_impl = use_extension("//third_party/ref_cast_impl:ref_cast_impl-module-extension.bzl", "ref_cast_impl")
+ref_cast_impl.archive(name = "ref_cast_impl")
+use_repo(ref_cast_impl, "ref_cast_impl")
 
 reqwest = use_extension("//third_party/reqwest:reqwest-module-extension.bzl", "reqwest")
 reqwest.archive(name = "reqwest")
@@ -281,6 +325,14 @@ use_repo(rustls_webpki, "rustls_webpki")
 ryu = use_extension("//third_party/ryu:ryu-module-extension.bzl", "ryu")
 ryu.archive(name = "ryu")
 use_repo(ryu, "ryu")
+
+schemars = use_extension("//third_party/schemars:schemars-module-extension.bzl", "schemars")
+schemars.archive(name = "schemars")
+use_repo(schemars, "schemars")
+
+schemars_derive = use_extension("//third_party/schemars_derive:schemars_derive-module-extension.bzl", "schemars_derive")
+schemars_derive.archive(name = "schemars_derive")
+use_repo(schemars_derive, "schemars_derive")
 
 serde_urlencoded = use_extension("//third_party/serde_urlencoded:serde_urlencoded-module-extension.bzl", "serde_urlencoded")
 serde_urlencoded.archive(name = "serde_urlencoded")
@@ -310,6 +362,10 @@ spin = use_extension("//third_party/spin:spin-module-extension.bzl", "spin")
 spin.archive(name = "spin")
 use_repo(spin, "spin")
 
+strsim = use_extension("//third_party/strsim:strsim-module-extension.bzl", "strsim")
+strsim.archive(name = "strsim")
+use_repo(strsim, "strsim")
+
 subtle = use_extension("//third_party/subtle:subtle-module-extension.bzl", "subtle")
 subtle.archive(name = "subtle")
 use_repo(subtle, "subtle")
@@ -317,6 +373,14 @@ use_repo(subtle, "subtle")
 sync_wrapper = use_extension("//third_party/sync_wrapper:sync_wrapper-module-extension.bzl", "sync_wrapper")
 sync_wrapper.archive(name = "sync_wrapper")
 use_repo(sync_wrapper, "sync_wrapper")
+
+thiserror = use_extension("//third_party/thiserror:thiserror-module-extension.bzl", "thiserror")
+thiserror.archive(name = "thiserror")
+use_repo(thiserror, "thiserror")
+
+thiserror_impl = use_extension("//third_party/thiserror_impl:thiserror_impl-module-extension.bzl", "thiserror_impl")
+thiserror_impl.archive(name = "thiserror_impl")
+use_repo(thiserror_impl, "thiserror_impl")
 
 tinyvec = use_extension("//third_party/tinyvec:tinyvec-module-extension.bzl", "tinyvec")
 tinyvec.archive(name = "tinyvec")
@@ -365,6 +429,10 @@ use_repo(try_lock, "try_lock")
 unicode_bidi = use_extension("//third_party/unicode_bidi:unicode_bidi-module-extension.bzl", "unicode_bidi")
 unicode_bidi.archive(name = "unicode_bidi")
 use_repo(unicode_bidi, "unicode_bidi")
+
+unicode_general_category = use_extension("//third_party/unicode_general_category:unicode_general_category-module-extension.bzl", "unicode_general_category")
+unicode_general_category.archive(name = "unicode_general_category")
+use_repo(unicode_general_category, "unicode_general_category")
 
 unicode_normalization = use_extension("//third_party/unicode_normalization:unicode_normalization-module-extension.bzl", "unicode_normalization")
 unicode_normalization.archive(name = "unicode_normalization")
