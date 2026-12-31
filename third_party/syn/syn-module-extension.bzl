@@ -68,6 +68,8 @@ rust_library(
     crate_features = [
         "clone-impls",
         "derive",
+        "extra-traits",
+        "full",
         "parsing",
         "printing",
         "proc-macro",

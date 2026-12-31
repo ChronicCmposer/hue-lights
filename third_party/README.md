@@ -55,6 +55,21 @@ The mDNS closure pins `mdns-sd` with the `async` feature and its direct/transiti
 dependencies through the same source-only per-crate pin contract. `mdns_sd` is used only by
 the standalone `core/mcp` server; no build script runs for this closure.
 
+The MCP protocol and schema support closure pins `rmcp` and `rmcp_macros` with only the
+minimal server feature set (`base64`, `macros`, `schemars`, `server`, `server-side-http`,
+`tower`, `transport-async-rw`, `transport-streamable-http-server`,
+`transport-streamable-http-server-session`, `transport-worker`, and `uuid`); no client,
+auth, reqwest, chrono, or skill-digest optional crates are activated. Its schema and
+proc-macro support closure pins `pastey`, `schemars`, `schemars_derive`, `dyn_clone`,
+`ref_cast`, `ref_cast_impl`, `serde_derive_internals`, `thiserror`, `thiserror_impl`,
+`unicode_general_category`, and the `rmcp_macros` parsing stack (`darling`, `darling_core`,
+`darling_macro`, `ident_case`, `strsim`). `serde_path_to_error` is not pinned because the
+`client` feature is not enabled. The shared `base64` pin is updated for the
+`server-side-http` feature, and the shared `syn` pin enables `full` and `extra-traits` for
+`rmcp_macros` and `darling_core`. `ref_cast`, `thiserror`, and `unicode_general_category`
+replace their build-script source generation with committed patches or overlays; no build
+script runs for this closure.
+
 The TLS closure pins `rustls`, `hyper-rustls`, `tokio-rustls`, `rustls-pki-types`,
 `rustls-webpki`, `ring`, `untrusted`, `zeroize`, `subtle`, `getrandom`,
 `cfg-if`, and `once_cell`, and adds the rustls provider feature to `reqwest`.

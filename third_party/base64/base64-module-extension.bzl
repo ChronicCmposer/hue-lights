@@ -65,13 +65,13 @@ package(default_visibility = ["//visibility:public"])
 rust_library(
     name = "base64",
     srcs = glob(["src/**/*.rs"]),
-    crate_features = ["alloc", "default", "std"],
+    crate_features = ["alloc", "std"],
     crate_name = "base64",
     crate_root = "src/lib.rs",
-    edition = "2018",
+    edition = "2021",
     rustc_flags = [
         "--check-cfg=cfg(test)",
-        '--check-cfg=cfg(feature, values("alloc","default","std"))',
+        '--check-cfg=cfg(feature, values("alloc","default","simd-unsafe","std"))',
     ],
     version = "%s",
 )

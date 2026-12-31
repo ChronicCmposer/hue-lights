@@ -1,6 +1,6 @@
 ---
 status: planned
-phase: 1
+phase: 2
 updated: 2026-12-31
 ---
 
@@ -73,6 +73,8 @@ Git and repository rules:
   `/root/dev/hue-lights/.ralph/20261231T005243Z-hue-lights-mcp-server/implementation-plan.md`
   and
   `/root/dev/hue-lights/docs/plans/2026-12-31-hue-lights-mcp-server.md`.
+- Do not add dependency, crate, or tool version numbers to README or other documentation files;
+  versions belong only in `pin.json` and pinned configuration files (maintainability hazard).
 - Do not add a `WORKSPACE` file. Load every rule symbol explicitly from its module. Keep all
   Starlark, Rust, Go, C, and header source files comment-free. Use no host `tar`, `unzip`,
   `patch`, `curl`, compiler, or package manager from Bazel actions.
@@ -168,25 +170,25 @@ OpenCode 2.6.7 facts confirmed during grilling:
 
 ### Phase P2: pin rmcp protocol and schema support closure
 
-- [ ] P2.1 Add pins for `rmcp` 3.17.0, `rmcp_macros` 3.17.0, and the direct/proc-macro/schema
+- [x] P2.1 Add pins for `rmcp` 3.17.0, `rmcp_macros` 3.17.0, and the direct/proc-macro/schema
   support crates needed by the minimal server feature set: `pastey`, `schemars`,
   `schemars_derive`, `dyn_clone`, `ref_cast`, `ref_cast_impl`, `serde_derive_internals`,
   `serde_path_to_error` (only if activated), `thiserror`/its companion crate if separate, and
   `unicode_general_category`; add any other crate proven necessary by the generated `rmcp`
   dependency graph. Do not add client/auth/reqwest/chrono/skill-digest optional crates.
-- [ ] P2.2 Render the `rmcp` BUILD target with the minimal explicit `crate_features` set:
+- [x] P2.2 Render the `rmcp` BUILD target with the minimal explicit `crate_features` set:
   `macros`, `server`, `server-side-http`, `tower`, `transport-async-rw`,
   `transport-streamable-http-server`, `transport-streamable-http-server-session`,
   `transport-worker`, and `schemars` (plus any mandatory feature for the server binary). Keep
   feature lists and `--check-cfg` aligned with Cargo metadata; do not enable client features or
   `reqwest` unless an actual server requirement proves them necessary. Follow the existing
   `rmcp` pin extension pattern; never run build scripts.
-- [ ] P2.3 Wire the new pins into `MODULE.bazel`, update `third_party/README.md`, and verify
+- [x] P2.3 Wire the new pins into `MODULE.bazel`, update `third_party/README.md`, and verify
   pins/builds:
   `bazel build @rmcp_macros//:rmcp_macros @schemars//:schemars @thiserror//:thiserror --jobs=1`
   (adjust target list to the pinned crates actually added) and
   `bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test --jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P2.4 Review the diff, classify and log defects (`P2-NN` or `No defects found.`), update
+- [x] P2.4 Review the diff, classify and log defects (`P2-NN` or `No defects found.`), update
   the plan copies, and commit locally.
 
 ### Phase P3: complete rmcp runtime closure and verify pinned builds
@@ -478,4 +480,5 @@ OpenCode 2.6.7 facts confirmed during grilling:
 
 ## Notes
 
-- 2026-12-31: Phase P1 complete (P1.1-P1.4). Added source-only per-crate pins for `mdns_sd` 0.23.1, `fastrand`, `flume`, `if_addrs`, `socket_pktinfo`, and `spin` under `third_party/`; wired their extensions into `MODULE.bazel`; documented the mDNS pin closure in `third_party/README.md`. Verification: `bazel build @mdns_sd//:mdns_sd @fastrand//:fastrand @flume//:flume @if_addrs//:if_addrs @socket_pktinfo//:socket_pktinfo @spin//:spin --jobs=1` passed (6 targets); `bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test --jobs=1 --nocache_test_results --test_output=errors` passed 96/96. Review found no defects; no open Critical or High defect; committed locally; Phase P2 may proceed.
+- 2026-12-31: Phase P1 complete (P1.1-P1.4). Added source-only per-crate pins for `mdns_sd`, `fastrand`, `flume`, `if_addrs`, `socket_pktinfo`, and `spin` under `third_party/`; wired their extensions into `MODULE.bazel`; documented the mDNS pin closure in `third_party/README.md`. Verification: `bazel build @mdns_sd//:mdns_sd @fastrand//:fastrand @flume//:flume @if_addrs//:if_addrs @socket_pktinfo//:socket_pktinfo @spin//:spin --jobs=1` passed (6 targets); `bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test --jobs=1 --nocache_test_results --test_output=errors` passed 96/96. Review found no defects; no open Critical or High defect; committed locally; Phase P2 may proceed.
+- 2026-12-31: Phase P2 complete (P2.1-P2.4). Added source-only per-crate pins for `rmcp`, `rmcp_macros`, and the schema/proc-macro support closure (`pastey`, `schemars`, `schemars_derive`, `dyn_clone`, `ref_cast`, `ref_cast_impl`, `serde_derive_internals`, `thiserror`, `thiserror_impl`, `unicode_general_category`, `darling`, `darling_core`, `darling_macro`, `ident_case`, `strsim`); `serde_path_to_error` stays unpinned because the client feature is disabled. Updated the shared `base64` pin for the server-side-http feature and the shared `syn` pin features for the macro crates. Rendered the `rmcp` BUILD target with the minimal server feature set plus the implicit `base64` and `uuid` features and full feature check-cfg values. Wired all new extensions into `MODULE.bazel`, added verifier inputs for the committed patches and overlays, and documented the closure in `third_party/README.md`. Verification: `bazel build @rmcp_macros//:rmcp_macros @schemars//:schemars @thiserror//:thiserror @pastey//:pastey @schemars_derive//:schemars_derive @dyn_clone//:dyn_clone @ref_cast//:ref_cast @ref_cast_impl//:ref_cast_impl @serde_derive_internals//:serde_derive_internals @thiserror_impl//:thiserror_impl @unicode_general_category//:unicode_general_category @darling//:darling @darling_core//:darling_core @darling_macro//:darling_macro @ident_case//:ident_case @strsim//:strsim @base64//:base64 --jobs=1` passed (17 targets); `bazel query @rmcp//:rmcp` passed; `bazel build @reqwest//:reqwest @hyper_util//:hyper_util --jobs=1` passed; `bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test --jobs=1 --nocache_test_results --test_output=errors` passed 113/113. Review fixed one Low verifier-input defect (`P2-01`); no open Critical or High defect; committed locally; Phase P3 may proceed.
