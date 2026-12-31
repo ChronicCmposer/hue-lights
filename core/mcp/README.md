@@ -41,3 +41,13 @@ Tool results use one text content block with the same payload as the harness too
 When a `tools/call` request carries `_meta["ai.opencode/sessionID"]`, the server stamps that value as the scheduled job origin for `hue_set_at` jobs. Invalid or absent session values are ignored. Session identifiers are not added to tool results or logs.
 
 Requests to `/mcp` are handled by the MCP transport; other paths return `404`. Send `SIGTERM` or `SIGINT` for a graceful shutdown.
+
+## Events
+
+The server advertises the MCP Events extension `io.modelcontextprotocol/events` in its server capabilities as `{"events":{"types":["hue.scheduled_job.finished"]}}`. `events/list` returns the single `hue.scheduled_job.finished` event type with `push` delivery.
+
+The event type input schema accepts only a valid `session_id` and rejects extra or echoed arguments. The event payload schema describes top-level `session_id` and `description` plus the harness notification frame fields `id`, `source`, `kind`, `text`, and `metadata`.
+
+`events/stream` requires the event name and matching `session_id` arguments. It returns an `active` notification with the subscription cursor, `truncated`, and `heartbeatMs`, then pushes matching `event` notifications carrying `eventId`, `name`, `timestamp`, `data`, `cursor`, and subscription metadata. Heartbeats repeat on the fixed interval with the latest cursor. Unknown event types and invalid arguments are rejected as JSON-RPC errors.
+
+Each stream has a bounded buffer; overflow or hub shutdown ends the stream with a `terminated` error notification. A JSON-RPC `notifications/cancelled` notification cancels the matching stream and removes its subscription. The subscription also cleans up when the client disconnects. The server does not replay event history, so an accepted cursor does not rewind past events.

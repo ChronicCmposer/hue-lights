@@ -1,6 +1,6 @@
 ---
 status: planned
-phase: 6
+phase: 7
 updated: 2026-12-31
 ---
 
@@ -291,30 +291,30 @@ OpenCode 2.6.7 facts confirmed during grilling:
 
 ### Phase P7: MCP Events protocol surface and stream contract
 
-- [ ] P7.1 Advertise MCP Events through the server capability extension
+- [x] P7.1 Advertise MCP Events through the server capability extension
   `io.modelcontextprotocol/events` on protocol 2026-07-28 (verify the exact `rmcp` capability/
   extension representation and `server/discover` output against OpenCode 2.6.7). Implement the
   custom request methods `events/list` and `events/stream` through `rmcp`'s custom-request
   handler, with cancellation and stream lifecycle cleanup scoped to the request/session.
-- [ ] P7.2 Define event type `hue.scheduled_job.finished` with a readable description, delivery
+- [x] P7.2 Define event type `hue.scheduled_job.finished` with a readable description, delivery
   `["push"]`, input schema requiring a string `session_id` (bounded, strict object), and payload
   schema matching the agreed payload: harness notification frame fields (`id`, `source`,
   `kind`, `text`, `metadata`) plus top-level `session_id` and `description`. Implement
   `events/list` pagination shape compatible with OpenCode's client and stable schema.
-- [ ] P7.3 Implement `events/stream` filtering by event name and argument match, initial
+- [x] P7.3 Implement `events/stream` filtering by event name and argument match, initial
   `notifications/events/active` with cursor/heartbeat metadata, bounded period
   `notifications/events/<name>` event delivery carrying `eventId`, `timestamp`, `cursor`, and
   `data`, and termination/error shapes compatible with OpenCode's fixture/test client. Support
   `cursor`/`maxAgeMs` replay requests and cancellation by client notification; drop subscribers
   on disconnect without affecting other streams.
-- [ ] P7.4 Add hermetic tests using a raw JSON-RPC client covering capability advertisement,
+- [x] P7.4 Add hermetic tests using a raw JSON-RPC client covering capability advertisement,
   `events/list` schema, unknown/malformed event rejection, filter mismatch, stream
   active/event/cursor/heartbeat/terminated messages, cancellation, multiple subscribers, and
   bounded cleanup. Include a fixture test mirroring OpenCode 2.6.7's expected messages.
-- [ ] P7.5 Verify:
+- [x] P7.5 Verify:
   `bazel build //core/mcp/... --jobs=1` and the new event protocol tests with
   `--jobs=1 --nocache_test_results --test_output=errors`.
-- [ ] P7.6 Review the diff, classify and log defects (`P7-NN` or `No defects found.`), update
+- [x] P7.6 Review the diff, classify and log defects (`P7-NN` or `No defects found.`), update
   the plan copies, and commit locally.
 
 ### Phase P8: scheduler notifier, event replay, and origin routing
@@ -480,6 +480,7 @@ OpenCode 2.6.7 facts confirmed during grilling:
 
 ## Notes
 
+- 2026-12-31: Phase P7 complete (P7.1-P7.6). Advertised the MCP Events extension `io.modelcontextprotocol/events` in the server capabilities extension map and implemented `events/list` and `events/stream` through `rmcp` custom requests. Defined `hue.scheduled_job.finished` with push delivery, strict bounded `session_id` input schema, top-level `session_id`/`description` plus harness frame fields in the payload schema, and OpenCode-compatible active/event/heartbeat/terminated notifications keyed by the stream subscription id. Added an event hub with session filtering, multiple subscribers, bounded per-stream queues, subscriber cap, termination on overflow or hub shutdown, cancellation notification interception scoped to the JSON-RPC request key, and cleanup on client disconnect. Validated cursor/maxAgeMs requests without fake replay, documented the event contract in `core/mcp/README.md`, and added hermetic raw JSON-RPC `events_test` coverage plus an OpenCode-compatible fixture. Verification: `bazel build //core/mcp/... --jobs=1` passed (7 targets); `bazel test //core/mcp/... --jobs=1 --nocache_test_results --test_output=errors` passed 4/4; `bazel test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 2/2. Review fixed two Medium defects (`P7-01` payload shape mismatch and `P7-02` numeric/string request-id cancellation key collision); no open Critical or High defect; committed locally; Phase P8 may proceed.
 - 2026-12-31: Phase P6 complete (P6.1-P6.4). Added the `hue_mcp` advertiser abstraction backed by the pinned `mdns_sd` crate with a fixed service record (`_hue-lights-mcp._tcp.local.`, instance `Hue Lights MCP`, TXT `path=/mcp` and `v=1`) carrying only the bound loopback port. The server now advertises only after owner lock, bridge seed, SSE listener, scheduler worker, and loopback HTTP bind all succeed, fails startup and cleans up resources when registration fails, unregisters on graceful shutdown and drop with bounded daemon unregister/shutdown waits, and never includes the bridge address, application key, or certificate fingerprint in advertisement metadata. Added a hermetic fake-advertiser test suite covering startup ordering, exact identity/port/TXT, shutdown and drop unregistration, registration-failure cleanup, and skipped registration on HTTP bind, bridge seed, scheduler lock, and scheduler recovery failures; added `advertisement_test` with exact-record assertions and an opt-in live mDNS integration test gated by `HUE_MCP_LIVE_MDNS=1`; documented discovery in `core/mcp/README.md`. Verification: `bazel build //core/mcp/... --jobs=1` passed (6 targets); `bazel test //core/mcp/... --jobs=1 --nocache_test_results --test_output=errors` passed 3/3; `bazel test //core/mcp:advertisement_test --jobs=1 --nocache_test_results --test_output=errors --test_env=HUE_MCP_LIVE_MDNS=1 --test_timeout=60` passed 1/1; `bazel test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 2/2. Review found no defects; no open Critical or High defect; committed locally; Phase P7 may proceed.
 - 2026-12-31: Phase P5 complete (P5.1-P5.7). Added `core/mcp` crate `hue_mcp` and `hue-lights-mcp` binary with CLI/env parsing, loopback ephemeral HTTP bind, state/data path resolution, shared harness startup reuse, and fail-fast nonzero exits. Added the `rmcp` stateless Streamable HTTP MCP server at `/mcp` on protocol 2026-07-28 with tools capability, unchanged `hue_tools` tool definitions, `ToolExecutor` execution with harness JSON envelope, `isError` from `ToolOutcome::is_error()`, application-key redaction, no `structuredContent`, serialized tool execution, and bounded graceful shutdown. Captured `_meta["ai.opencode/sessionID"]` per tool call, added harness `ToolExecutor::execute_json_with_job_origin` with an origin-decorating `HueBackend` wrapper so `hue_set_at` stamps valid origins while malformed or absent values are ignored, and kept session IDs out of tool results and logs. Added a source-only `httpdate` pin for the `hyper` server feature and `rt-multi-thread` to the shared `tokio` pin; updated `third_party/README.md`. Added hermetic raw JSON-RPC/MCP and mock-bridge tests plus CLI/binary tests covering CLI/env validation, startup success and fail-fast nonzero exits, ephemeral loopback bind, tool-list equality, outcome envelopes/`isError`/redaction/no `structuredContent`, absent and malformed session IDs, origin stamping, and SIGTERM graceful shutdown. Verification: `bazel build //core/mcp/... --jobs=1` passed (5 targets); `bazel test //core/mcp/... --jobs=1 --nocache_test_results --test_output=errors` passed 2/2; `bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test --jobs=1 --nocache_test_results --test_output=errors` passed 130/130; `bazel test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 2/2. Review fixed four Low defects (`P5-01` to `P5-04`); no open Critical or High defect; committed locally; Phase P6 may proceed.
 - 2026-12-31: Phase P1 complete (P1.1-P1.4). Added source-only per-crate pins for `mdns_sd`, `fastrand`, `flume`, `if_addrs`, `socket_pktinfo`, and `spin` under `third_party/`; wired their extensions into `MODULE.bazel`; documented the mDNS pin closure in `third_party/README.md`. Verification: `bazel build @mdns_sd//:mdns_sd @fastrand//:fastrand @flume//:flume @if_addrs//:if_addrs @socket_pktinfo//:socket_pktinfo @spin//:spin --jobs=1` passed (6 targets); `bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test --jobs=1 --nocache_test_results --test_output=errors` passed 96/96. Review found no defects; no open Critical or High defect; committed locally; Phase P2 may proceed.

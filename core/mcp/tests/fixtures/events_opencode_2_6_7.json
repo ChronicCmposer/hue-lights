@@ -1,0 +1,108 @@
+{
+  "capability_key": "io.modelcontextprotocol/events",
+  "capability_value": {
+    "events": {
+      "types": ["hue.scheduled_job.finished"]
+    }
+  },
+  "event_type": {
+    "name": "hue.scheduled_job.finished",
+    "description": "A scheduled Hue job finished in a terminal state.",
+    "delivery": ["push"],
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      },
+      "required": ["session_id"],
+      "additionalProperties": false
+    },
+    "payloadSchema": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "description": {"type": "string", "minLength": 1, "maxLength": 1024},
+        "id": {"type": "string", "minLength": 1},
+        "source": {"type": "string", "minLength": 1},
+        "kind": {"type": "string", "minLength": 1},
+        "text": {"type": "string", "minLength": 1},
+        "metadata": {"type": "object", "additionalProperties": true}
+      },
+      "required": [
+        "session_id",
+        "description",
+        "id",
+        "source",
+        "kind",
+        "text",
+        "metadata"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "messages": {
+    "active": {
+      "method": "notifications/events/active",
+      "params": {
+        "cursor": "e1-0000",
+        "truncated": false,
+        "heartbeatMs": 30000,
+        "_meta": {
+          "io.modelcontextprotocol/subscriptionId": 101
+        }
+      }
+    },
+    "event": {
+      "method": "notifications/events/event",
+      "params": {
+        "eventId": "evt-1",
+        "name": "hue.scheduled_job.finished",
+        "timestamp": "2026-12-31T12:00:00.000Z",
+        "data": {
+          "session_id": "session-fixture",
+          "description": "Scheduled job finished: lights on",
+          "id": "evt-1",
+          "source": "hue-scheduler",
+          "kind": "scheduled_job_terminal",
+          "text": "Scheduled job finished: lights on",
+          "metadata": {
+            "job_id": "job-1"
+          }
+        },
+        "cursor": "cur-1",
+        "_meta": {
+          "io.modelcontextprotocol/subscriptionId": 101
+        }
+      }
+    },
+    "heartbeat": {
+      "method": "notifications/events/heartbeat",
+      "params": {
+        "cursor": "cur-1",
+        "_meta": {
+          "io.modelcontextprotocol/subscriptionId": 101
+        }
+      }
+    },
+    "terminated": {
+      "method": "notifications/events/terminated",
+      "params": {
+        "error": {
+          "code": -32603,
+          "message": "event stream terminated"
+        },
+        "_meta": {
+          "io.modelcontextprotocol/subscriptionId": 101
+        }
+      }
+    }
+  }
+}
