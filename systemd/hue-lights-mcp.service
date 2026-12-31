@@ -1,0 +1,24 @@
+[Unit]
+Description=Hue Lights MCP server container
+After=network-online.target containerd.service
+Wants=network-online.target
+Requires=containerd.service
+
+[Service]
+Type=simple
+LoadCredentialEncrypted=hue-lights-mcp-env:/etc/hue-lights-mcp/credentials/hue-lights-mcp.env.cred
+ExecStartPre=-/usr/bin/ctr task kill hue-lights-mcp
+ExecStartPre=-/usr/bin/ctr task rm hue-lights-mcp
+ExecStartPre=-/usr/bin/ctr container rm hue-lights-mcp
+ExecStartPre=/bin/mkdir -p /var/lib/hue-lights-mcp/state /var/lib/hue-lights-mcp/data
+ExecStart=/usr/bin/ctr run --rm --net-host \
+  --env-file ${CREDENTIALS_DIRECTORY}/hue-lights-mcp-env \
+  --mount type=bind,src=/var/lib/hue-lights-mcp/state,dst=/state,options=rbind \
+  --mount type=bind,src=/var/lib/hue-lights-mcp/data,dst=/data,options=rbind \
+  hue-lights-mcp:latest hue-lights-mcp
+Restart=always
+RestartSec=2
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

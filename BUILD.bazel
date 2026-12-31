@@ -28,11 +28,42 @@ pkg_tar(
     visibility = ["//visibility:public"],
 )
 
+pkg_tar(
+    name = "hue_lights_mcp_linux_aarch64_musl_deployment",
+    extension = "tar.gz",
+    files = {
+        "//deploy:deploy": "deploy",
+        "//deploy:README.md": "README.md",
+        "//core/opencode-plugin/hue-lights-mcp:index": "plugins/hue-lights-mcp/index.js",
+        "//systemd:hue-lights-mcp.service": "systemd/hue-lights-mcp.service",
+        "//core/mcp:hue-lights-mcp-container.tar": "hue-lights-mcp-container.tar",
+        ":hue_lights_build_info": "BUILD-INFO.txt",
+    },
+    mode = "0644",
+    modes = {
+        "deploy": "0755",
+    },
+    package_file_name = "hue-lights-mcp-linux-aarch64-musl-deployment.tar.gz",
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:aarch64",
+        "//platforms:musl_libc",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "hue-lights-mcp-linux-aarch64-musl-deployment.tar.gz",
+    actual = ":hue_lights_mcp_linux_aarch64_musl_deployment",
+)
+
 publish(
     name = "publish",
     archives = [
         "//:hue_lights_linux_aarch64_musl",
+        "//:hue_lights_mcp_linux_aarch64_musl_deployment",
     ],
+    visibility = ["//visibility:public"],
 )
 
 alias(
