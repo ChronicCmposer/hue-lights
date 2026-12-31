@@ -27,15 +27,16 @@ Modules:
   cancellation lifecycle.
 
 The plugin adds no npm dependency or helper binary. The committed source lives
-in this directory; the runtime plugin tree under
-`.opencode/plugins/hue-lights-mcp/` is staged with
-`bazel run //tools/dot-opencode:stage`.
+in this source tree. It is not staged for this repository's OpenCode
+sessions; the deploy tool installs the bundled `index.js` as
+`/var/lib/opencode/plugins/hue-lights-mcp/index.js` and the deployment archive
+packs it at `plugins/hue-lights-mcp/index.js`.
 
 Verification tooling lives in this directory as well:
 
 ```sh
-bazel test //tools/dot-opencode/plugins/hue-lights-mcp:bun_test \
-           //tools/dot-opencode/plugins/hue-lights-mcp:bundle_test
+bazel test //core/opencode-plugin/hue-lights-mcp:bun_test \
+           //core/opencode-plugin/hue-lights-mcp:bundle_test
 ```
 
 `bun_test` runs the TypeScript tests under the pinned Bun runtime with mocked

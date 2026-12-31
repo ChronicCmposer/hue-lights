@@ -19,7 +19,7 @@ packaging MCP into the harness binary or container image.
 - Advertise `_hue-lights-mcp._tcp.local.` with instance `Hue Lights MCP` and TXT records
   `path=/mcp` and `v=1`; keep the plugin's mDNS resolution in the OpenCode plugin so no stdio shim
   or fixed configured URL is required.
-- Add an OpenCode plugin under `tools/dot-opencode/plugins/hue-lights-mcp/` that resolves the
+- Add an OpenCode plugin under `core/opencode-plugin/hue-lights-mcp/` that resolves the
   service with `node:dgram`, registers the discovered `remote` MCP server named `hue-lights`
   through synchronous `ctx.mcp.transform`, re-resolves periodically, and cleans up all timers and
   background work across plugin reloads.
@@ -347,7 +347,7 @@ OpenCode 2.6.7 facts confirmed during grilling:
 
 ### Phase P9: OpenCode plugin mDNS resolver and server registration
 
-- [x] P9.1 Create `tools/dot-opencode/plugins/hue-lights-mcp/` with the plugin entrypoint and
+- [x] P9.1 Create `core/opencode-plugin/hue-lights-mcp/` with the plugin entrypoint and
   focused modules for the DNS-SD resolver, discovery lifecycle, and MCP registration, bundled
   similarly to the existing release plugin. Do not add an npm dependency or helper binary. The
   resolver uses `node:dgram` with bounded timeout/retry, queries PTR/SRV/TXT/A records for
@@ -362,8 +362,8 @@ OpenCode 2.6.7 facts confirmed during grilling:
   SRV/TXT parsing, timeout/bounded query behavior, retry-until-found, periodic re-resolution,
   URL-change reload, unchanged URL no reload, malformed/missing TXT rejection, and cleanup on
   plugin scope disposal. Add bundling/build tests matching the release plugin pattern.
-- [x] P9.4 Verify the plugin build/tests with `bazel build //tools/dot-opencode/plugins/hue-lights-mcp/... --jobs=1`
-  and `bazel test //tools/dot-opencode/plugins/hue-lights-mcp/... //tools/dot-opencode/... --jobs=1 --nocache_test_results --test_output=errors`
+- [x] P9.4 Verify the plugin build/tests with `bazel build //core/opencode-plugin/hue-lights-mcp/... --jobs=1`
+  and `bazel test //core/opencode-plugin/hue-lights-mcp/... //tools/dot-opencode/... --jobs=1 --nocache_test_results --test_output=errors`
   (adjust to actual target names).
 - [x] P9.5 Review the diff, classify and log defects (`P9-NN` or `No defects found.`), update
   the plan copies, and commit locally.
@@ -390,8 +390,8 @@ OpenCode 2.6.7 facts confirmed during grilling:
   naming, deletion cleanup scope, and reload/disposal cleanup. Keep the live automation check
   documented as an opt-in manual verification (no default OpenCode runtime dependency).
 - [ ] P10.4 Verify the plugin build/tests with
-  `bazel build //tools/dot-opencode/plugins/hue-lights-mcp/... --jobs=1` and
-  `bazel test //tools/dot-opencode/plugins/hue-lights-mcp/... //tools/dot-opencode/... --jobs=1 --nocache_test_results --test_output=errors`.
+  `bazel build //core/opencode-plugin/hue-lights-mcp/... --jobs=1` and
+  `bazel test //core/opencode-plugin/hue-lights-mcp/... //tools/dot-opencode/... --jobs=1 --nocache_test_results --test_output=errors`.
 - [ ] P10.5 Review the diff, classify and log defects (`P10-NN` or `No defects found.`), update
   the plan copies, and commit locally.
 
@@ -435,7 +435,8 @@ OpenCode 2.6.7 facts confirmed during grilling:
     `hue-lights-mcp.service` (no OpenCode restart guidance).
 - [ ] P12.2 Add the systemd unit source and deployment archive target producing
   `hue-lights-mcp-linux-aarch64-musl-deployment.tar.gz` containing `deploy`,
-  `hue-lights-mcp-container.tar`, `plugins/hue-lights-mcp/index.js`,
+  `hue-lights-mcp-container.tar`, `plugins/hue-lights-mcp/index.js` bundled from
+  `//core/opencode-plugin/hue-lights-mcp:index`,
   `systemd/hue-lights-mcp.service`, and `BUILD-INFO.txt`. Include it in shared `//:publish` so a
   published run produces `hue-lights-mcp-linux-aarch64-musl-deployment-vX.Y.Z.tar.gz` in
   `~/Downloads` without changing the publish tool. Follow the repository's archive/BUILD-INFO
@@ -480,6 +481,7 @@ OpenCode 2.6.7 facts confirmed during grilling:
 
 ## Notes
 
+- 2026-12-31: Phase P9 review rework. Moved the deployable `hue-lights-mcp` OpenCode plugin source from `tools/dot-opencode/plugins/hue-lights-mcp/` to the product location `core/opencode-plugin/hue-lights-mcp/`, removed its `tools/dot-opencode` stage entry and README bullet so this repository's sessions no longer stage it, and kept the bundle/test targets at `//core/opencode-plugin/hue-lights-mcp/...`. Phase P12 deployment still bundles `plugins/hue-lights-mcp/index.js` from `//core/opencode-plugin/hue-lights-mcp:index`. Verification: `bazel build //core/opencode-plugin/hue-lights-mcp/... //tools/dot-opencode/... --jobs=1` passed (13 targets); `bazel test //core/opencode-plugin/hue-lights-mcp/... //tools/dot-opencode/... --jobs=1 --nocache_test_results --test_output=errors` passed 5/5; `bazel test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 2/2.
 - 2026-12-31: Phase P9 complete (P9.1-P9.5). Added the project-local `hue-lights-mcp` OpenCode plugin under `tools/dot-opencode/plugins/hue-lights-mcp/` with a `node:dgram` DNS-SD resolver, a scope-owned discovery lifecycle, and the `ctx.mcp.transform` registration that supplies the remote `hue-lights` server (protocol 2026-07-28) using the current discovered URL and removes it when no service is found. The resolver encodes DNS queries and parses PTR/SRV/TXT/A responses with compression, loop and size bounds, bounded timeout/retry, exact instance `Hue Lights MCP` validation, exact TXT `path=/mcp` and `v=1` validation, and loopback `http://127.0.0.1:<SRV-port>/mcp` construction ignoring the resolved interface address; discovery retries until found, refreshes about every 30 seconds, reports only URL changes, aborts in-flight queries, and stops timers on cleanup. Added Bun tests with mocked UDP sockets, scheduler, and plugin context for record parsing, malformed/missing TXT rejection, wrong-instance rejection, bounded timeout/retry, abort, retry-until-found, periodic re-resolution, URL-change reload, unchanged URL no reload, and scope disposal; added the release-plugin-style bundle and Go test targets plus stage entry and README updates. Verification: `bazel build //tools/dot-opencode/plugins/hue-lights-mcp/... --jobs=1` passed (4 targets); `bazel test //tools/dot-opencode/plugins/hue-lights-mcp/... //tools/dot-opencode/... --jobs=1 --nocache_test_results --test_output=errors` passed 5/5; `bazel test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 2/2. Review found no defects; no open Critical or High defect; committed locally; Phase P10 may proceed.
 - 2026-12-31: Phase P8 complete (P8.1-P8.6). Added the `core/mcp` scheduler notifier background thread that waits on the scheduler store wake generation with a bounded poll fallback, processes pending notifications oldest-first, acknowledges no-origin and malformed-origin notifications without events, builds harness-compatible bounded redacted `hue-scheduler`/`scheduled_job_terminal` frames for valid origins, publishes events only to active matching `session_id` streams before acknowledging, and stops cleanly before harness shutdown. Moved the harness notification frame builder into `hue_harness_core` as a shared `notification_frame` module with configurable `NotificationFrameLimits` so harness defaults stay unchanged and event frames fit event text/metadata/data bounds. Used the scheduler notification store as the replay source with notification IDs as event IDs and cursors, stable ordering, retained pending plus delivered replay, `active` `truncated: true` for pruned cursors, bounded replay queues, and no new state file; replay acknowledges pending notifications only after enqueueing and leaves the stream live after gap truncation. Added hermetic notifier tests with a temporary scheduler store and raw MCP event stream tests covering origin routing, no-origin/malformed acknowledgement, redaction, frame size bounds, cursor/pruned replay, duplicate event IDs, notifier wake/shutdown, concurrent store reads, and gap-truncated live delivery; documented the notifier, replay contract, and cursor semantics in `core/mcp/README.md`. Verification: `bazel build //core/mcp/... --jobs=1` passed (8 targets); `bazel test //core/mcp/... --jobs=1 --nocache_test_results --test_output=errors` passed 5/5; `bazel test //core/mcp:events_test //core/mcp:notifier_test --jobs=1 --nocache_test_results --test_output=errors` passed 2/2; `bazel test //core/harness:notifications_test //core/harness:host_test //core/harness:host_binary_test //core/harness:e2e_test --jobs=1 --nocache_test_results --test_output=errors` passed 4/4; `bazel test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 2/2. Review fixed two Medium defects (`P8-01` gap truncation terminating live event delivery and `P8-02` harness frame defaults exceeding event bounds); no open Critical or High defect; committed locally; Phase P9 may proceed.
 - 2026-12-31: Phase P7 complete (P7.1-P7.6). Advertised the MCP Events extension `io.modelcontextprotocol/events` in the server capabilities extension map and implemented `events/list` and `events/stream` through `rmcp` custom requests. Defined `hue.scheduled_job.finished` with push delivery, strict bounded `session_id` input schema, top-level `session_id`/`description` plus harness frame fields in the payload schema, and OpenCode-compatible active/event/heartbeat/terminated notifications keyed by the stream subscription id. Added an event hub with session filtering, multiple subscribers, bounded per-stream queues, subscriber cap, termination on overflow or hub shutdown, cancellation notification interception scoped to the JSON-RPC request key, and cleanup on client disconnect. Validated cursor/maxAgeMs requests without fake replay, documented the event contract in `core/mcp/README.md`, and added hermetic raw JSON-RPC `events_test` coverage plus an OpenCode-compatible fixture. Verification: `bazel build //core/mcp/... --jobs=1` passed (7 targets); `bazel test //core/mcp/... --jobs=1 --nocache_test_results --test_output=errors` passed 4/4; `bazel test //tools/lint/starlark:no_comments //tools/lint/c:no_comments --jobs=1 --nocache_test_results --test_output=errors` passed 2/2. Review fixed two Medium defects (`P7-01` payload shape mismatch and `P7-02` numeric/string request-id cancellation key collision); no open Critical or High defect; committed locally; Phase P8 may proceed.
