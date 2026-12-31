@@ -27,10 +27,14 @@ const FALLBACK_DESCRIPTION: &str = "Scheduled job finished";
 
 pub const NOTIFIER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-pub trait EventSink: Send + Sync {
-    fn active_for_session(&self, session_id: &str) -> bool;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishOutcome {
+    Accepted,
+    NotReady,
+}
 
-    fn publish(&self, record: EventRecord) -> usize;
+pub trait EventSink: Send + Sync {
+    fn publish(&self, record: EventRecord) -> Result<PublishOutcome, String>;
 }
 
 enum NotificationOrigin {
@@ -377,14 +381,27 @@ fn process_pending(
                 acknowledged.push(notification.notification_id().to_owned());
             }
             NotificationOrigin::Valid(session_id) => {
-                if !sink.active_for_session(&session_id) {
-                    continue;
-                }
-                let Ok(record) = source.build_record(notification, &session_id) else {
-                    continue;
+                let record = match source.build_record(notification, &session_id) {
+                    Ok(record) => record,
+                    Err(error) => {
+                        let message = source.redact(&error);
+                        eprintln!(
+                            "hue-lights-mcp: scheduler notifier event build failed: {message}"
+                        );
+                        continue;
+                    }
                 };
-                if sink.publish(record) > 0 {
-                    acknowledged.push(notification.notification_id().to_owned());
+                match sink.publish(record) {
+                    Ok(PublishOutcome::Accepted) => {
+                        acknowledged.push(notification.notification_id().to_owned());
+                    }
+                    Ok(PublishOutcome::NotReady) => {}
+                    Err(error) => {
+                        let message = source.redact(&error);
+                        eprintln!(
+                            "hue-lights-mcp: scheduler notifier publish failed: {message}"
+                        );
+                    }
                 }
             }
         }

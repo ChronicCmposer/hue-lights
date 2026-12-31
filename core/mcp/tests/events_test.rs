@@ -1100,3 +1100,74 @@ fn events_replay_truncation_keeps_stream_live() {
     let cancelled = stream.expect_message();
     assert_eq!(cancelled["error"]["code"], json!(-32800), "{cancelled}");
 }
+
+#[test]
+fn events_concurrent_streams_replay_and_cancel_cleanly() {
+    let temp = TempDir::new("events-concurrent");
+    let base = 1_800_000_000_000;
+    let notifications: Vec<Value> = (0..8)
+        .map(|index| {
+            notification_value(
+                &format!("notification-job-c{index}"),
+                Some("session-a"),
+                &format!("finished {index}"),
+                base + index as u64,
+                true,
+            )
+        })
+        .collect();
+    seed_notifications(&temp, notifications);
+    let bridge = MockBridge::start();
+    let server = TestServer::start(&temp, &bridge);
+    let address = server.address().to_owned();
+    let port = server
+        .address()
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+        .expect("server port");
+    let expected: Vec<String> = (0..8)
+        .map(|index| format!("notification-job-c{index}"))
+        .collect();
+    let mut workers = Vec::new();
+    for index in 0..4_u64 {
+        let address = address.clone();
+        let expected = expected.clone();
+        workers.push(thread::spawn(move || {
+            let id = 300 + index;
+            let mut stream = SseClient::open(&address, &stream_body(id, "session-a"));
+            let active = stream.expect_message();
+            assert_eq!(active["method"], json!("notifications/events/active"));
+            assert_eq!(active["params"]["truncated"], json!(false));
+            assert_eq!(active["params"]["cursor"], json!(expected[7]));
+            for event_id in &expected {
+                let event = stream.expect_message();
+                assert_eq!(event["method"], json!("notifications/events/event"));
+                assert_eq!(event["params"]["eventId"], json!(event_id));
+                assert_eq!(event["params"]["cursor"], json!(event_id));
+                assert_eq!(
+                    event["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+                    json!(id)
+                );
+            }
+            assert_eq!(
+                post_notification_status(
+                    &address,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/cancelled",
+                        "params": {"requestId": id}
+                    })
+                ),
+                202
+            );
+            let cancelled = stream.expect_message();
+            assert_eq!(cancelled["error"]["code"], json!(-32800), "{cancelled}");
+        }));
+    }
+    for worker in workers {
+        worker.join().expect("stream worker");
+    }
+    drop(server);
+    std::net::TcpListener::bind(("127.0.0.1", port))
+        .expect("HTTP listener must be released after shutdown");
+}

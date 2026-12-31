@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,7 +8,7 @@ use hue_mcp::events::{
     EventRecord, MAX_EVENT_DATA_BYTES, MAX_EVENT_DESCRIPTION_BYTES, MAX_EVENT_METADATA_BYTES,
     MAX_EVENT_TEXT_BYTES,
 };
-use hue_mcp::{EventSink, NotificationSource, Notifier};
+use hue_mcp::{EventSink, NotificationSource, Notifier, PublishOutcome};
 use hue_scheduler::{
     SCHEDULER_SCHEMA_VERSION, SchedulerData, SchedulerStore, format_utc_ms,
 };
@@ -20,20 +19,12 @@ static NEXT_TEMP_ID: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Default)]
 struct TestSink {
-    active: Arc<Mutex<HashSet<String>>>,
     records: Arc<Mutex<Vec<EventRecord>>>,
 }
 
 impl TestSink {
-    fn new(sessions: &[&str]) -> Self {
-        let active = sessions
-            .iter()
-            .map(|session| (*session).to_owned())
-            .collect::<HashSet<_>>();
-        Self {
-            active: Arc::new(Mutex::new(active)),
-            records: Arc::new(Mutex::new(Vec::new())),
-        }
+    fn new() -> Self {
+        Self::default()
     }
 
     fn records(&self) -> Vec<EventRecord> {
@@ -57,19 +48,12 @@ impl TestSink {
 }
 
 impl EventSink for TestSink {
-    fn active_for_session(&self, session_id: &str) -> bool {
-        self.active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains(session_id)
-    }
-
-    fn publish(&self, record: EventRecord) -> usize {
+    fn publish(&self, record: EventRecord) -> Result<PublishOutcome, String> {
         self.records
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(record);
-        1
+        Ok(PublishOutcome::Accepted)
     }
 }
 
@@ -162,7 +146,7 @@ fn wait_delivered(store: &SchedulerStore, ids: &[&str]) {
 fn notifier_routes_only_to_matching_session_streams_and_acknowledges_no_origin() {
     let temp = TempDir::new("routing");
     let store = store_for(&temp);
-    let sink = TestSink::new(&["session-a", "session-b"]);
+    let sink = TestSink::new();
     let source = NotificationSource::new(store.clone(), vec![APP_KEY.to_owned()]);
     let notifier = Notifier::start(source, sink.clone()).expect("start notifier");
     let mut malformed = notification("notification-job-bad", None, "malformed", 40, false);
@@ -309,7 +293,7 @@ fn replay_plan_uses_notification_ids_replays_from_cursor_and_marks_pruned_cursor
 fn notifier_wakes_on_store_write_and_shuts_down_promptly() {
     let temp = TempDir::new("wake");
     let store = store_for(&temp);
-    let sink = TestSink::new(&["session-a"]);
+    let sink = TestSink::new();
     let source = NotificationSource::new(store.clone(), vec![APP_KEY.to_owned()]);
     let mut notifier = Notifier::start_with_poll(source, sink.clone(), Duration::from_secs(30))
         .expect("start notifier");
@@ -347,7 +331,7 @@ fn notifier_handles_scheduler_store_concurrent_reads() {
         })
         .collect();
     save_notifications(&store, notifications);
-    let sink = TestSink::new(&[]);
+    let sink = TestSink::new();
     let source = NotificationSource::new(store.clone(), vec![APP_KEY.to_owned()]);
     let notifier = Notifier::start_with_poll(source, sink, Duration::from_millis(20))
         .expect("start notifier");
@@ -372,5 +356,125 @@ fn notifier_handles_scheduler_store_concurrent_reads() {
     let data = store.load().expect("load final");
     assert_eq!(data.notifications().len(), 10);
     assert!(data.notifications().iter().all(|notification| notification.is_delivered()));
+    drop(notifier);
+}
+
+#[derive(Clone)]
+struct GatedSink {
+    ready: Arc<std::sync::atomic::AtomicBool>,
+    records: Arc<Mutex<Vec<EventRecord>>>,
+}
+
+impl GatedSink {
+    fn new() -> Self {
+        Self {
+            ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            records: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn ready(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.ready)
+    }
+
+    fn records(&self) -> Vec<EventRecord> {
+        self.records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+impl EventSink for GatedSink {
+    fn publish(&self, record: EventRecord) -> Result<PublishOutcome, String> {
+        if !self.ready.load(Ordering::SeqCst) {
+            return Ok(PublishOutcome::NotReady);
+        }
+        self.records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(record);
+        Ok(PublishOutcome::Accepted)
+    }
+}
+
+#[test]
+fn notifier_keeps_pending_notification_until_sink_is_ready() {
+    let temp = TempDir::new("not-ready");
+    let store = store_for(&temp);
+    save_notifications(
+        &store,
+        vec![notification(
+            "notification-job-ready",
+            Some("session-a"),
+            "ready later",
+            700,
+            false,
+        )],
+    );
+    let source = NotificationSource::new(store.clone(), vec![APP_KEY.to_owned()]);
+    let sink = GatedSink::new();
+    let ready = sink.ready();
+    let notifier = Notifier::start_with_poll(source, sink.clone(), Duration::from_millis(20))
+        .expect("start notifier");
+    thread::sleep(Duration::from_millis(120));
+    let data = store.load().expect("load scheduler store");
+    assert!(!data.notifications()[0].is_delivered());
+    assert!(sink.records().is_empty());
+    ready.store(true, Ordering::SeqCst);
+    store.notify_wake();
+    wait_delivered(&store, &["notification-job-ready"]);
+    let records = sink.records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].event_id(), "notification-job-ready");
+    drop(notifier);
+}
+
+#[test]
+fn notifier_and_replay_plans_are_safe_under_concurrency() {
+    let temp = TempDir::new("concurrent-replay");
+    let store = store_for(&temp);
+    let count = 10;
+    let ids: Vec<String> = (0..count)
+        .map(|index| format!("notification-job-{index}"))
+        .collect();
+    let notifications: Vec<Value> = (0..count)
+        .map(|index| {
+            notification(
+                &ids[index],
+                Some("session-a"),
+                &format!("finished {index}"),
+                100 + index as u64,
+                false,
+            )
+        })
+        .collect();
+    save_notifications(&store, notifications);
+    let sink = TestSink::new();
+    let source = NotificationSource::new(store.clone(), vec![APP_KEY.to_owned()]);
+    let notifier = Notifier::start_with_poll(source.clone(), sink.clone(), Duration::from_millis(10))
+        .expect("start notifier");
+    let mut workers = Vec::new();
+    for _ in 0..4 {
+        let source = source.clone();
+        let expected = ids.clone();
+        workers.push(thread::spawn(move || {
+            for _ in 0..40 {
+                let plan = source.replay_plan("session-a", None).expect("replay plan");
+                let actual: Vec<String> = plan
+                    .records()
+                    .iter()
+                    .map(|record| record.event_id().to_owned())
+                    .collect();
+                assert_eq!(actual, expected);
+            }
+        }));
+    }
+    for worker in workers {
+        worker.join().expect("replay worker");
+    }
+    let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    wait_delivered(&store, &id_refs);
+    assert_eq!(sink.records().len(), count);
     drop(notifier);
 }

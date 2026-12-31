@@ -24,7 +24,7 @@ use crate::events::{
 use crate::libmcp::{
     EventReplayCallback, LibmcpInstance, LibmcpServerOptions, ToolExecutorCallback,
 };
-use crate::notifier::{EventSink, NotificationSource, Notifier};
+use crate::notifier::{EventSink, NotificationSource, Notifier, PublishOutcome};
 use crate::service::{
     INSTANCE_NAME, SERVICE_HOST_NAME, SERVICE_TYPE, mdns_txt_json,
 };
@@ -99,7 +99,7 @@ fn origin_from_metadata(metadata_json: &str) -> Option<ScheduledJobOrigin> {
     ScheduledJobOrigin::new(session_id.to_owned()).ok()
 }
 
-fn event_record_json(record: &EventRecord) -> String {
+fn event_record_value(record: &EventRecord) -> Value {
     json!({
         "eventId": record.event_id(),
         "name": SCHEDULED_JOB_FINISHED_EVENT,
@@ -107,7 +107,10 @@ fn event_record_json(record: &EventRecord) -> String {
         "data": record.data(),
         "cursor": record.cursor(),
     })
-    .to_string()
+}
+
+fn event_record_json(record: &EventRecord) -> String {
+    event_record_value(record).to_string()
 }
 
 unsafe extern "C" fn tool_executor_callback(
@@ -173,15 +176,7 @@ unsafe extern "C" fn event_replay_callback(
         let events: Vec<Value> = plan
             .records()
             .iter()
-            .map(|record| {
-                json!({
-                    "eventId": record.event_id(),
-                    "name": SCHEDULED_JOB_FINISHED_EVENT,
-                    "timestamp": record.timestamp(),
-                    "data": record.data(),
-                    "cursor": record.cursor(),
-                })
-            })
+            .map(event_record_value)
             .collect();
         let response = json!({
             "events": events,
@@ -237,18 +232,12 @@ struct LibmcpEventSink {
 }
 
 impl EventSink for LibmcpEventSink {
-    fn active_for_session(&self, _session_id: &str) -> bool {
-        true
-    }
-
-    fn publish(&self, record: EventRecord) -> usize {
+    fn publish(&self, record: EventRecord) -> Result<PublishOutcome, String> {
         let Some(server) = self.server.get() else {
-            return 0;
+            return Ok(PublishOutcome::NotReady);
         };
-        match server.publish_event(&event_record_json(&record)) {
-            Ok(()) => 1,
-            Err(_) => 0,
-        }
+        server.publish_event(&event_record_json(&record))?;
+        Ok(PublishOutcome::Accepted)
     }
 }
 
