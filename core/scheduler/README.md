@@ -14,7 +14,7 @@ operations are injected through the traits in `host.rs`.
 | --- | --- |
 | `SchedulerStore`, `SchedulerOwnerLock`, `scheduler_store_lock_path`, `scheduler_owner_lock_path` | Durable store access, short read-modify-write store lock, and non-blocking exclusive owner lock |
 | `SchedulerData`, `NewJob`, `ScheduledJob`, `WriteSpec`, `TargetWriteSpec`, `TargetSpec`, `TargetKind` | Versioned persisted job model and validated write specifications |
-| `Trigger`, `TriggerSelection`, `OnDrift`, `DriftTolerance`, `JobOptions`, `Baseline`, `TerminalResult`, `TerminalStatus`, `JobStatus` | Trigger selection and validation, drift policy, job snapshots, and terminal outcomes |
+| `Trigger`, `TriggerSelection`, `OnDrift`, `DriftTolerance`, `JobOptions`, `Baseline`, `ScheduledJobOrigin`, `TerminalResult`, `TerminalStatus`, `JobStatus` | Trigger selection and validation, drift policy, optional scheduled-job origin metadata, job snapshots, and terminal outcomes |
 | `SchedulerControl`, `CreateScheduledRequest`, `ListScheduledRequest`, `CancelScheduledRequest`, `CreateScheduledResult`, `ListScheduledResult`, `CancelScheduledResult`, `ScheduledJobSummary`, `ScheduledJobDetail`, `ScheduledJobView`, `ControlError` | Host-callable create, list, and cancel control plane with compact and detailed views |
 | `SchedulerEngine`, `EngineHost`, `EngineReadiness`, `RecoveryReport`, `JobRunReport`, `EngineError` | Non-blocking readiness checks, due-job execution, anchored-job evaluation, terminal finalization, and startup recovery |
 | `BridgeTimeSource`, `BridgeTime`, `TargetResolver`, `ResolvedTarget`, `ResolvedTargets`, `TransitionTracker`, `TrackedTransition`, `ObservedStateReader`, `ObservedState`, `ObservedStateRequest`, `ScheduledWriteExecutor`, `ScheduledWriteRequest`, `ScheduledWriteOutcome`, `WriteVerification`, `LightWrite`, `NotificationIntake`, `SchedulerClock`, `SchedulerSleeper`, `HostError` | Injected host boundaries for bridge time, targets, tracked transitions, bounded observed reads, writes and verification, clock/sleep, and notification intake |
@@ -22,7 +22,8 @@ operations are injected through the traits in `host.rs`.
 
 Model constants include `MAX_WRITE_TARGETS = 32`, `MAX_PENDING_JOBS = 32`,
 `MAX_TERMINAL_JOBS = 100`, `MAX_JOB_DELAY_MS = 24 hours`,
-`MAX_SCHEDULER_FILE_BYTES = 4 MiB`, and `SCHEDULER_SCHEMA_VERSION = 1`.
+`MAX_SCHEDULER_FILE_BYTES = 4 MiB`, `MAX_SESSION_ID_LEN = 128`, and
+`SCHEDULER_SCHEMA_VERSION = 1`.
 
 ## Store and locks
 
@@ -87,6 +88,16 @@ omitted fields and an absent object use Hue quantization defaults (brightness
 0.5, mirek 1, xy 0.005). Pending
 capacity is capped at 32 jobs. Job IDs are stable `job-000000000001`-style
 identifiers persisted with the job.
+
+Jobs and creation requests accept an optional `ScheduledJobOrigin`
+(`session_id` bounded to a non-empty printable string of at most
+`MAX_SESSION_ID_LEN` bytes; oversized and control-character values are
+rejected without echoing the rejected input). The origin is optional in the
+persisted job model and omitted when absent, so existing `scheduler.json`
+files without origin metadata load unchanged and harness-created jobs carry no
+origin. Public compact and detailed job views never serialize origin metadata;
+the origin stays in the durable store and is surfaced only in terminal
+notification metadata.
 
 Job status is `pending`, internal `dispatching`, or a terminal `fired`,
 `failed`, `aborted_state_drift`, `cancelled`, or `missed`. A job that fires
@@ -153,8 +164,9 @@ transaction as the terminal status, with stable ID `notification-<job_id>`
 and bounded metadata covering the job and request IDs, status, trigger and
 anchor, created, scheduled, and completed UTC instants, captured bridge time
 zone, per-target result summaries, skipped and drift details, diagnostics,
-and a persisted `result_ref` for the scheduler store file, job ID, and
-notification ID. Admission is idempotent, so recovery and restarts do not
+an optional `origin_session_id` when the job carried origin metadata, and a
+persisted `result_ref` for the scheduler store file, job ID, and notification
+ID. Admission is idempotent, so recovery and restarts do not
 duplicate notifications. `deliver_notification` records `delivered_at_ms`
 once, and notification retention prunes delivered history separately from the
 bounded pending set. The harness drains pending notifications oldest-first in

@@ -7860,6 +7860,7 @@ fn scheduler_worker_fires_due_job_once_and_persists_terminal_and_notification() 
     let data = store.load().expect("load scheduler store");
     let job = data.job(&job_id).expect("fired job");
     assert_eq!(job.status().as_str(), "fired");
+    assert!(job.origin_session_id().is_none());
     let terminal = job.terminal_result().expect("terminal result");
     assert_eq!(terminal.status(), TerminalStatus::Fired);
     assert_eq!(terminal.targets().len(), 1);
@@ -7875,6 +7876,7 @@ fn scheduler_worker_fires_due_job_once_and_persists_terminal_and_notification() 
     assert_eq!(notification.job_id(), &job_id);
     assert_eq!(notification.status(), TerminalStatus::Fired);
     assert!(!notification.is_delivered());
+    assert!(notification.metadata().get("origin_session_id").is_none());
     let put_count = server
         .state
         .count_requests("PUT", "/clip/v2/resource/light/light-1");
