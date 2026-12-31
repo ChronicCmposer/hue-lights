@@ -778,6 +778,19 @@ fn e2e_scheduled_job_event_delivery_replay_truncation_and_no_origin_ack() {
     let bridge = MockBridge::start();
     let server = TestServer::start(&temp, &bridge);
     let fixture = fixture_json();
+    let events_list = post_mcp(
+        server.address(),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 200,
+            "method": "events/list",
+            "params": {"_meta": metadata(None)}
+        }),
+    );
+    assert_eq!(
+        events_list["result"]["events"][0], fixture["event_type"],
+        "{events_list}"
+    );
     let store = SchedulerStore::new(temp.path().join("scheduler.json"));
     let mut stream = SseClient::open(server.address(), &stream_body(201, ORIGIN_SESSION));
     let active = stream.expect_message();

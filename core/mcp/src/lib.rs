@@ -7,7 +7,7 @@ mod state_path;
 mod server;
 
 pub use args::{CliError, Command, ServerOptions, USAGE, help_text, parse_args, version_text};
-pub use notifier::{EventSink, NotificationSource, Notifier, ReplayPlan};
+pub use notifier::{EventSink, NotificationSource, Notifier, PublishOutcome, ReplayPlan};
 pub use server::{Server, run};
 pub use service::{
     INSTANCE_NAME, PATH_TXT_KEY, PATH_TXT_VALUE, SERVICE_HOST_NAME, SERVICE_TYPE,
