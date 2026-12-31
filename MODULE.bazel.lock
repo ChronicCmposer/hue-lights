@@ -1170,6 +1170,21 @@
         }
       }
     },
+    "//third_party/libmcp:libmcp-module-extension.bzl%libmcp": {
+      "general": {
+        "bzlTransitiveDigest": "Oe/0dOUS6gSuI7c1BooEdoi3hChlePuu3OabKXLSbiQ=",
+        "usagesDigest": "2BU/+Kadbyxs7BdtI38kGJAkOW4azpQu5roL8AgxVTU=",
+        "recordedInputs": [],
+        "generatedRepoSpecs": {
+          "libmcp": {
+            "repoRuleId": "@@//third_party/libmcp:libmcp-module-extension.bzl%_libmcp_archive",
+            "attributes": {
+              "pin": "@@//third_party/libmcp:pin.json"
+            }
+          }
+        }
+      }
+    },
     "//third_party/linters:linters-module-extension.bzl%linters": {
       "general": {
         "bzlTransitiveDigest": "MOZjHdt1r1BjSagsSO8qDPI1evhm6S/loZjMrI1/FXI=",

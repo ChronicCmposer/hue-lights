@@ -130,6 +130,16 @@ and retains the linkable `libharness_*` symbols, including
 build version and commit, verifies `libharness_session_run` and
 `libharness_config_resolve_path`, and checks that shared config loading
 accepts `notificationColor` and rejects an invalid value.
+
+`third_party/libmcp` pins the published `libmcp` C library and
+`libmcp-opencode` plugin bundle release archives from `ChronicCmposer/harness`
+under one combined `pin.json` with `library` and `opencode` entries. Its
+extension validates required fields, lowercase-hex checksums, https URLs,
+asset/basename matching, and relative member paths, downloads and extracts both
+archives with Bazel-native rules, checks each member checksum, and renders the
+`cc_import`/`cc_library` `libmcp` target and the `libmcp_opencode` file target;
+no host archive or hashing tool runs.
+
 `third_party/bun` pins the Bun `1.4.4` `linux/aarch64` redistributable used
 to bundle the project-local OpenCode release plugin and run its TypeScript
 tests; it is a binary pin and registers the `//third_party/bun:bun_linux_aarch64`

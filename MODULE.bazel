@@ -527,6 +527,10 @@ libharness = use_extension("//third_party/libharness:libharness-module-extension
 libharness.archive(name = "libharness")
 use_repo(libharness, "libharness")
 
+libmcp = use_extension("//third_party/libmcp:libmcp-module-extension.bzl", "libmcp")
+libmcp.archive(name = "libmcp")
+use_repo(libmcp, "libmcp")
+
 linters = use_extension("//third_party/linters:linters-module-extension.bzl", "linters")
 linters.archive(name = "linters_c_aarch64", pin = "//third_party/linters:pin_c_aarch64.json")
 linters.archive(name = "linters_c_x86_64", pin = "//third_party/linters:pin_c_x86_64.json")

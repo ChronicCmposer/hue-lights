@@ -169,6 +169,165 @@ func loadInputs(paths []string) ([]input, []string) {
 	return inputs, violations
 }
 
+
+func combinedPinEntries(object map[string]interface{}) bool {
+	if _, present := object["library"]; present {
+		return true
+	}
+	if _, present := object["opencode"]; present {
+		return true
+	}
+	return false
+}
+
+func checkCombinedPin(path string, object map[string]interface{}) []string {
+	var violations []string
+	for _, field := range []string{"name", "version"} {
+		raw, present := object[field]
+		if !present {
+			violations = append(violations, fmt.Sprintf("%s: missing required field %q", path, field))
+			continue
+		}
+		value, isString := raw.(string)
+		if !isString {
+			violations = append(violations, fmt.Sprintf("%s: field %q must be a string", path, field))
+			continue
+		}
+		if value == "" {
+			violations = append(violations, fmt.Sprintf("%s: field %q must not be empty", path, field))
+			continue
+		}
+		if field == "name" {
+			if !namePattern.MatchString(value) {
+				violations = append(violations, fmt.Sprintf("%s: name %q must match %s", path, value, namePattern))
+			}
+			if value != "libmcp" {
+				violations = append(violations, fmt.Sprintf("%s: name %q must be %q", path, value, "libmcp"))
+			}
+		}
+	}
+	type combinedEntry struct {
+		name    string
+		members []string
+	}
+	for _, entry := range []combinedEntry{
+		{name: "library", members: []string{"binary", "header"}},
+		{name: "opencode", members: []string{"file"}},
+	} {
+		violations = append(violations, checkCombinedPinEntry(path, object, entry.name, entry.members)...)
+	}
+	return violations
+}
+
+func checkCombinedPinEntry(path string, object map[string]interface{}, name string, memberKeys []string) []string {
+	var violations []string
+	raw, present := object[name]
+	if !present {
+		return []string{fmt.Sprintf("%s: missing required field %q", path, name)}
+	}
+	entry, ok := raw.(map[string]interface{})
+	if !ok {
+		return []string{fmt.Sprintf("%s: field %q must be an object", path, name)}
+	}
+	prefix := fmt.Sprintf("%s: entry %q", path, name)
+	fields := make(map[string]string)
+	for _, field := range []string{"upstream", "sha256", "asset", "owner_repo", "strip_prefix"} {
+		rawValue, present := entry[field]
+		if !present {
+			violations = append(violations, fmt.Sprintf("%s: missing required field %q", prefix, field))
+			continue
+		}
+		value, isString := rawValue.(string)
+		if !isString {
+			violations = append(violations, fmt.Sprintf("%s: field %q must be a string", prefix, field))
+			continue
+		}
+		if value == "" && field != "strip_prefix" {
+			violations = append(violations, fmt.Sprintf("%s: field %q must not be empty", prefix, field))
+			continue
+		}
+		fields[field] = value
+	}
+	if upstream, ok := fields["upstream"]; ok {
+		if violation := validateUpstream(prefix, upstream); violation != "" {
+			violations = append(violations, violation)
+		}
+	}
+	if sha256, ok := fields["sha256"]; ok && !sha256Pattern.MatchString(sha256) {
+		violations = append(violations, fmt.Sprintf("%s: sha256 %q must be 64 lowercase hexadecimal characters", prefix, sha256))
+	}
+	if ownerRepo, ok := fields["owner_repo"]; ok {
+		if violation := validateOwnerRepo(ownerRepo); violation != "" {
+			violations = append(violations, fmt.Sprintf("%s: owner_repo %q %s", prefix, ownerRepo, violation))
+		}
+	}
+	if asset, ok := fields["asset"]; ok {
+		if upstream, ok := fields["upstream"]; ok {
+			if base := upstreamBasename(upstream); asset != base {
+				violations = append(violations, fmt.Sprintf("%s: asset %q does not match upstream basename %q", prefix, asset, base))
+			}
+		}
+	}
+	if stripPrefix, ok := fields["strip_prefix"]; ok && stripPrefix != "" {
+		if violation := validateRelativePath(stripPrefix); violation != "" {
+			violations = append(violations, fmt.Sprintf("%s: strip_prefix %s", prefix, violation))
+		}
+	}
+	violations = append(violations, checkCombinedPinMembers(prefix, entry, memberKeys)...)
+	return violations
+}
+
+func checkCombinedPinMembers(prefix string, entry map[string]interface{}, memberKeys []string) []string {
+	var violations []string
+	raw, present := entry["members"]
+	if !present {
+		return []string{fmt.Sprintf("%s: missing required field %q", prefix, "members")}
+	}
+	members, ok := raw.(map[string]interface{})
+	if !ok || len(members) == 0 {
+		return []string{fmt.Sprintf("%s: field %q must be a non-empty object", prefix, "members")}
+	}
+	allowed := make(map[string]bool)
+	for _, key := range memberKeys {
+		allowed[key] = true
+	}
+	for key := range members {
+		if !allowed[key] {
+			violations = append(violations, fmt.Sprintf("%s: unexpected member %q", prefix, key))
+		}
+	}
+	seenPaths := make(map[string]bool)
+	for _, key := range memberKeys {
+		value, present := members[key]
+		if !present {
+			violations = append(violations, fmt.Sprintf("%s: members missing required key %q", prefix, key))
+			continue
+		}
+		member, ok := value.(map[string]interface{})
+		if !ok {
+			violations = append(violations, fmt.Sprintf("%s: member %q must be an object", prefix, key))
+			continue
+		}
+		pathValue, _ := member["path"].(string)
+		if pathValue == "" {
+			violations = append(violations, fmt.Sprintf("%s: member %q missing required field %q", prefix, key, "path"))
+		} else if violation := validateRelativePath(pathValue); violation != "" {
+			violations = append(violations, fmt.Sprintf("%s: member %q path %s", prefix, key, violation))
+		} else if seenPaths[pathValue] {
+			violations = append(violations, fmt.Sprintf("%s: member %q path %q is duplicated", prefix, key, pathValue))
+		} else {
+			seenPaths[pathValue] = true
+		}
+		shaValue, _ := member["sha256"].(string)
+		if shaValue == "" {
+			violations = append(violations, fmt.Sprintf("%s: member %q missing required field %q", prefix, key, "sha256"))
+		} else if !sha256Pattern.MatchString(shaValue) {
+			violations = append(violations, fmt.Sprintf("%s: member %q sha256 %q must be 64 lowercase hexadecimal characters", prefix, key, shaValue))
+		}
+	}
+	return violations
+}
+
 func checkPin(path string, data []byte) []string {
 	var violations []string
 
@@ -178,6 +337,9 @@ func checkPin(path string, data []byte) []string {
 	}
 	if object == nil {
 		return []string{fmt.Sprintf("%s: top-level JSON value must be an object", path)}
+	}
+	if combinedPinEntries(object) {
+		return append(violations, checkCombinedPin(path, object)...)
 	}
 
 	sourceOnly := false
@@ -562,8 +724,11 @@ func validateRelativePath(value string) string {
 		return fmt.Sprintf("%q must be a relative POSIX path", value)
 	}
 	for _, part := range strings.Split(value, "/") {
-		if part == ".." {
-			return fmt.Sprintf("%q must not contain '..'", value)
+		if part == "" {
+			return fmt.Sprintf("%q must not contain empty path components", value)
+		}
+		if part == "." || part == ".." {
+			return fmt.Sprintf("%q must not contain '..' or '.' path components", value)
 		}
 	}
 	return ""
