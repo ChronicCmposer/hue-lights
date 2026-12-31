@@ -12,8 +12,8 @@ use hue_scheduler::{
 use serde_json::Value;
 
 use crate::events::{
-    EventRecord, EventsHub, MAX_EVENT_DATA_BYTES, MAX_EVENT_DESCRIPTION_BYTES,
-    MAX_EVENT_METADATA_BYTES, MAX_EVENT_TEXT_BYTES,
+    EventRecord, MAX_EVENT_DATA_BYTES, MAX_EVENT_DESCRIPTION_BYTES, MAX_EVENT_METADATA_BYTES,
+    MAX_EVENT_TEXT_BYTES,
 };
 
 const ORIGIN_SESSION_ID_KEY: &str = "origin_session_id";
@@ -26,6 +26,12 @@ const EVENT_FRAME_LIMITS: NotificationFrameLimits = NotificationFrameLimits::new
 const FALLBACK_DESCRIPTION: &str = "Scheduled job finished";
 
 pub const NOTIFIER_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+pub trait EventSink: Send + Sync {
+    fn active_for_session(&self, session_id: &str) -> bool;
+
+    fn publish(&self, record: EventRecord) -> usize;
+}
 
 enum NotificationOrigin {
     None,
@@ -276,24 +282,28 @@ pub struct Notifier {
 }
 
 impl Notifier {
-    pub fn start(
-        source: NotificationSource,
-        events: EventsHub,
-    ) -> Result<Self, String> {
-        Self::start_with_poll(source, events, NOTIFIER_POLL_INTERVAL)
+    pub fn start<S>(source: NotificationSource, sink: S) -> Result<Self, String>
+    where
+        S: EventSink + 'static,
+    {
+        Self::start_with_poll(source, sink, NOTIFIER_POLL_INTERVAL)
     }
 
-    pub fn start_with_poll(
+    pub fn start_with_poll<S>(
         source: NotificationSource,
-        events: EventsHub,
+        sink: S,
         poll: Duration,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, String>
+    where
+        S: EventSink + 'static,
+    {
+        let sink: Arc<dyn EventSink> = Arc::new(sink);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
         let source_thread = source.clone();
         let join = thread::Builder::new()
             .name("hue-mcp-notifier".to_owned())
-            .spawn(move || run_notifier(source_thread, events, stop_thread, poll))
+            .spawn(move || run_notifier(source_thread, sink, stop_thread, poll))
             .map_err(|error| format!("failed to spawn scheduler notifier: {error}"))?;
         Ok(Self {
             stop,
@@ -321,13 +331,13 @@ impl Drop for Notifier {
 
 fn run_notifier(
     source: NotificationSource,
-    events: EventsHub,
+    sink: Arc<dyn EventSink>,
     stop: Arc<AtomicBool>,
     poll: Duration,
 ) {
     while !stop.load(Ordering::SeqCst) {
         let seen = source.store().wake_generation();
-        if let Err(error) = process_pending(&source, &events, &stop) {
+        if let Err(error) = process_pending(&source, sink.as_ref(), &stop) {
             let message = source.redact(&error.to_string());
             eprintln!("hue-lights-mcp: scheduler notifier failed: {message}");
         }
@@ -340,7 +350,7 @@ fn run_notifier(
 
 fn process_pending(
     source: &NotificationSource,
-    events: &EventsHub,
+    sink: &dyn EventSink,
     stop: &AtomicBool,
 ) -> Result<(), SchedulerError> {
     let data = source.store().load()?;
@@ -367,13 +377,13 @@ fn process_pending(
                 acknowledged.push(notification.notification_id().to_owned());
             }
             NotificationOrigin::Valid(session_id) => {
-                if !events.active_for_session(&session_id) {
+                if !sink.active_for_session(&session_id) {
                     continue;
                 }
                 let Ok(record) = source.build_record(notification, &session_id) else {
                     continue;
                 };
-                if events.publish(record) > 0 {
+                if sink.publish(record) > 0 {
                     acknowledged.push(notification.notification_id().to_owned());
                 }
             }

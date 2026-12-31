@@ -19,11 +19,12 @@ build_info(
 rust_library(
     name = "hue_mcp",
     srcs = [
-        "src/advertisement.rs",
         "src/args.rs",
         "src/events.rs",
         "src/lib.rs",
+        "src/libmcp.rs",
         "src/notifier.rs",
+        "src/service.rs",
         "src/server.rs",
         "src/state_path.rs",
     ],
@@ -34,26 +35,15 @@ rust_library(
     rustc_env = {
         "MCP_BUILD_INFO_RS": "$(execpath :build_info_rs)",
     },
-    rustc_flags = [
-        "-Clink-arg=-Wl,--allow-multiple-definition",
-    ],
     deps = [
         "//core/harness:hue_harness_core",
         "//core/libhue:libhue",
         "//core/scheduler:scheduler",
         "//core/tools:tools",
-        "//third_party/bytes:bytes",
-        "//third_party/http:http",
-        "//third_party/http_body_util:http_body_util",
-        "//third_party/hyper:hyper",
-        "//third_party/hyper_util:hyper_util",
         "//third_party/libc:libc",
-        "//third_party/mdns_sd:mdns_sd",
-        "//third_party/rmcp:rmcp",
+        "//third_party/libmcp:libmcp",
         "//third_party/serde_json:serde_json",
         "//third_party/tokio:tokio",
-        "//third_party/tokio_util:tokio_util",
-        "//third_party/tower_service:tower_service",
     ],
 )
 
@@ -65,7 +55,6 @@ rust_binary(
     edition = "2024",
     rustc_flags = [
         "-Cstrip=symbols",
-        "-Clink-arg=-Wl,--allow-multiple-definition",
     ],
     deps = [":hue_mcp"],
 )
@@ -86,6 +75,7 @@ rust_test(
         ":hue_mcp",
         "//core/scheduler:scheduler",
         "//core/tools:tools",
+        "//third_party/mdns_sd:mdns_sd",
         "//third_party/ring:ring",
         "//third_party/rustls:rustls",
         "//third_party/serde_json:serde_json",
@@ -114,7 +104,6 @@ rust_test(
         "//core/scheduler:scheduler",
         "//core/tools:tools",
         "//third_party/libc:libc",
-        "//third_party/mdns_sd:mdns_sd",
         "//third_party/ring:ring",
         "//third_party/rustls:rustls",
         "//third_party/serde_json:serde_json",
@@ -146,7 +135,7 @@ rust_test(
     edition = "2024",
     deps = [
         ":hue_mcp",
-        "//third_party/mdns_sd:mdns_sd",
+        "//third_party/serde_json:serde_json",
     ],
 )
 

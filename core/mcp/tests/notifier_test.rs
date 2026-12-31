@@ -1,21 +1,77 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use hue_mcp::events::{
-    EventRecord, EventSubscription, EventsHub, MAX_EVENT_DATA_BYTES, MAX_EVENT_DESCRIPTION_BYTES,
-    MAX_EVENT_METADATA_BYTES, MAX_EVENT_TEXT_BYTES, parse_events_stream_params,
+    EventRecord, MAX_EVENT_DATA_BYTES, MAX_EVENT_DESCRIPTION_BYTES, MAX_EVENT_METADATA_BYTES,
+    MAX_EVENT_TEXT_BYTES,
 };
-use hue_mcp::{NotificationSource, Notifier};
+use hue_mcp::{EventSink, NotificationSource, Notifier};
 use hue_scheduler::{
     SCHEDULER_SCHEMA_VERSION, SchedulerData, SchedulerStore, format_utc_ms,
 };
 use serde_json::{Map, Value, json};
-use tokio::sync::mpsc;
 
 const APP_KEY: &str = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEF";
 static NEXT_TEMP_ID: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone, Default)]
+struct TestSink {
+    active: Arc<Mutex<HashSet<String>>>,
+    records: Arc<Mutex<Vec<EventRecord>>>,
+}
+
+impl TestSink {
+    fn new(sessions: &[&str]) -> Self {
+        let active = sessions
+            .iter()
+            .map(|session| (*session).to_owned())
+            .collect::<HashSet<_>>();
+        Self {
+            active: Arc::new(Mutex::new(active)),
+            records: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn records(&self) -> Vec<EventRecord> {
+        self.records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn wait_records(&self, count: usize, timeout: Duration) -> Vec<EventRecord> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let records = self.records();
+            if records.len() >= count {
+                return records;
+            }
+            assert!(Instant::now() < deadline, "event did not arrive");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+impl EventSink for TestSink {
+    fn active_for_session(&self, session_id: &str) -> bool {
+        self.active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(session_id)
+    }
+
+    fn publish(&self, record: EventRecord) -> usize {
+        self.records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(record);
+        1
+    }
+}
 
 struct TempDir {
     path: PathBuf,
@@ -84,26 +140,6 @@ fn save_notifications(store: &SchedulerStore, notifications: Vec<Value>) {
     store.save(&data).expect("save scheduler store");
 }
 
-fn subscribe(
-    hub: &EventsHub,
-    session_id: &str,
-    cursor: Option<&str>,
-) -> (EventSubscription, mpsc::Receiver<EventRecord>) {
-    let mut params = json!({
-        "name": "hue.scheduled_job.finished",
-        "arguments": {"session_id": session_id},
-    });
-    if let Some(cursor) = cursor {
-        params["cursor"] = json!(cursor);
-    }
-    let request = parse_events_stream_params(Some(&params)).expect("stream request");
-    let mut subscription = hub
-        .subscribe(request, format!("key-{session_id}"))
-        .expect("subscribe");
-    let receiver = subscription.take_receiver().expect("receiver");
-    (subscription, receiver)
-}
-
 fn wait_delivered(store: &SchedulerStore, ids: &[&str]) {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -122,29 +158,13 @@ fn wait_delivered(store: &SchedulerStore, ids: &[&str]) {
     }
 }
 
-fn try_event(receiver: &mut mpsc::Receiver<EventRecord>, timeout: Duration) -> EventRecord {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match receiver.try_recv() {
-            Ok(record) => return record,
-            Err(mpsc::error::TryRecvError::Empty) => {
-                assert!(Instant::now() < deadline, "event did not arrive");
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(error) => panic!("event receive failed: {error}"),
-        }
-    }
-}
-
 #[test]
 fn notifier_routes_only_to_matching_session_streams_and_acknowledges_no_origin() {
     let temp = TempDir::new("routing");
     let store = store_for(&temp);
-    let hub = EventsHub::new();
-    let (_subscription_a, mut receiver_a) = subscribe(&hub, "session-a", None);
-    let (_subscription_b, mut receiver_b) = subscribe(&hub, "session-b", None);
+    let sink = TestSink::new(&["session-a", "session-b"]);
     let source = NotificationSource::new(store.clone(), vec![APP_KEY.to_owned()]);
-    let notifier = Notifier::start(source, hub.clone()).expect("start notifier");
+    let notifier = Notifier::start(source, sink.clone()).expect("start notifier");
     let mut malformed = notification("notification-job-bad", None, "malformed", 40, false);
     malformed["metadata"]["origin_session_id"] = json!(42);
     save_notifications(
@@ -165,16 +185,14 @@ fn notifier_routes_only_to_matching_session_streams_and_acknowledges_no_origin()
             "notification-job-bad",
         ],
     );
-    let event_a = try_event(&mut receiver_a, Duration::from_secs(1));
-    assert_eq!(event_a.event_id(), "notification-job-a");
-    assert_eq!(event_a.session_id(), "session-a");
-    assert_eq!(event_a.data()["session_id"], json!("session-a"));
-    let event_b = try_event(&mut receiver_b, Duration::from_secs(1));
-    assert_eq!(event_b.event_id(), "notification-job-b");
-    assert_eq!(event_b.session_id(), "session-b");
-    assert_eq!(event_b.data()["session_id"], json!("session-b"));
-    assert!(receiver_a.try_recv().is_err());
-    assert!(receiver_b.try_recv().is_err());
+    let records = sink.records();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].event_id(), "notification-job-a");
+    assert_eq!(records[0].session_id(), "session-a");
+    assert_eq!(records[0].data()["session_id"], json!("session-a"));
+    assert_eq!(records[1].event_id(), "notification-job-b");
+    assert_eq!(records[1].session_id(), "session-b");
+    assert_eq!(records[1].data()["session_id"], json!("session-b"));
     drop(notifier);
 }
 
@@ -291,10 +309,9 @@ fn replay_plan_uses_notification_ids_replays_from_cursor_and_marks_pruned_cursor
 fn notifier_wakes_on_store_write_and_shuts_down_promptly() {
     let temp = TempDir::new("wake");
     let store = store_for(&temp);
-    let hub = EventsHub::new();
-    let (_subscription, mut receiver) = subscribe(&hub, "session-a", None);
+    let sink = TestSink::new(&["session-a"]);
     let source = NotificationSource::new(store.clone(), vec![APP_KEY.to_owned()]);
-    let mut notifier = Notifier::start_with_poll(source, hub.clone(), Duration::from_secs(30))
+    let mut notifier = Notifier::start_with_poll(source, sink.clone(), Duration::from_secs(30))
         .expect("start notifier");
     save_notifications(
         &store,
@@ -306,8 +323,8 @@ fn notifier_wakes_on_store_write_and_shuts_down_promptly() {
             false,
         )],
     );
-    let record = try_event(&mut receiver, Duration::from_secs(2));
-    assert_eq!(record.event_id(), "notification-job-wake");
+    let records = sink.wait_records(1, Duration::from_secs(2));
+    assert_eq!(records[0].event_id(), "notification-job-wake");
     wait_delivered(&store, &["notification-job-wake"]);
     let started = Instant::now();
     notifier.shutdown().expect("shutdown notifier");
@@ -330,9 +347,9 @@ fn notifier_handles_scheduler_store_concurrent_reads() {
         })
         .collect();
     save_notifications(&store, notifications);
-    let hub = EventsHub::new();
+    let sink = TestSink::new(&[]);
     let source = NotificationSource::new(store.clone(), vec![APP_KEY.to_owned()]);
-    let notifier = Notifier::start_with_poll(source, hub, Duration::from_millis(20))
+    let notifier = Notifier::start_with_poll(source, sink, Duration::from_millis(20))
         .expect("start notifier");
     let mut readers = Vec::new();
     for _ in 0..4 {
