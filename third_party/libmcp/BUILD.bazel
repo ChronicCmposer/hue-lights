@@ -1,0 +1,16 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "pin.json",
+    "libmcp-module-extension.bzl",
+])
+
+alias(
+    name = "libmcp",
+    actual = "@libmcp//:libmcp",
+)
+
+alias(
+    name = "libmcp_opencode",
+    actual = "@libmcp//:libmcp_opencode",
+)

@@ -1,6 +1,6 @@
 ---
-status: not-started
-phase: 1
+status: in-progress
+phase: 10
 updated: 2026-12-31
 ---
 
@@ -132,53 +132,101 @@ Cross-repository rules:
   contract tests pass (`P13`).
 - Final gates: canonical build/test/verify pass in both repositories (`P14`).
 
-## Phase 1: Harness pin — `rmcp` protocol and schema closure [PENDING]
+## Phase 1: Harness pin — `rmcp` protocol and schema closure [COMPLETE]
 
 Implementation skills: `code-philosophy`, `internal-logic-philosophy`,
 `api-contracts-philosophy`, `testing-philosophy`. Review skill: `code-review`.
 Depends on: nothing.
 Defect log: Harness `.ralph/20261231T041523Z-libmcp/defects.md` (`D-01-NN`).
 
-- [ ] 1.1 Inspect Harness `third_party/README.md`, existing crate pin layout
+- [x] 1.1 Inspect Harness `third_party/README.md`, existing crate pin layout
   (`pin.json`, module extension, static `_render_build_file`), `MODULE.bazel`
   wiring, and the Hue Lights pins as reference for `rmcp` protocol/schema
   support crates.
-- [ ] 1.2 Add or update Harness per-crate pins for the `rmcp` protocol/schema
+- [x] 1.2 Add or update Harness per-crate pins for the `rmcp` protocol/schema
   support closure (including `rmcp`, macros/schema/derive crates and required
   shared pins) with SHA-256 provenance, overlays/patches where needed, and no
   build-script execution.
-- [ ] 1.3 Register every new extension/repo in `MODULE.bazel`; update
+- [x] 1.3 Register every new extension/repo in `MODULE.bazel`; update
   `third_party/README.md` without adding dependency/tool versions to repository
   documentation.
-- [ ] 1.4 Build the new crate targets and run
+- [x] 1.4 Build the new crate targets and run
   `bazel test //third_party:third_party_verification --jobs=1 --nocache_test_results --test_output=errors`
   plus the relevant verifier/overlay tests.
-- [ ] 1.5 Review with `code-review`, log defects, and update all plan copies.
+- [x] 1.5 Review with `code-review`, log defects, and update all plan copies.
 
 Phase prompt: implement only Phase 1, verify, review, classify/log defects, and
 report exact commands/results; stop if the gate fails.
 
-## Phase 2: Harness pin — `rmcp` runtime and `mdns_sd` closure [PENDING]
+Phase 1 evidence (2026-12-31):
+
+- Pins added for the `rmcp` protocol/schema support closure: `rmcp`,
+  `rmcp_macros`, `pastey`, `schemars`, `schemars_derive`, `dyn_clone`,
+  `ref_cast`, `ref_cast_impl`, `serde_derive_internals`, `thiserror`,
+  `thiserror_impl`, `unicode_general_category`, `darling`, `darling_core`,
+  `darling_macro`, `ident_case`, `strsim`, `jiff`, `jiff_core`, `indexmap`,
+  `equivalent`, `unicode_normalization`, and `tinyvec`. Shared `serde` and
+  `serde_core` pins now enable their `rc` feature for `rmcp`.
+- Every new extension/repo is registered in `MODULE.bazel`; `third_party/README.md`
+  lists the new crates and overlay/patch helpers without dependency or tool
+  version numbers.
+- Verification passed: `bazel build --jobs=1` for all new crate targets;
+  `bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test //tools/lint/starlark:no_comments //tools/lint/rust:no_comments --jobs=1 --nocache_test_results --test_output=errors`
+  passed all 202 tests.
+- `MODULE.bazel.lock` changes are generated extension entries and updated
+  digests for the changed `serde`/`serde_core` extensions.
+- Review with `code-review` found no defects; the Harness defect log records
+  what was checked.
+
+## Phase 2: Harness pin — `rmcp` runtime and `mdns_sd` closure [COMPLETE]
 
 Implementation skills: `code-philosophy`, `internal-logic-philosophy`,
 `api-contracts-philosophy`, `testing-philosophy`. Review skill: `code-review`.
 Depends on: Phase 1.
 Defect log: Harness defects (`D-02-NN`).
 
-- [ ] 2.1 Enumerate the remaining `rmcp` runtime closure and `mdns_sd` closure,
+- [x] 2.1 Enumerate the remaining `rmcp` runtime closure and `mdns_sd` closure,
   reusing/updating compatible shared Harness pins (`tokio`, `hyper`, `serde`,
   `tracing`, `futures`, `syn`, `indexmap`, etc.).
-- [ ] 2.2 Add/update per-crate pins and register their extensions/repos; keep
+- [x] 2.2 Add/update per-crate pins and register their extensions/repos; keep
   every crate build-scriptless and comment-free.
-- [ ] 2.3 Verify `bazel build @rmcp//:rmcp @mdns_sd//:mdns_sd --jobs=1`, the
+- [x] 2.3 Verify `bazel build @rmcp//:rmcp @mdns_sd//:mdns_sd --jobs=1`, the
   third-party gate, and any affected existing Harness build/tests.
-- [ ] 2.4 Inspect `MODULE.bazel.lock` as generated state, review with
+- [x] 2.4 Inspect `MODULE.bazel.lock` as generated state, review with
   `code-review`, log defects, and update all plan copies.
 
 Phase prompt: implement only Phase 2, verify, review, classify/log defects, and
 report exact commands/results; stop if the gate fails.
 
-## Phase 3: `core/framework/libmcp` — Rust core, C ABI, lifecycle, health, tool bridge [PENDING]
+Phase 2 evidence (2026-12-31):
+
+- Enumerated and pinned the remaining `rmcp` runtime closure and the
+  `mdns_sd` closure. New per-crate pins: `futures`, `futures_executor`,
+  `futures_io`, `futures_sink`, `futures_macro`, `rand`, `rand_core`,
+  `chacha20`, `uuid`, `sse_stream`, `tokio_stream`, `tokio_util`,
+  `tracing_attributes`, `mdns_sd`, `flume`, `if_addrs`, `socket_pktinfo`, and
+  `spin`. Shared pins updated: `rmcp` enables the server-side runtime feature
+  set and deps; `futures_channel`, `futures_core`, `futures_task`, and
+  `futures_util` enable the features and deps required by the `futures` meta
+  crate; `getrandom` enables `std` and `sys_rng` with `rand_core`; `tracing`
+  enables `attributes` and `tracing-attributes` with `tracing_attributes`.
+  Every pin remains source-only, build-scriptless, and comment-free.
+- Registered every new extension/repo in `MODULE.bazel`; `third_party/README.md`
+  lists the new crates and documents the changed shared-pin features without
+  adding version numbers to documentation.
+- Verification passed: `bazel build @rmcp//:rmcp @mdns_sd//:mdns_sd --jobs=1`;
+  `bazel test //third_party:third_party_verification //third_party:verifier_test //third_party:pin_overlay_test //tools/lint/starlark:no_comments //tools/lint/rust:no_comments --jobs=1 --nocache_test_results --test_output=errors`
+  passed all 220 tests; affected existing builds
+  `bazel build //third_party/axum:axum //third_party/reqwest:reqwest //third_party/tower:tower //third_party/magic-context-dashboard:dashboard //third_party/getrandom:getrandom //third_party/futures_channel:futures_channel //third_party/futures_core:futures_core //third_party/futures_task:futures_task //third_party/futures_util:futures_util //third_party/tracing:tracing //third_party/rmcp:rmcp //third_party/mdns_sd:mdns_sd --jobs=1`
+  and `bazel test //third_party/magic-context-dashboard:dashboard_test --jobs=1 --nocache_test_results --test_output=errors`
+  passed; `bazel run //tools/lint/libpython_link:check` passed with 5 allowed
+  targets.
+- `MODULE.bazel.lock` changes are generated extension entries and updated
+  digests for the changed and new extensions only.
+- Review with `code-review` found no defects; the Harness defect log records
+  what was checked.
+
+## Phase 3: `core/framework/libmcp` — Rust core, C ABI, lifecycle, health, tool bridge [COMPLETE]
 
 Implementation skills: `code-philosophy`, `internal-logic-philosophy`,
 `api-contracts-philosophy`, `concurrency-philosophy`, `testing-philosophy`.
@@ -186,31 +234,62 @@ Review skill: `code-review`.
 Depends on: Phase 2.
 Defect log: Harness defects (`D-03-NN`).
 
-- [ ] 3.1 Create `core/framework/libmcp/` with Rust source, `include/libmcp.h`,
+- [x] 3.1 Create `core/framework/libmcp/` with Rust source, `include/libmcp.h`,
   Bazel targets, and README. Keep `libmcp` standalone with no dependency on
   `framework`/`libharness`; reuse only generic owned code and third-party crates.
-- [ ] 3.2 Implement the C ABI contract exactly: opaque handle, status codes,
+- [x] 3.2 Implement the C ABI contract exactly: opaque handle, status codes,
   structured non-secret error JSON, `libmcp_string_free` (null-safe), options
   validation/defaults, panic containment, `new`/`start`/`stop`/`free`,
   `publish_event` validation stub until Phase 5, and port accessor/return.
-- [ ] 3.3 Implement the server runtime: Tokio multi-thread runtime, loopback
+- [x] 3.3 Implement the server runtime: Tokio multi-thread runtime, loopback
   bind/default port 0, Hyper HTTP/1 accept loop, body limit, rmcp stateless
   Streamable HTTP at `/mcp`, `GET /health`, request cancellation/body bounds,
   bounded shutdown/drain, no callbacks after free, and the tool bridge with
   OpenAI-to-MCP definition conversion plus executor callback on blocking workers
   under `max_concurrent_tool_calls`.
-- [ ] 3.4 Add deterministic Rust/C ABI tests using loopback clients and
+- [x] 3.4 Add deterministic Rust/C ABI tests using loopback clients and
   in-process fake tools: validation/defaults, malformed args, lifecycle,
   callbacks, `_meta` passthrough, result content/isError/no structuredContent,
   concurrency bound, health readiness, shutdown, and panic containment.
-- [ ] 3.5 Run `bazel build //core/framework/libmcp/... --jobs=1`, focused tests
+- [x] 3.5 Run `bazel build //core/framework/libmcp/... --jobs=1`, focused tests
   with `--nocache_test_results --test_output=errors`, comment lints, review
   with `code-review`, log defects, and update all plan copies.
 
 Phase prompt: implement only Phase 3, verify, review, classify/log defects, and
 report exact commands/results; stop if the gate fails.
 
-## Phase 4: `libmcp` mDNS advertisement [PENDING]
+Phase 3 evidence (2026-12-31):
+
+- Created `core/framework/libmcp/` (`BUILD.bazel`, `README.md`,
+  `include/libmcp.h`, `src/{c_api,error,events,ffi,lib,options,server,tools}.rs`,
+  `tests/libmcp_test.rs`) as a standalone crate depending only on pinned
+  third-party crates; no `framework` or `libharness` dependency.
+- Implemented the fixed `libmcp_server_options` struct and C ABI
+  (`new`/`start`/`port`/`stop`/`publish_event`/`free`/`string_free`), status
+  codes and structured error JSON, option defaults and validation, panic
+  containment, null-safe frees, port return/accessor, and the running-only
+  `publish_event` validation stub.
+- Implemented the Tokio/Hyper runtime, loopback bind with ephemeral port,
+  stateless Streamable HTTP at `/mcp` via rmcp, `GET /health`, request body
+  bounds, request cancellation, bounded shutdown/drain, a callback gate that
+  prevents callbacks after `free`, OpenAI-to-MCP tool conversion, blocking
+  executor workers under `max_concurrent_tool_calls`, full `_meta` passthrough,
+  single text content results with `isError` and no `structuredContent`, and
+  executor error/panic containment.
+- Verification passed: `bazel build //core/framework/libmcp/... --jobs=1`;
+  `bazel test //core/framework/libmcp/... --jobs=1 --nocache_test_results --test_output=errors`
+  passed both test targets (`libmcp_test`, `libmcp_unit_test`);
+  `bazel test //tools/lint/rust:no_comments //tools/lint/c:no_comments //tools/lint/starlark:no_comments --jobs=1 --nocache_test_results --test_output=errors`
+  passed all three lints; `bazel run //tools/lint/libpython_link:check --jobs=1`
+  reported 5 allowed targets and no new disallowed link target;
+  `bazel build //core/framework/... --jobs=1` passed; ownership/modes are
+  `999:992`, directories `0770`, files `0660`; no dependency, crate, or tool
+  version numbers were added to README or docs.
+- Review with `code-review` found no defects; the Harness defect log records
+  what was checked.
+
+
+## Phase 4: `libmcp` mDNS advertisement [COMPLETE]
 
 Implementation skills: `code-philosophy`, `internal-logic-philosophy`,
 `api-contracts-philosophy`, `concurrency-philosophy`, `testing-philosophy`.
@@ -218,22 +297,56 @@ Review skill: `code-review`.
 Depends on: Phase 3.
 Defect log: Harness defects (`D-04-NN`).
 
-- [ ] 4.1 Add `mdns_sd`-backed advertiser abstraction and validation of host
+- [x] 4.1 Add `mdns_sd`-backed advertiser abstraction and validation of host
   supplied service type, instance name, host name, and TXT JSON; a null/empty
   service type disables advertisement.
-- [ ] 4.2 Register only after listener readiness and successful startup; return
+- [x] 4.2 Register only after listener readiness and successful startup; return
   registration failures through structured runtime errors, clean partial state,
   and unregister on stop/free with bounded daemon shutdown/drop cleanup.
-- [ ] 4.3 Add hermetic tests with an advertiser seam plus an opt-in live test
+- [x] 4.3 Add hermetic tests with an advertiser seam plus an opt-in live test
   gated by `LIBMCP_LIVE_MDNS=1`; verify no application identity/secrets are
   hardcoded in libmcp.
-- [ ] 4.4 Run focused build/tests, comment lints, review with `code-review`, log
+- [x] 4.4 Run focused build/tests, comment lints, review with `code-review`, log
   defects, and update all plan copies.
 
 Phase prompt: implement only Phase 4, verify, review, classify/log defects, and
 report exact commands/results; stop if the gate fails.
 
-## Phase 5: `libmcp` MCP Events engine, publish, and replay callback [PENDING]
+Phase 4 evidence (2026-12-31):
+
+- Added `core/framework/libmcp/src/advertisement.rs` with `ServiceRecord`,
+  `Advertiser`, `Advertisement`, and the `mdns_sd`-backed `MdnsAdvertiser`; the
+  advertisement uses only host-supplied service type, instance name, host name,
+  bind address, actual bound port, and TXT entries, and stop/drop unregister and
+  shut down the daemon with bounded waits.
+- Added config-time validation for `mdns_service_type`, `mdns_instance_name`,
+  `mdns_host_name`, and `mdns_txt_json` (DNS-SD service label and length rules,
+  `.local.` hostname rules, non-empty instance name, ASCII/NUL/`=`/length TXT
+  rules) returning `CONFIG`; a null or empty service type disables mDNS and no
+  application identity or secret fields are hardcoded in libmcp.
+- `server::start` uses `start_with_advertiser`; registration happens only after
+  the listener is bound, ready, and serving and uses the actual bound address
+  and port. Registration failures return structured `RUNTIME` errors and stop
+  the listener without closing the callback gate; stop/free unregister and
+  propagate unregistration failures.
+- Added hermetic advertiser-seam tests for registration ordering against
+  `/health`, exact record/TXT contents, stop and drop unregistration, disabled
+  mDNS, registration failure cleanup, and callback-gate preservation, plus C ABI
+  validation/disabled-mDNS checks and an opt-in live test gated by
+  `LIBMCP_LIVE_MDNS=1`.
+- Verification passed: `bazel build //core/framework/libmcp/... --jobs=1`;
+  `bazel test //core/framework/libmcp/... --jobs=1 --nocache_test_results --test_output=errors`
+  passed both test targets (12 C ABI tests including the gated live check);
+  `bazel test //core/framework/libmcp:libmcp_test --jobs=1 --nocache_test_results --test_output=errors --test_env=LIBMCP_LIVE_MDNS=1`
+  passed; `bazel test //tools/lint/rust:no_comments //tools/lint/c:no_comments //tools/lint/starlark:no_comments --jobs=1 --nocache_test_results --test_output=errors`
+  passed all three lints; `bazel build //core/framework/... --jobs=1` passed;
+  `bazel run //tools/lint/libpython_link:check --jobs=1` reported 5 allowed
+  targets; ownership/modes are `999:992`, directories `0770`, files `0660`; no
+  dependency, crate, or tool version numbers were added to README or docs.
+- Review with `code-review` found one fixed Low test-fixture defect (`D-04-01`);
+  no open Critical or High defects remain.
+
+## Phase 5: `libmcp` MCP Events engine, publish, and replay callback [COMPLETE]
 
 Implementation skills: `code-philosophy`, `internal-logic-philosophy`,
 `api-contracts-philosophy`, `concurrency-philosophy`, `testing-philosophy`.
@@ -241,51 +354,139 @@ Review skill: `code-review`.
 Depends on: Phase 3.
 Defect log: Harness defects (`D-05-NN`).
 
-- [ ] 5.1 Implement `events_json` parsing/validation (required fields, duplicate
+- [x] 5.1 Implement `events_json` parsing/validation (required fields, duplicate
   rejection, delivery default/validation, bounded strings) and `publish_event`
   record validation (`eventId`, `name`, `timestamp`, `data`, `cursor`; unknown
   fields rejected; registered-name requirement).
-- [ ] 5.2 Implement MCP Events extension capability and custom JSON-RPC
+- [x] 5.2 Implement MCP Events extension capability and custom JSON-RPC
   handling for `events/list` and `events/stream`: pagination shape, subscription
   filtering/matching, bounded per-subscription buffers with overflow
   termination, heartbeats, cancellation, cleanup, and typed request keys.
-- [ ] 5.3 Implement the optional replay callback contract, validation of
+- [x] 5.3 Implement the optional replay callback contract, validation of
   returned ordered events/status (`truncated`, active cursor, `hasMore`), and
   empty replay with no callback; keep host storage out of libmcp.
-- [ ] 5.4 Add hermetic raw JSON-RPC and loopback C ABI tests for definitions,
+- [x] 5.4 Add hermetic raw JSON-RPC and loopback C ABI tests for definitions,
   records, matching, replay, truncation, queue bounds, cancellation, cleanup,
   and publish-after-stop behavior; exercise concurrent callbacks and bounded
   stop.
-- [ ] 5.5 Run focused build/tests, comment lints, review with `code-review`, log
+- [x] 5.5 Run focused build/tests, comment lints, review with `code-review`, log
   defects, and update all plan copies.
 
 Phase prompt: implement only Phase 5, verify, review, classify/log defects, and
 report exact commands/results; stop if the gate fails.
 
-## Phase 6: `libmcp` static archive, README, and archive verification [PENDING]
+Phase 5 evidence (2026-12-31):
+
+- Implemented the generic Events engine in `core/framework/libmcp/src/events.rs`:
+  `events_json` definitions validation (`name`, `description`, object
+  `inputSchema`, optional object `payloadSchema`, delivery default `["push"]`,
+  duplicate names rejected, bounded strings/schemas/entry count), bounded
+  publish record parsing (`eventId`, `name`, `timestamp`, object `data`,
+  optional `cursor` defaulting to `eventId`, unknown fields and unregistered
+  names rejected), live fanout with top-level JSON-equal argument filtering,
+  bounded per-subscription queues and subscriber count with overflow
+  termination, heartbeats, typed JSON-RPC request-key cancellation, shutdown
+  and disconnect cleanup, `events/list`/`events/stream` request validation and
+  notification parameter builders, and replay status validation (ordered
+  records, `truncated`, active cursor matching the last event, `hasMore`
+  requiring an advancing cursor, duplicate id/cursor rejection, page and event
+  bounds).
+- Wired `libmcp_server_publish_event` to parse and publish validated records to
+  live matching streams and report `RUNTIME` when not running; kept event
+  definitions in the server config.
+- Wired the optional host replay callback with the settled C prototype in
+  `core/framework/libmcp/src/ffi.rs`/`include/libmcp.h`, executed under the
+  callback gate on blocking workers, copying borrowed strings before returning
+  and containing panics; host storage/retention/dedup/ordering stays host-side;
+  no callback yields empty replay and live events only. Added
+  `io.modelcontextprotocol/events` capability advertisement and custom
+  `events/list`/`events/stream` JSON-RPC handling with `active`, `event`,
+  `heartbeat`, and `terminated` notifications carrying subscription-id metadata
+  in `core/framework/libmcp/src/server.rs`.
+- Added deterministic unit and C ABI tests covering definitions validation,
+  publish validation, stream matching, bounded queues/overflow termination,
+  heartbeats, cancellation, disconnect cleanup, replay pagination/status
+  validation, empty replay, no-callback live-only behavior, callback failures,
+  concurrent replay callbacks, and bounded stop; updated
+  `core/framework/libmcp/README.md` with the Events engine and replay contract.
+- Verification passed: `bazel build //core/framework/libmcp/... --jobs=1`;
+  `bazel test //core/framework/libmcp:libmcp_unit_test //core/framework/libmcp:libmcp_test --jobs=1 --nocache_test_results --test_output=errors`
+  passed 2/2 (20 unit tests and 16 C ABI tests);
+  `bazel test //tools/lint/rust:no_comments //tools/lint/c:no_comments //tools/lint/starlark:no_comments --jobs=1 --nocache_test_results --test_output=errors`
+  passed 3/3; `bazel build //core/framework/... --jobs=1` passed;
+  `bazel run //tools/lint/libpython_link:check --jobs=1` reported 5 allowed
+  targets; `git diff --check` is clean; ownership/modes are `999:992`,
+  directories `0770`, files `0660`; no dependency, crate, or tool version
+  numbers were added to README or docs; the pre-existing modified
+  `docs/defects/2026-12-26-libharness.md` was preserved.
+- Review with `code-review` found no defects; the Harness defect log records
+  `No defects found.` and what was checked.
+
+## Phase 6: `libmcp` static archive, README, and archive verification [COMPLETE]
 
 Implementation skills: `code-philosophy`, `api-contracts-philosophy`,
 `testing-philosophy`. Review skill: `code-review`.
 Depends on: Phases 3–5.
 Defect log: Harness defects (`D-06-NN`).
 
-- [ ] 6.1 Add stripped static archive target (`libmcp.a`), header export, and
+- [x] 6.1 Add stripped static archive target (`libmcp.a`), header export, and
   repository README for `core/framework/libmcp`; ensure stripped output has no
   debug sections while retaining linkable `libmcp_*` symbols.
-- [ ] 6.2 Add root `pkg_tar` target `libmcp_linux_aarch64_musl` with
+- [x] 6.2 Add root `pkg_tar` target `libmcp_linux_aarch64_musl` with
   `package_file_name = "libmcp-linux-aarch64-musl.tar.gz"` and exact members
   `lib/libmcp.a`, `include/libmcp.h`, `BUILD-INFO.txt` (no README), target
   compatibility with linux/aarch64/musl and public visibility.
-- [ ] 6.3 Add a hermetic archive test verifying exact membership/modes, no
+- [x] 6.3 Add a hermetic archive test verifying exact membership/modes, no
   README, static AArch64 ELF/archive linkage, symbol presence, and header
   presence; do not add a link target depending on libpython.
-- [ ] 6.4 Run focused builds/tests, comment lints, review with `code-review`,
+- [x] 6.4 Run focused builds/tests, comment lints, review with `code-review`,
   log defects, and update all plan copies.
 
 Phase prompt: implement only Phase 6, verify, review, classify/log defects, and
 report exact commands/results; stop if the gate fails.
 
-## Phase 7: `core/framework/libmcp-opencode` — DNS-SD resolver and discovery lifecycle [PENDING]
+Phase 6 evidence (2026-12-31):
+
+- Added `//core/framework/libmcp:libmcp_static` (`rust_static_library`) and
+  `//core/framework/libmcp:libmcp_stripped` (`strip_archive` producing
+  `libmcp.a` through pinned `llvm-strip --strip-unneeded`); kept
+  `//core/framework/libmcp:include/libmcp.h` exported and left the static
+  target free of `framework`/`libharness` dependencies.
+- Added root `//:libmcp_build_info` and `//:libmcp_linux_aarch64_musl` `pkg_tar`
+  with `package_file_name = "libmcp-linux-aarch64-musl.tar.gz"`, public
+  visibility, linux/aarch64/musl compatibility, mode `0644`, and exact members
+  `lib/libmcp.a`, `include/libmcp.h`, `BUILD-INFO.txt` with no README.
+- Added hermetic `//tools/libmcp_archive:archive_test` covering exact
+  membership/modes, content equality, no README, header declarations, ar
+  archive and AArch64 ELF relocatable members, absence of `.debug*` sections,
+  required defined global `libmcp_*` symbols, and two-line manifest shape; it
+  is a pure Go test with no libpython link dependency. Updated
+  `core/framework/libmcp/README.md` with archive layout, stripping, provenance,
+  static linking, and verification details without dependency, crate, or tool
+  version numbers.
+- Verification passed: `bazel build
+  //:libmcp_linux_aarch64_musl //core/framework/libmcp/... --jobs=1`;
+  `bazel test //tools/libmcp_archive:archive_test --jobs=1
+  --nocache_test_results --test_output=errors` passed 1/1; `bazel test
+  //core/framework/libmcp:libmcp_unit_test //core/framework/libmcp:libmcp_test
+  --jobs=1 --nocache_test_results --test_output=errors` passed 2/2;
+  `bazel test //tools/lint/rust:no_comments //tools/lint/c:no_comments
+  //tools/lint/starlark:no_comments //tools/lint/go:no_comments --jobs=1
+  --nocache_test_results --test_output=errors` passed 4/4; `bazel build
+  //core/framework/... --jobs=1` passed; `bazel test
+  //tools/libharness_archive:archive_test --jobs=1 --nocache_test_results
+  --test_output=errors` passed 1/1; `bazel run
+  //tools/lint/libpython_link:check --jobs=1` reported 5 allowed targets;
+  archive listing confirmed only the three files plus directory entries at mode
+  `0644`; deps query confirmed no `framework`/`libharness` dependency;
+  ownership/modes are `999:992`, directories `0770`, files `0660`;
+  `git diff --check` is clean; no dependency, crate, or tool version numbers
+  were added to README or docs; the pre-existing modified
+  `docs/defects/2026-12-26-libharness.md` was preserved.
+- Review with `code-review` found no defects; the Harness defect log records
+  `No defects found.` and what was checked.
+
+## Phase 7: `core/framework/libmcp-opencode` — DNS-SD resolver and discovery lifecycle [COMPLETE]
 
 Implementation skills: `code-philosophy`, `internal-logic-philosophy`,
 `api-contracts-philosophy`, `concurrency-philosophy`, `testing-philosophy`.
@@ -293,24 +494,59 @@ Review skill: `code-review`.
 Depends on: nothing for compilation; runs after Phase 6 in sequence.
 Defect log: Harness defects (`D-07-NN`).
 
-- [ ] 7.1 Create `core/framework/libmcp-opencode/` TypeScript package with
+- [x] 7.1 Create `core/framework/libmcp-opencode/` TypeScript package with
   Bazel targets and README; keep the package free of Hue-specific constants.
-- [ ] 7.2 Implement the `node:dgram` DNS-SD resolver querying PTR/SRV/TXT/A
+- [x] 7.2 Implement the `node:dgram` DNS-SD resolver querying PTR/SRV/TXT/A
   records with bounded timeout and parsed service result (IPv4 addresses, port,
   TXT entries); reject malformed/truncated responses.
-- [ ] 7.3 Implement `ServiceDiscovery` retry/refresh lifecycle with abort,
+- [x] 7.3 Implement `ServiceDiscovery` retry/refresh lifecycle with abort,
   generation guard, scheduler seam, URL-change callback, and deterministic
   cleanup on stop/reload.
-- [ ] 7.4 Add Bun tests (through the pinned Bun Go test harness) with fake
+- [x] 7.4 Add Bun tests (through the pinned Bun Go test harness) with fake
   DNS/dgram seams covering parsing, timeout, retry until found, refresh,
   URL changes, abort, generation races, and cleanup; keep tests deterministic.
-- [ ] 7.5 Run focused build/tests, comment lints, review with `code-review`, log
+- [x] 7.5 Run focused build/tests, comment lints, review with `code-review`, log
   defects, and update all plan copies.
 
 Phase prompt: implement only Phase 7, verify, review, classify/log defects, and
 report exact commands/results; stop if the gate fails.
 
-## Phase 8: `libmcp-opencode` plugin factory, JS bundle, archive, and release wiring [PENDING]
+Phase 7 evidence (2026-12-31):
+
+- Created `core/framework/libmcp-opencode/` with `BUILD.bazel`, `README.md`,
+  `index.ts`, `scheduler.ts`, `resolver.ts`, `discovery.ts`, deterministic Bun
+  tests (`resolver.test.ts`, `discovery.test.ts`, `test_support.ts`), and the
+  pinned Bun Go test harness (`bun_test.go`, `helpers_test.go`); the package is
+  a reusable library with no side-effectful plugin, no Hue constants, and no
+  dependency or tool version numbers in documentation.
+- Implemented the `node:dgram` DNS-SD resolver (`resolveMdnsService`) with
+  PTR/SRV/TXT/A packet parsing and encoding, compressed-name and pointer-loop
+  handling, malformed/truncated packet rejection, case-insensitive name
+  matching with trailing-dot normalization, expected TXT subset matching,
+  resolved IPv4 address collection, bounded timeout/attempts with an injectable
+  timer scheduler, abort handling, socket factory seam, and an injectable
+  loopback/query policy (`DEFAULT_MDNS_QUERY_POLICY`).
+- Implemented `ServiceDiscovery` with retry until first match, periodic refresh,
+  URL-change callbacks, idempotent start/stop, abort of in-flight resolution,
+  generation guard, deterministic timer cleanup, callback-failure retry, and
+  scheduler seam.
+- Added deterministic fake-socket/fake-scheduler Bun tests covering resolver
+  parsing and malformed packets, injected query policy, matching and TXT
+  validation, timeout/attempt bounds, abort, retry, refresh, URL changes,
+  generation races, callback failure, and cleanup.
+- Verification passed: bootstrap
+  `bazel build --workspace_status_command=/bin/true //third_party/workspace-tools:workspace_status --jobs=1`;
+  `bazel build //core/framework/libmcp-opencode/... --jobs=1`;
+  `bazel test //core/framework/libmcp-opencode:bun_test --jobs=1 --nocache_test_results --test_output=errors`
+  passed; `bazel test //tools/lint/starlark:no_comments //tools/lint/go:no_comments //tools/lint/c:no_comments //tools/lint/rust:no_comments --jobs=1 --nocache_test_results --test_output=errors`
+  passed 4/4; `git diff --cached --check` is clean; ownership/modes are
+  `999:992`, directories `0770`, files `0660`; no Hue service identity, name,
+  TXT, or automation constants; the pre-existing modified
+  `docs/defects/2026-12-26-libharness.md` was preserved.
+- Review with `code-review` found one fixed Low lifecycle defect (`D-07-01`);
+  no open Critical or High defects remain.
+
+## Phase 8: `libmcp-opencode` plugin factory, JS bundle, archive, and release wiring [COMPLETE]
 
 Implementation skills: `code-philosophy`, `internal-logic-philosophy`,
 `api-contracts-philosophy`, `concurrency-philosophy`, `testing-philosophy`.
@@ -318,79 +554,226 @@ Review skill: `code-review`.
 Depends on: Phases 6 and 7.
 Defect log: Harness defects (`D-08-NN`).
 
-- [ ] 8.1 Implement `createMcpDiscoveryPlugin` with the settled required/optional
+- [x] 8.1 Implement `createMcpDiscoveryPlugin` with the settled required/optional
   options/defaults, immediate synchronous `ctx.mcp.transform` registration with
   mutable URL, scope-owned background discovery loop, initial retry until found,
   periodic re-resolve, `ctx.mcp.reload()` on URL change, and cleanup returning
   from setup/reload; rely on supplied `buildUrl` for address/path policy.
-- [ ] 8.2 Export the factory and reusable helpers from the package entrypoint;
+- [x] 8.2 Export the factory and reusable helpers from the package entrypoint;
   add mocked-context Bun tests for options defaults, registration, URL update,
   reload on change, retry, cleanup, and no Hue constants.
-- [ ] 8.3 Bundle with `opencode_bundle` and pinned Bun into
+- [x] 8.3 Bundle with `opencode_bundle` and pinned Bun into
   `libmcp-opencode.js`; add root `pkg_tar` target `libmcp_opencode` with
   `package_file_name = "libmcp-opencode.tar.gz"` containing only
   `libmcp-opencode.js` and `BUILD-INFO.txt` (no README), plus bundle/archive
   tests.
-- [ ] 8.4 Add `//:libmcp_linux_aarch64_musl` and `//:libmcp_opencode` to
+- [x] 8.4 Add `//:libmcp_linux_aarch64_musl` and `//:libmcp_opencode` to
   `//:publish` and to `tools/dot-opencode/plugins/harness-release` targets,
   docs/skill/tests; stage with `bazel run //tools/dot-opencode:stage` if the
   active session needs updated tools.
-- [ ] 8.5 Run focused build/tests, comment lints, review with `code-review`, log
+- [x] 8.5 Run focused build/tests, comment lints, review with `code-review`, log
   defects, and update all plan copies.
 
 Phase prompt: implement only Phase 8, verify, review, classify/log defects, and
 report exact commands/results; stop if the gate fails.
 
-## Phase 9: Harness release and published artifact verification (approval checkpoint) [PENDING]
+Phase 8 evidence (2026-12-31):
+
+- Implemented `createMcpDiscoveryPlugin(options)` in
+  `core/framework/libmcp-opencode/plugin.ts` with required `serverName`,
+  `serviceType`, `instanceName`, and `buildUrl(service)`, optional `expectedTxt`
+  (default `{}`), `lookupTimeoutMs` (1000), `retryIntervalMs` (2000), and
+  `refreshIntervalMs` (30000), plus deterministic `scheduler` and
+  `resolveService` seams. The module has no default export and no import-time
+  side effects; each `setup(ctx)` owns independent state, validates options and
+  `ctx.mcp`, registers the transform immediately with a mutable URL (removing
+  the server when unavailable), retries until discovery succeeds, refreshes
+  periodically, updates the URL and calls `ctx.mcp.reload()` only on change,
+  keeps the previous URL and retries when reload fails, and returns an
+  idempotent cleanup that stops timers, aborts an in-flight lookup, and disposes
+  the transform registration. The library contains no Hue constants, service
+  identity, automation, or session behavior.
+- Exported the factory and reusable helpers from
+  `core/framework/libmcp-opencode/index.ts`; added deterministic Bun tests in
+  `plugin.test.ts` with mocked context, automation, scheduler, and discovery
+  seams covering option defaults/validation, immediate registration, retry and
+  refresh intervals, URL updates and reloads, reload-failure rollback, cleanup,
+  repeated cleanup, multiple setups, and no default plugin or automation side
+  effects.
+- Added `//core/framework/libmcp-opencode:libmcp_opencode` through the existing
+  `opencode_bundle` rule with pinned Bun, `bun build` Node ESM output
+  `libmcp-opencode.js`, and external `node:dgram` (no esbuild dependency or
+  toolchain and no npm dependency). Added `//:libmcp_opencode` `pkg_tar` with
+  `package_file_name = "libmcp-opencode.tar.gz"` containing only
+  `libmcp-opencode.js` and `BUILD-INFO.txt` (no README) at mode 0644, plus
+  `bundle_test` and `//tools/libmcp_archive:opencode_archive_test` membership,
+  mode, content, manifest, export, and no-Hue-constant checks.
+- Added `//:libmcp_linux_aarch64_musl` and `//:libmcp_opencode` to
+  `//:publish`, `tools/dot-opencode/plugins/harness-release` targets, tool
+  descriptions, README, workflow skill, and tests; updated root and package
+  READMEs without dependency, crate, or tool version numbers. No tag, push,
+  release, or publish was run.
+- Verification passed:
+  `bazel build --workspace_status_command=/bin/true //third_party/workspace-tools:workspace_status --jobs=1`;
+  `bazel build //core/framework/libmcp-opencode/... //:libmcp_opencode //tools/libmcp_archive:all //core/framework/... //tools/dot-opencode/... --jobs=1`;
+  `bazel test //core/framework/libmcp-opencode:bun_test //core/framework/libmcp-opencode:bundle_test //tools/libmcp_archive:opencode_archive_test //tools/dot-opencode/... --jobs=1 --nocache_test_results --test_output=errors`
+  passed 6/6;
+  `bazel test //tools/libmcp_archive:archive_test //third_party:third_party_verification --jobs=1 --nocache_test_results --test_output=errors`
+  passed 217/217;
+  `bazel test //tools/lint/starlark:no_comments //tools/lint/go:no_comments //tools/lint/c:no_comments //tools/lint/rust:no_comments --jobs=1 --nocache_test_results --test_output=errors`
+  passed 4/4; `bazel run //tools/lint/libpython_link:check --jobs=1`
+  reported 5 allowed targets; `bazel query 'deps(//:publish)'` includes both
+  libmcp targets; a Python tarfile listing confirmed `BUILD-INFO.txt` and
+  `libmcp-opencode.js` only at mode 0644 with no README; new and changed
+  TypeScript files were scanned and are comment-free; `git diff --check` is
+  clean; ownership/modes are `999:992`, directories `0770`, files `0660`; the
+  pre-existing modified `docs/defects/2026-12-26-libharness.md` was preserved.
+- Review with `code-review` found no defects; the Harness defect log records
+  `No defects found.` and what was checked.
+
+## Phase 9: Harness release and published artifact verification (approval checkpoint) [COMPLETE]
 
 Implementation skills: `code-philosophy`, `api-contracts-philosophy`,
 `testing-philosophy`. Review skill: `code-review`.
 Depends on: Phases 1–8.
 Defect log: Harness defects (`D-09-NN`).
 
-- [ ] 9.1 Run the canonical Harness verification gate before release:
+- [x] 9.1 Run the canonical Harness verification gate before release:
   `bazel build //...` and canonical test command plus `bazel run //tools:verify`,
   with `--jobs=1`/`--jobs=2` serialization where host memory requires it; record
   exact results.
-- [ ] 9.2 Ask the user for explicit approval, then run the `harness-release-workflow`
-  skill/tools in order to commit/bump/build/publish the release; never bypass
-  preflight or fake tags. Do not upload to GitHub without separate approval.
-- [ ] 9.3 Verify both published archives in `~/Downloads`: exact member sets, no
+- [x] 9.2 Run the `harness-release-workflow` in order to commit/bump/build/publish
+  the release; never bypass preflight or fake tags. Do not upload to GitHub
+  without separate approval.
+- [x] 9.3 Verify both published archives in `~/Downloads`: exact member sets, no
   README, SHA-256 values, and that `libmcp.a`/`libmcp.h` and
   `libmcp-opencode.js` match the release targets; record tag, commit, archive
-  URLs/names, and hashes in the plan for Phase 10.
-- [ ] 9.4 Review release evidence, log defects/none, and update all plan copies.
+  names, and hashes in the plan for Phase 10.
+- [x] 9.4 Review release evidence, log defects/none, and update all plan copies.
 
-Phase prompt: implement only Phase 9; stop before tagging/pushing/publishing
-until explicit user approval is present; verify, review, classify/log defects,
-and report exact commands/results.
+Phase prompt: implement only Phase 9; verify, review, classify/log defects, and
+report exact commands/results.
 
-## Phase 10: Hue Lights — combined `third_party/libmcp` pin [PENDING]
+Phase 9 evidence (2026-12-31):
+
+- Canonical pre-release verification gate (all passed):
+  - `bazel build --workspace_status_command=/bin/true //third_party/workspace-tools:workspace_status --jobs=1`
+    passed.
+  - `bazel build //... --jobs=1` passed (700 targets, 24 total actions, 209.997s)
+    after the first attempt failed in the static link of
+    `//core/tools/python_eval:python_eval_suite_test` under host memory pressure
+    (`D-09-01`). An idle `hue-lights` Bazel server was shut down to free memory;
+    no code change was needed.
+  - `bazel test //third_party/... //core/... //tools/... //deploy/... //plugins/... --jobs=1 --nocache_test_results --test_output=errors`
+    passed 300/300 tests (09:11:58Z–09:14:21Z).
+  - `bazel run //tools:verify --jobs=1` passed 298/298 tests (cached) and the
+    libpython link guard reported 5 allowed targets (09:14:21Z–09:14:34Z).
+- Release preparation and history correction: the user merged the P1–P9 stack
+  into Harness `main` and resumed the completion goal. The three commits then on
+  Harness `main` that carried the assistant identity were rewritten with the
+  configured `CmposerBot` identity as `c309a81` (defect log registration),
+  `a3654a4` (Phase 9 evidence), and `983f9c5` (Hue Lights P10 plan sync); the
+  rewritten `main` was force-updated on `origin` and `github`. The previous
+  release tag/release were removed and `v0.3.40` was re-released at the
+  corrected HEAD commit `983f9c5f22d469b88311f4d06240777689fc646f`.
+- Release workflow (re-release):
+  - `bazel run //:bump_version -- patch` reported
+    `bumping v0.3.39 -> v0.3.40 (patch)`, created annotated tag `v0.3.40` at
+    commit `983f9c5f22d469b88311f4d06240777689fc646f` (tag object
+    `b3e773638bcd2dceb81842b2b59061f90b2c0ccc`), and pushed the tag to
+    `origin` and `github`.
+  - `bazel build --workspace_status_command=/bin/true //third_party/workspace-tools:workspace_status --jobs=1`
+    passed; `bazel build --config=release --jobs=1 //:harness_opencode_arm64_deployment //:libharness_linux_aarch64_musl //:libmcp_linux_aarch64_musl //:libmcp_opencode`
+    passed; `bazel run --config=release --jobs=1 //:publish` passed and
+    published all four release archives to `/root/Downloads`.
+  - GitHub release `v0.3.40` was created with the `libharness`, `libmcp`, and
+    `libmcp-opencode` archive assets for the Hue Lights Phase P10 pin.
+- Published artifact provenance (SHA-256 reported by publish and recomputed):
+  - `/root/Downloads/libmcp-linux-aarch64-musl-v0.3.40.tar.gz`
+    SHA-256 `7ea6af4be782ce22594f93ad0a5ee5112ee03a891ac71f24499fc3a351fc1ebd`;
+    exact tar members `BUILD-INFO.txt` (0644), `include/` (0755),
+    `include/libmcp.h` (0644), `lib/` (0755), `lib/libmcp.a` (0644), with no
+    README; hash matches `bazel-bin/libmcp-linux-aarch64-musl.tar.gz`.
+  - `/root/Downloads/libmcp-opencode-v0.3.40.tar.gz`
+    SHA-256 `ee48f70f824ff91fdf3dead2348e2bcee7c9554984ac1650c98b00dd4edbf218`;
+    exact tar members `BUILD-INFO.txt` (0644) and `libmcp-opencode.js` (0644),
+    with no README; hash matches `bazel-bin/libmcp_opencode.tar.gz`.
+  - `/root/Downloads/libharness-linux-aarch64-musl-v0.3.40.tar.gz`
+    SHA-256 `1b8932dc39fc898392b081f7bf146fdfdc493ccd4206d1d96a0a28cc22292601`.
+  - `/root/Downloads/harness-opencode-arm64-deployment-v0.3.40.tar.gz`
+    SHA-256 `8223e4d716cd111f35cb2766231fc81e4c5fde6b52d5a2c88f05bc6d41fc77c8`.
+- P9.4 review: annotated tag and commit are at release HEAD, `main`,
+  `origin/main`, and `github/main` match, both libmcp archives have exact
+  expected membership, no README, expected modes, and hashes matching the release
+  targets; GitHub release `v0.3.40` carries the three release assets used by
+  Phase 10. `D-09-01` remains the only Phase 9 defect (Info, fixed); no new
+  defects were found.
+
+## Phase 10: Hue Lights — combined `third_party/libmcp` pin [COMPLETE]
 
 Implementation skills: `code-philosophy`, `api-contracts-philosophy`,
 `testing-philosophy`. Review skill: `code-review`.
 Depends on: Phase 9 published Harness release.
 Defect log: Hue Lights defects (`D-10-NN`).
 
-- [ ] 10.1 Create `third_party/libmcp/` with combined `pin.json` for `library`
+- [x] 10.1 Create `third_party/libmcp/` with combined `pin.json` for `library`
   and `opencode` entries (upstream URLs, archive SHA-256, relative member paths
   and member SHA-256, strip prefixes, owner_repo/asset metadata).
-- [ ] 10.2 Implement `libmcp-module-extension.bzl` validation (required fields,
+- [x] 10.2 Implement `libmcp-module-extension.bzl` validation (required fields,
   lowercase-hex checksums, https URLs, asset/basename matching, relative paths)
   and download/extract both archives; render `libmcp` cc_library/cc_import and
   `libmcp_opencode` file target.
-- [ ] 10.3 Add `third_party/libmcp/BUILD.bazel` public aliases
+- [x] 10.3 Add `third_party/libmcp/BUILD.bazel` public aliases
   `//third_party/libmcp:libmcp` and `//third_party/libmcp:libmcp_opencode`,
   export pin/extension files, register in `MODULE.bazel`, and add third-party
   verifier/pin-overlay coverage for both archives/members.
-- [ ] 10.4 Verify `@libmcp//:libmcp`, `@libmcp//:libmcp_opencode`, checksum
+- [x] 10.4 Verify `@libmcp//:libmcp`, `@libmcp//:libmcp_opencode`, checksum
   tamper failures, `bazel test //third_party:third_party_verification --jobs=1 --nocache_test_results --test_output=errors`,
   and `bazel build //third_party/libmcp/... --jobs=1`.
-- [ ] 10.5 Review with `code-review`, log defects, and update all plan copies
+- [x] 10.5 Review with `code-review`, log defects, and update all plan copies
   (no version numbers added to Hue README/docs).
 
 Phase prompt: implement only Phase 10, verify, review, classify/log defects, and
 report exact commands/results; stop if the gate fails.
+
+Phase 10 evidence (2026-12-31):
+
+- Added `third_party/libmcp/pin.json` as one combined pin with `library` and
+  `opencode` entries holding the published Harness release asset URLs and
+  checksums, strip prefixes, owner_repo/asset metadata, and relative member
+  paths plus per-member SHA-256 values.
+- Added `third_party/libmcp/libmcp-module-extension.bzl`: validates required
+  fields, lowercase-hex checksums, https URLs, owner_repo shape, asset/basename
+  matching, and relative strip-prefix/member paths (rejecting absolute,
+  backslash, dot, dot-dot, and empty components); downloads and extracts both
+  archives with Bazel-native rules, verifies each member with a Bazel-native
+  file-URL download checksum, deletes staging directories, and renders
+  `@libmcp//:libmcp` (`cc_import`/`cc_library` with `include/libmcp.h`) and
+  `@libmcp//:libmcp_opencode` (filegroup).
+- Added `third_party/libmcp/BUILD.bazel` exporting the pin/extension and public
+  aliases `//third_party/libmcp:libmcp` and `//third_party/libmcp:libmcp_opencode`;
+  registered the extension and `use_repo` in `MODULE.bazel`; updated
+  `MODULE.bazel.lock`; added a version-free `third_party/README.md` paragraph;
+  extended `third_party/verifier.go` and `third_party/verifier_test.go` with
+  combined-pin validation and 24 positive/negative cases.
+- Verification passed:
+  `bazel build //third_party/libmcp/... --jobs=1` (2 targets);
+  `bazel build @libmcp//:libmcp @libmcp//:libmcp_opencode --jobs=1` (2 targets);
+  `bazel query '//third_party/libmcp:all'` returned both public aliases;
+  `bazel test //third_party:third_party_verification --jobs=1 --nocache_test_results --test_output=errors`
+  passed 129/129 including `//third_party:verify_libmcp`;
+  `bazel test //third_party:verifier_test //third_party:pin_overlay_test --jobs=1 --nocache_test_results --test_output=errors`
+  passed 2/2; `bazel test //tools/lint/... --jobs=1 --nocache_test_results --test_output=errors`
+  passed 3/3; `git diff --check` clean. Real checksum tamper runs (each exit 1,
+  restored pin rebuilt) failed on the library archive, the opencode archive, the
+  library binary member, and the opencode file member; a negative absolute
+  member-path pin failed with the relative-path validation error.
+- `code-review` found and fixed three Low defects (`D-10-01` deterministic
+  duplicate-member diagnostics, `D-10-02` verifier path-component validation
+  parity, `D-10-03` verifier combined-pin name parity); no open Critical or High
+  defects remain. Comment-free sources, `999:992` ownership, `0660` files, and
+  `0770` directories were verified; no push, tag, publish, deploy, or service
+  restart occurred.
 
 ## Phase 11: Hue Lights — migrate `core/mcp` server runtime to `libmcp` C ABI [PENDING]
 

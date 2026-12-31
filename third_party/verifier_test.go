@@ -1015,6 +1015,238 @@ func TestCheckPin(t *testing.T) {
 
 
 
+func combinedPinObject() map[string]interface{} {
+	return map[string]interface{}{
+		"name":    "libmcp",
+		"version": "1.2.3",
+		"library": map[string]interface{}{
+			"upstream":     "https://example.com/releases/libmcp-linux-aarch64-musl-v1.2.3.tar.gz",
+			"sha256":       strings.Repeat("a", 64),
+			"owner_repo":   "example/harness",
+			"asset":        "libmcp-linux-aarch64-musl-v1.2.3.tar.gz",
+			"strip_prefix": "",
+			"members": map[string]interface{}{
+				"binary": map[string]interface{}{
+					"path":   "lib/libmcp.a",
+					"sha256": strings.Repeat("b", 64),
+				},
+				"header": map[string]interface{}{
+					"path":   "include/libmcp.h",
+					"sha256": strings.Repeat("c", 64),
+				},
+			},
+		},
+		"opencode": map[string]interface{}{
+			"upstream":     "https://example.com/releases/libmcp-opencode-v1.2.3.tar.gz",
+			"sha256":       strings.Repeat("d", 64),
+			"owner_repo":   "example/harness",
+			"asset":        "libmcp-opencode-v1.2.3.tar.gz",
+			"strip_prefix": "",
+			"members": map[string]interface{}{
+				"file": map[string]interface{}{
+					"path":   "libmcp-opencode.js",
+					"sha256": strings.Repeat("e", 64),
+				},
+			},
+		},
+	}
+}
+
+func TestCheckCombinedPin(t *testing.T) {
+	if violations := checkPin("third_party/libmcp/pin.json", pinBytes(combinedPinObject())); len(violations) != 0 {
+		t.Fatalf("valid combined pin rejected: %v", violations)
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(map[string]interface{})
+		want   string
+	}{
+		{
+			name:   "missing library entry",
+			mutate: func(p map[string]interface{}) { delete(p, "library") },
+			want:   `missing required field "library"`,
+		},
+		{
+			name:   "missing opencode entry",
+			mutate: func(p map[string]interface{}) { delete(p, "opencode") },
+			want:   `missing required field "opencode"`,
+		},
+		{
+			name:   "library entry not object",
+			mutate: func(p map[string]interface{}) { p["library"] = "bad" },
+			want:   `field "library" must be an object`,
+		},
+		{
+			name: "missing library upstream",
+			mutate: func(p map[string]interface{}) {
+				delete(p["library"].(map[string]interface{}), "upstream")
+			},
+			want: `entry "library": missing required field "upstream"`,
+		},
+		{
+			name: "missing opencode owner repo",
+			mutate: func(p map[string]interface{}) {
+				delete(p["opencode"].(map[string]interface{}), "owner_repo")
+			},
+			want: `entry "opencode": missing required field "owner_repo"`,
+		},
+		{
+			name: "uppercase library archive sha256",
+			mutate: func(p map[string]interface{}) {
+				p["library"].(map[string]interface{})["sha256"] = strings.Repeat("A", 64)
+			},
+			want: `entry "library": sha256`,
+		},
+		{
+			name: "malformed opencode archive sha256",
+			mutate: func(p map[string]interface{}) {
+				p["opencode"].(map[string]interface{})["sha256"] = "not-a-hash"
+			},
+			want: `entry "opencode": sha256 "not-a-hash" must be 64 lowercase hexadecimal characters`,
+		},
+		{
+			name: "non https library upstream",
+			mutate: func(p map[string]interface{}) {
+				p["library"].(map[string]interface{})["upstream"] = "http://example.com/libmcp-linux-aarch64-musl-v1.2.3.tar.gz"
+			},
+			want: `entry "library": upstream "http://example.com/libmcp-linux-aarch64-musl-v1.2.3.tar.gz" must use the https scheme`,
+		},
+		{
+			name: "opencode asset mismatch",
+			mutate: func(p map[string]interface{}) {
+				p["opencode"].(map[string]interface{})["asset"] = "wrong.tar.gz"
+			},
+			want: `entry "opencode": asset "wrong.tar.gz" does not match upstream basename "libmcp-opencode-v1.2.3.tar.gz"`,
+		},
+		{
+			name: "invalid library owner repo",
+			mutate: func(p map[string]interface{}) {
+				p["library"].(map[string]interface{})["owner_repo"] = "harness"
+			},
+			want: `entry "library": owner_repo "harness" must be two slash-separated components (owner/repo)`,
+		},
+		{
+			name: "non string strip prefix",
+			mutate: func(p map[string]interface{}) {
+				p["library"].(map[string]interface{})["strip_prefix"] = 5
+			},
+			want: `entry "library": field "strip_prefix" must be a string`,
+		},
+		{
+			name: "absolute strip prefix",
+			mutate: func(p map[string]interface{}) {
+				p["opencode"].(map[string]interface{})["strip_prefix"] = "/absolute"
+			},
+			want: `entry "opencode": strip_prefix "/absolute" must be a relative POSIX path`,
+		},
+		{
+			name: "absolute library member path",
+			mutate: func(p map[string]interface{}) {
+				members := p["library"].(map[string]interface{})["members"].(map[string]interface{})
+				members["binary"].(map[string]interface{})["path"] = "/lib/libmcp.a"
+			},
+			want: `entry "library": member "binary" path "/lib/libmcp.a" must be a relative POSIX path`,
+		},
+		{
+			name: "backslash opencode member path",
+			mutate: func(p map[string]interface{}) {
+				members := p["opencode"].(map[string]interface{})["members"].(map[string]interface{})
+				members["file"].(map[string]interface{})["path"] = `lib\bad.js`
+			},
+			want: `entry "opencode": member "file" path "lib\\bad.js" must be a relative POSIX path`,
+		},
+		{
+			name: "parent traversal library member path",
+			mutate: func(p map[string]interface{}) {
+				members := p["library"].(map[string]interface{})["members"].(map[string]interface{})
+				members["header"].(map[string]interface{})["path"] = "../include/libmcp.h"
+			},
+			want: `entry "library": member "header" path "../include/libmcp.h" must not contain '..'`,
+		},
+		{
+			name: "dot library member path",
+			mutate: func(p map[string]interface{}) {
+				members := p["library"].(map[string]interface{})["members"].(map[string]interface{})
+				members["header"].(map[string]interface{})["path"] = "./include/libmcp.h"
+			},
+			want: `entry "library": member "header" path "./include/libmcp.h" must not contain '..'`,
+		},
+		{
+			name: "empty component opencode member path",
+			mutate: func(p map[string]interface{}) {
+				members := p["opencode"].(map[string]interface{})["members"].(map[string]interface{})
+				members["file"].(map[string]interface{})["path"] = "dir//libmcp-opencode.js"
+			},
+			want: `entry "opencode": member "file" path "dir//libmcp-opencode.js" must not contain empty path components`,
+		},
+		{
+			name: "missing library member key",
+			mutate: func(p map[string]interface{}) {
+				members := p["library"].(map[string]interface{})["members"].(map[string]interface{})
+				delete(members, "header")
+			},
+			want: `entry "library": members missing required key "header"`,
+		},
+		{
+			name: "unexpected opencode member key",
+			mutate: func(p map[string]interface{}) {
+				members := p["opencode"].(map[string]interface{})["members"].(map[string]interface{})
+				members["extra"] = map[string]interface{}{
+					"path":   "extra.js",
+					"sha256": strings.Repeat("f", 64),
+				}
+			},
+			want: `entry "opencode": unexpected member "extra"`,
+		},
+		{
+			name: "malformed library member sha256",
+			mutate: func(p map[string]interface{}) {
+				members := p["library"].(map[string]interface{})["members"].(map[string]interface{})
+				members["binary"].(map[string]interface{})["sha256"] = "not-a-hash"
+			},
+			want: `entry "library": member "binary" sha256 "not-a-hash" must be 64 lowercase hexadecimal characters`,
+		},
+		{
+			name: "missing opencode member sha256",
+			mutate: func(p map[string]interface{}) {
+				members := p["opencode"].(map[string]interface{})["members"].(map[string]interface{})
+				delete(members["file"].(map[string]interface{}), "sha256")
+			},
+			want: `entry "opencode": member "file" missing required field "sha256"`,
+		},
+		{
+			name: "duplicate library member paths",
+			mutate: func(p map[string]interface{}) {
+				members := p["library"].(map[string]interface{})["members"].(map[string]interface{})
+				members["header"].(map[string]interface{})["path"] = "lib/libmcp.a"
+			},
+			want: `entry "library": member "header" path "lib/libmcp.a" is duplicated`,
+		},
+		{
+			name:   "missing name",
+			mutate: func(p map[string]interface{}) { delete(p, "name") },
+			want:   `missing required field "name"`,
+		},
+		{
+			name:   "wrong name",
+			mutate: func(p map[string]interface{}) { p["name"] = "other" },
+			want:   `name "other" must be "libmcp"`,
+		},
+	}
+
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			pin := combinedPinObject()
+			test.mutate(pin)
+			violations := checkPin("third_party/libmcp/pin.json", pinBytes(pin))
+			if got := hasAny(violations, []string{test.want}); got == "" {
+				t.Fatalf("expected %q, got %v", test.want, violations)
+			}
+		})
+	}
+}
+
 func TestCheckPinAcceptedRepositoryPins(t *testing.T) {
 	pins := map[string]string{
 		"deepseek-harness": `{
