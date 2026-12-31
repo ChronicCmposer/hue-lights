@@ -3,7 +3,7 @@
   "version": "0.3.40",
   "library": {
     "upstream": "https://github.com/ChronicCmposer/harness/releases/download/v0.3.40/libmcp-linux-aarch64-musl-v0.3.40.tar.gz",
-    "sha256": "c08312766b4d8144213c8f261ef81ec2d25d79d2f9cbe1c59e7367146bc17ec3",
+    "sha256": "7ea6af4be782ce22594f93ad0a5ee5112ee03a891ac71f24499fc3a351fc1ebd",
     "owner_repo": "ChronicCmposer/harness",
     "asset": "libmcp-linux-aarch64-musl-v0.3.40.tar.gz",
     "strip_prefix": "",
@@ -20,7 +20,7 @@
   },
   "opencode": {
     "upstream": "https://github.com/ChronicCmposer/harness/releases/download/v0.3.40/libmcp-opencode-v0.3.40.tar.gz",
-    "sha256": "c36f8e8da958f03af8e96416631ad526af2c232ec87e17474c78bea3d0d08344",
+    "sha256": "ee48f70f824ff91fdf3dead2348e2bcee7c9554984ac1650c98b00dd4edbf218",
     "owner_repo": "ChronicCmposer/harness",
     "asset": "libmcp-opencode-v0.3.40.tar.gz",
     "strip_prefix": "",
