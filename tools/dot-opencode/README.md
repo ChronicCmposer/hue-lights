@@ -17,6 +17,8 @@ skills, and agents under this directory and wire them into the `entries` map in
 
 Committed project-local additions:
 
+- `plugins/hue-lights-mcp/` discovers the local Hue Lights MCP server over
+  mDNS and registers it as the remote `hue-lights` MCP server.
 - `plugins/hue-lights-release/` defines the `hue_lights_commit`,
   `hue_lights_bump_patch`, `hue_lights_release_build`, and
   `hue_lights_release_publish` release tools.
