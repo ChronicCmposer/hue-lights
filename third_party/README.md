@@ -50,7 +50,7 @@ plus `http2`, `gzip`, `brotli`, and `deflate`. Its transitive crates include
 `try-lock`, `atomic-waker`, and `sync-wrapper`. The `libc` pin is updated to
 `0.2.192` for this closure.
 
-The mDNS closure pins `mdns-sd` 0.23.1 with the `async` feature and its direct/transitive
+The mDNS closure pins `mdns-sd` with the `async` feature and its direct/transitive
 `fastrand`, `flume` (with `spin`), `if_addrs`, `socket_pktinfo`, `mio`, and `socket2`
 dependencies through the same source-only per-crate pin contract. `mdns_sd` is used only by
 the standalone `core/mcp` server; no build script runs for this closure.
